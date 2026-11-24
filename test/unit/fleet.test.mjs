@@ -290,12 +290,12 @@ test("点卯行：待定夺的亮徽标带挂起时长；持写锁/在跑的给�
   assert.match(row, /待你定夺 · /);
   assert.match(row, /fleet-lock/);
   assert.match(row, /data-fleet-stop="w-1"/);
-  assert.match(row, /fleet-state-text">waiting/);
+  assert.match(row, /fleet-state-text">候批/);
   // 闲着的：徽标、锁、中止钮一概没有
   f.pendingApprovals.clear();
   f.leaseHold.clear();
   const idle = f.fleetRow(bot);
   assert.equal(idle.includes("fleet-await"), false);
   assert.equal(idle.includes("data-fleet-stop"), false);
-  assert.match(idle, /fleet-state-text">idle/);
+  assert.match(idle, /fleet-state-text">闲着/);
 });

@@ -4,7 +4,8 @@
 function fleetPanelOpen() {
   return isShown("#fleetModal");
 }
-const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" };
+const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" },
+  FLEET_STATE_TEXT = { running: "在跑", waiting: "候批", stopped: "已叫停", idle: "闲着", unknown: "认不得" };
 /** 一只 Bot 此刻的一行：名册字段 + 驱动报上来的状态 + 工食银合计 */
 function fleetRow(bot) {
   const st = sessionDriver(bot).status(bot.activeConversationId),
@@ -15,7 +16,7 @@ function fleetRow(bot) {
   return `<button type="button" class="fleet-row" data-fleet-bot="${escapeHtml(bot.id)}" data-status="${escapeHtml(st.state)}">
     <span class="seal fleet-seal" aria-hidden="true">${t(FLEET_ROLE_SEAL[bot.role] || "工")}</span>
     <span class="fleet-main"><span class="fleet-name">${escapeHtml(bot.name || bot.id)}</span><span class="fleet-meta">${escapeHtml(bot.id)} · ${escapeHtml(bot.role)} · ${t`写 ${escapeHtml(bot.writePolicy)}`}${profile ? ` · ${escapeHtml(profile.name)}` : ""}${c?.adoptedBy ? t` · 记 ${escapeHtml(c.adoptedBy)} 名下` : ""}</span></span>
-    <span class="fleet-state">${st.waitingApproval ? `<span class="fleet-await">${t(`待你定夺${waiting > 1000 ? ` · ${spanText(waiting)}` : ""}`)}</span>` : ""}${st.holdingWriteLock ? `<span class="fleet-lock">${t("持写锁")}</span>` : ""}<span class="fleet-state-text">${escapeHtml(st.state)}</span></span>
+    <span class="fleet-state">${st.waitingApproval ? `<span class="fleet-await">${t(`待你定夺${waiting > 1000 ? ` · ${spanText(waiting)}` : ""}`)}</span>` : ""}${st.holdingWriteLock ? `<span class="fleet-lock">${t("持写锁")}</span>` : ""}<span class="fleet-state-text">${escapeHtml(t(FLEET_STATE_TEXT[st.state] || st.state))}</span></span>
     <span class="fleet-ink" title="${t(`工食银（各答耗墨合计）`)}">${quotaAmount(ink)}</span>
     ${st.holdingWriteLock || st.state === "running" ? `<span class="fleet-stop" data-fleet-stop="${escapeHtml(bot.id)}" role="button" tabindex="-1" title="${t(`中止：刹住它的会话，写锁随停释放`)}">${t("止")}</span>` : ""}
   </button>`;
