@@ -129,6 +129,55 @@ test("写护栏：两只 serialized 同仓并发——一只跑写型指令一�
   assert.equal(b.status, 200);
   assert.equal(existsSync(path.join(root, "share2.txt")), true);
 });
+test("写锁灯：/api/work/locks 如实写出响应——后台写型指令捂着时报，收掉后空", async () => {
+  // 问路由要响应的帮手：路由分发不替处理器写响应，这里定要拿得到 200 与正文
+  const ask = async () => {
+    const req = Readable.from([Buffer.from("{}")]);
+    let status = 0,
+      text = "";
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      _l: {},
+      on(n, fn) {
+        (this._l[n] ||= []).push(fn);
+        return this;
+      },
+      once(n, fn) {
+        return this.on(n, fn);
+      },
+      removeListener() {
+        return this;
+      },
+      writeHead(code) {
+        status = code;
+      },
+      end(chunk) {
+        text = String(chunk || "");
+        this.writableEnded = true;
+        for (const fn of this._l.finish || []) fn();
+      }
+    };
+    await work.routes["POST /api/work/locks"](req, res);
+    return { status, dirs: text ? JSON.parse(text).dirs : null };
+  };
+  const sleeper = process.platform === "win32" ? "powershell -c Start-Sleep -Seconds 20" : "sleep 20";
+  const bg = await call("run", { bot: "writer", command: sleeper, background: true, timeout: 30 });
+  assert.equal(bg.status, 200, JSON.stringify(bg.data).slice(0, 200));
+  assert.equal(bg.data.running, true);
+  try {
+    const held = await ask();
+    assert.equal(held.status, 200, "路由要把响应写出来，不是空返函数值干等");
+    assert.equal(Array.isArray(held.dirs), true);
+    assert.equal(held.dirs.length, 1, "后台写型指令捂着锁，路由要报得出");
+  } finally {
+    await call("check", { id: bg.data.id, key: bg.data.key, stop: true, wait: 10 });
+  }
+  const empty = await ask();
+  assert.equal(empty.dirs.length, 0, "收掉后锁要还");
+});
+
 test("写护栏：目录锁父子重叠互斥——父握着子要排，子握着父要排；不相干的仓不互相堵", async () => {
   const locks = createLocks(),
     sub = path.join(root, "sub"),

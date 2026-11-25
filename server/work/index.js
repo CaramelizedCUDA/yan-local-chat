@@ -319,8 +319,9 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       "POST /api/work/release": handleWorkRelease,
       "POST /api/work/check": handleWorkCheck,
       "POST /api/work/watch": handleWorkWatch,
-      // 名册面板认真实持锁用：此刻桥接手里捂着哪些目录写锁（规范路径小写键）
-      "POST /api/work/locks": async () => ({ dirs: heldDirs() }),
+      // 名册面板认真实持锁用：此刻桥接手里捂着哪些目录写锁（规范路径小写键）。
+      // 路由分发不替处理器写响应——这里得自己 sendJson，空返函数值就是让对方干等
+      "POST /api/work/locks": async (req, res) => sendJson(res, 200, { dirs: heldDirs() }),
       ...createFiles(work),
       ...createFind(work),
       ...createIntent(work),
