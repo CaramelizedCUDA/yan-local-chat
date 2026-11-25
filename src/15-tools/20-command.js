@@ -51,7 +51,9 @@ defineTool({
         permission: policy,
         reviewed: step.reviewed?.ok === true,
         command: step.title,
-        // 名册写护栏：bot 编号与「这条算只读」一并报给桥接，桥接按真本档位放不放行
+        // 名册写护栏：会话编号报给桥接按名册真本反查归属（bot 字段顺带带上，旧桥接还认它）；
+        // readOnly 只是给桥接的参考——只读不只读桥接按指令文本自判，不凭这面旗标
+        conversation: conversation.id,
         bot: botOf(conversation)?.id || "",
         readOnly: isReadOnlyCommand(step.title),
         timeout: Number(args.timeout) || 120,
