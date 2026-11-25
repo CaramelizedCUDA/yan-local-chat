@@ -10,6 +10,8 @@ defineTool({
   offer: ctx => ctx.work,
   mainOnly: true,
   sideEffect: true,
+  // 写 .yan/图.json 也是写目录：只读档名册位拿不到它（00-registry 的 offer 闸与 04-bots 的运行闸都认 writes）
+  writes: true,
   html: step => intentStepHtml(step, "update_intent"),
   digest: step => t`图 → ${step.title || ""}`,
   // 凭据的写法出自登记表（见 19-intent/05-anchors.js）：加一种凭据，这里的说明随之多一样
