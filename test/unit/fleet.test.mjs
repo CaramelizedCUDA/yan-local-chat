@@ -11,8 +11,9 @@ const require = createRequire(import.meta.url);
 const createWork = require("../../server/work/index.js");
 const createLocks = require("../../server/work/locks.js");
 
-const root = path.resolve("test/.tmp/fleet"),
-  other = path.resolve("test/.tmp/fleet-other");
+// 目录带 pid：上一轮残留的孤儿进程（被杀时还没挂进树的孙进程）锁着旧目录也碍不着这一轮
+const root = path.resolve(`test/.tmp/fleet-${process.pid}`),
+  other = path.resolve(`test/.tmp/fleet-other-${process.pid}`);
 // Windows 上被杀的进程咽气有延迟（taskkill 放手即回）：cwd 还锁着临时目录，rmdir 撞上 EBUSY——加几拍重试
 const rmrf = dir => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 rmrf(root);
