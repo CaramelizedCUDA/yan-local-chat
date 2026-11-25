@@ -406,6 +406,7 @@ async function deliverLetter(letter) {
         content: String(letter.payload || ""),
         timestamp: now(),
         mailId: letter.id,
+        mailKind: String(letter.kind || ""),
         relay: [{ kind: "mail", title: String(letter.from || ""), ok: true }]
       });
       live.updatedAt = now();
