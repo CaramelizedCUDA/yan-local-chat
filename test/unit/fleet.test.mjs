@@ -129,6 +129,57 @@ test("写护栏：两只 serialized 同仓并发——一只跑写型指令一�
   assert.equal(b.status, 200);
   assert.equal(existsSync(path.join(root, "share2.txt")), true);
 });
+test("写护栏：目录锁父子重叠互斥——父握着子要排，子握着父要排；不相干的仓不互相堵", async () => {
+  const locks = createLocks(),
+    sub = path.join(root, "sub"),
+    order = [];
+  mkdirSync(sub, { recursive: true });
+  const releaseParent = await locks.lockDir(root),
+    childQueued = locks
+      .lockDir(sub)
+      .then(release => (order.push("child"), release))
+      .catch(error => assert.fail(`子目录的锁申请出错：${error}`)),
+    // 不相干的另一个仓：与 root 不重叠，父握着也不该堵它
+    freeOther = await locks.lockDir(other);
+  freeOther();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(order, [], "父目录握着锁，子目录不该进得来");
+  releaseParent();
+  const releaseChild = await childQueued;
+  assert.deepEqual(order, ["child"]);
+  // 反过来：子握着，父照样要排
+  const parentQueued = locks
+    .lockDir(root)
+    .then(release => (order.push("parent"), release))
+    .catch(error => assert.fail(`父目录的锁申请出错：${error}`));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(order, ["child"], "子目录握着锁，父目录不该进得来");
+  releaseChild();
+  const releaseParent2 = await parentQueued;
+  assert.deepEqual(order, ["child", "parent"]);
+  releaseParent2();
+});
+test("写护栏：父子目录两条写型指令串行——子目录那条排在父目录的长指令之后，不并肩跑", async () => {
+  const sub = path.join(root, "sub-serial");
+  mkdirSync(sub, { recursive: true });
+  // 父目录一条长指令（写 marker 前后睡一会儿），子目录一条立刻能完的写指令：
+  // 串行对的话，子目录那条落笔的时刻不早于父目录指令跑完
+  const sleeper = process.platform === "win32" ? "powershell -c Start-Sleep -Milliseconds 900" : "sleep 1";
+  const [a, b] = await Promise.all([
+    call("run", { bot: "writer", command: sleeper, timeout: 30 }),
+    (async () => {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const started = Date.now();
+      const out = await call("run", { bot: "writer", command: "echo x > nested.txt", timeout: 30 }, sub);
+      return { out, started, done: Date.now() };
+    })()
+  ]);
+  assert.equal(a.status, 200, JSON.stringify(a.data).slice(0, 200));
+  assert.equal(b.out.status, 200, JSON.stringify(b.out.data).slice(0, 200));
+  assert.equal(existsSync(path.join(sub, "nested.txt")), true);
+  // 父目录的长指令至少跑约 900ms；子目录那条若并肩跑，几十毫秒内就完——串行对的话它至少等过了大半个长指令
+  assert.ok(b.done - b.started >= 500, `子目录指令耗时 ${b.done - b.started}ms，疑似没排队`);
+});
 
 // ---------- 页面侧：接管、进展回报、防环、过滤 ----------
 const convOf = (extra = {}) => ({

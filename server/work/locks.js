@@ -88,9 +88,64 @@ module.exports = function createLocks() {
     return lockAt(lockKey(await canonical(file)), signal);
   }
   // ---- 名册写护栏的串行锁：serialized（worktree 暂同）档位的 Bot 写同一目录时按真实路径排队。
-  // 目录键加前缀，不与文件键相混。只读的不取锁——稽核只看不写，不该挡写型的队。
+  // 重叠即互斥：父目录握着锁，子目录就得排（反之亦然）——锁的是一整棵子树的写权，精确匹配认不出
+  // 父子嵌套，会放两条写同时进同一片目录。只读的不取锁——稽核只看不写，不该挡写型的队。
+  // 与文件锁分两路：文件锁按精确键排 Mutex 足够（同一份文件的写法有限），目录锁得按重叠关系排——
+  // 持锁集合 + FIFO 队列逐个扫，与任何持锁键重叠的继续排，不重叠的跳过先放（不同仓的写不该互相堵）
+  const dirHeld = new Set(),
+    dirQueue = [];
+  // a 在 b 里（或就是 b）：b 结尾带分隔符的是盘符根，直接前缀就是
+  const dirInside = (a, b) => a === b || a.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+  const dirsOverlap = (a, b) => dirInside(a, b) || dirInside(b, a);
+  function pumpDirs() {
+    // 逐个扫：队里第一个不与任何持锁键重叠的放行，重叠的留在队里等下一巡。
+    // 先摘出队再 grant——grant 里若因中止当场还锁会重入这里，摘过了就不会重放
+    for (;;) {
+      const at = dirQueue.findIndex(entry => ![...dirHeld].some(held => dirsOverlap(held, entry.key)));
+      if (at < 0) return;
+      const [entry] = dirQueue.splice(at, 1);
+      dirHeld.add(entry.key);
+      entry.grant();
+    }
+  }
+  function acquireDir(key, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(stopped());
+      const entry = {
+        key,
+        grant: () => {
+          signal?.removeEventListener("abort", onAbort);
+          // 排到的那一刻已停：到手的锁随手还掉，以「已停止」落空，不去动目录
+          if (signal?.aborted) {
+            releaseDirKey(key);
+            reject(stopped());
+            return;
+          }
+          let released = false;
+          resolve(() => {
+            if (released) return;
+            released = true;
+            releaseDirKey(key);
+          });
+        }
+      };
+      const onAbort = () => {
+        const at = dirQueue.indexOf(entry);
+        if (at < 0) return;
+        dirQueue.splice(at, 1);
+        reject(stopped());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      dirQueue.push(entry);
+      pumpDirs();
+    });
+  }
+  function releaseDirKey(key) {
+    dirHeld.delete(key);
+    pumpDirs();
+  }
   async function lockDir(dir, signal) {
-    return lockAt(`dir:${lockKey(await canonical(dir))}`, signal);
+    return acquireDir(lockKey(await canonical(dir)), signal);
   }
   return { lockFile, lockDir, canonical };
 };

@@ -190,8 +190,9 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
         const why = sandbox.screenAutoReview(command, { workdir });
         if (why) throw Error(why);
       }
-      // 名册写护栏：只读档只放标了 readOnly 的指令；写型档拿目录串行锁——
-      // 前台指令随响应落定还（含报错与中止），后台与转后台的挪到 job.ended 上还（排队等锁时页面停了，acquire 随 signal 落空）
+      // 名册写护栏：只读档只放只读指令；写型档拿目录串行锁——锁要捂到执行真正退出（进程树 close），
+      // 不是响应一落定就放：前台请求中途断开时，杀进程的功夫里锁若先放，下一条同仓指令就趁虚进来了。
+      // onResponseSettled 只是兜底（拿锁后还没起进程就出错的那些路）；一旦执行开了头，锁就过继给执行的完结
       let dirLock = await guardCommand(workdir, body, res);
       const releaseDir = () => {
         const held = dirLock;
@@ -199,18 +200,18 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
         held?.();
       };
       onResponseSettled(res, releaseDir);
-      const holdDirOnJob = job => {
-        if (dirLock && job) {
+      const holdDirOn = completion => {
+        if (dirLock && completion) {
           const held = dirLock;
           dirLock = null;
-          job.ended.finally(() => held());
+          Promise.resolve(completion).finally(() => held());
         }
       };
       if (body.background === true) {
         if (res.destroyed) return releaseDir();
         console.log(`${stamp()} $ （后台）${command.slice(0, 120)}`);
         const job = startBackground(command, workdir, boxed, seatbelt);
-        holdDirOnJob(job);
+        holdDirOn(job.ended);
         let delivered = false;
         const disconnected = () => {
           if (!delivered) discardBackground(job);
@@ -232,9 +233,10 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       if (body.ticket) {
         const waitMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 600000),
           { job, report } = await runForeground(command, workdir, boxed, waitMs, signal, String(body.ticket), seatbelt);
+        // 锁一律过继给进程退出：转入后台的接着捂；前台跑完的 job.ended 已落定，当即还；
+        // 中止的（!report）killTree 还在收进程树，捂到 close 才还——不收完就放，下一条同仓指令会撞上还没死透的写
+        holdDirOn(job?.ended);
         if (!report) return;
-        // 转入了后台的：目录锁跟着 job 走，不随这个请求的响应落定还
-        if (report.running) holdDirOnJob(job);
         // 转入了后台、编号却没能交到页面：无人能再凭编号叫停它，收掉
         if (res.destroyed) return report.running && discardBackground(job);
         return sendJson(res, 200, report);
@@ -245,7 +247,10 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       const hook = body.hook && typeof body.hook === "object" ? body.hook : null,
         env = hook ? { YAN_TOOL: String(hook.tool || ""), YAN_TARGET: String(hook.target || "") } : {};
       const started = Date.now(),
-        result = await runShell(command, workdir, timeoutMs, signal, { boxed, env, seatbelt });
+        // runShell 的 Promise 正落在子进程 close 上才了结：锁过继给它，中止杀树的功夫里也不会提前放
+        execution = runShell(command, workdir, timeoutMs, signal, { boxed, env, seatbelt });
+      holdDirOn(execution);
+      const result = await execution;
       if (result.aborted) console.log(`${stamp()}   已中止：${command.slice(0, 80)}`);
       if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...result, durationMs: Date.now() - started });
     } catch (error) {
