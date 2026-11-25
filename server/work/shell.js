@@ -285,8 +285,11 @@ module.exports = function createShell({ toolEnv }) {
   // （用户补言、主模型递话给帮手，见 releaseForeground），就编号转入后台接着跑，不掐——模型当即拿回结果去做别的、读插话，
   // 结束时照后台指令的路子叫醒它。页面停止生成（signal）才连整棵进程树收掉
   const releases = new Map();
-  async function runForeground(command, workdir, boxed, waitMs, signal, ticket, seatbelt = false) {
+  // onJob：进程一溅出来就回调给调用方——名册写锁要从这一刻起捂在 job.ended 上，
+  // 等 runForeground 返回再移交就晚了：等的工夫里请求断开，响应侧的兜底先把锁放了
+  async function runForeground(command, workdir, boxed, waitMs, signal, ticket, seatbelt = false, onJob) {
     const job = spawnJob(command, workdir, boxed, seatbelt);
+    if (onJob) onJob(job);
     let timer, onAbort;
     const why = await Promise.race([
       job.ended.then(() => "ended"),

@@ -210,7 +210,8 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
         if (dirLock && completion) {
           const held = dirLock;
           dirLock = null;
-          Promise.resolve(completion).finally(() => held());
+          // then 双侧而不 finally：finally 派生的承诺在原承诺被拒时照样拒，没人接就成了未处理的拒绝
+          Promise.resolve(completion).then(() => held(), () => held());
         }
       };
       if (body.background === true) {
@@ -238,10 +239,12 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       // 指令能跑多久不受它限，只是模型不该被一条指令攥住十分钟以上（单位给错，60000 当毫秒，就是十几个小时）
       if (body.ticket) {
         const waitMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 600000),
-          { job, report } = await runForeground(command, workdir, boxed, waitMs, signal, String(body.ticket), seatbelt);
-        // 锁一律过继给进程退出：转入后台的接着捂；前台跑完的 job.ended 已落定，当即还；
-        // 中止的（!report）killTree 还在收进程树，捂到 close 才还——不收完就放，下一条同仓指令会撞上还没死透的写
-        holdDirOn(job?.ended);
+          // 锁在进程溅出来的那一刻就过继给 job.ended（onJob），不是等 runForeground 返回才移交：
+          // 等的工夫里请求断开，onResponseSettled 的兜底先把锁放了，杀树还没收完，下一条同仓指令就趁虚进来。
+          // 转入后台的接着捂；前台跑完的 job.ended 已落定，当即还；中止的 killTree 还在收，捂到 close 才还
+          { job, report } = await runForeground(command, workdir, boxed, waitMs, signal, String(body.ticket), seatbelt, started =>
+            holdDirOn(started.ended)
+          );
         if (!report) return;
         // 转入了后台、编号却没能交到页面：无人能再凭编号叫停它，收掉
         if (res.destroyed) return report.running && discardBackground(job);
