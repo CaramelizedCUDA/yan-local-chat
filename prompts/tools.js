@@ -491,7 +491,7 @@
   },
 
   fleet_adopt: {
-    description: "接管：把一只 Bot 的会话收归主簿名下——此后来信只登记不开工，直到 fleet_release 放还。",
+    description: "接管：把一只 Bot 或一段普通会话（报会话编号或标题）收归主簿名下——此后来信只登记不开工，直到 fleet_release 放还。",
     parameters: { type: "object", properties: { bot: { type: "string", description: "名册编号或名字" } }, required: ["bot"] }
   },
 

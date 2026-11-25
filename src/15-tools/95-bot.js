@@ -22,6 +22,15 @@ function fleetConversation(bot) {
   const id = String(bot?.activeConversationId || "");
   return id ? { id, c: store.conversations.find(item => item.id === id) || null } : { id: "", c: null };
 }
+// 接管/放还的对象：名册位挂着的会话，或一段普通会话（按会话 id 或标题认）——
+// 接管的本就不必是先立了册的 Bot：普通会话被主簿看上，一样收归名下
+/** @param {Record<string, any>} args */
+function adoptTarget(args) {
+  const bot = fleetBot(args);
+  if (bot) return { bot, ...fleetConversation(bot), key: bot.id };
+  const key = String(args.bot || "").trim();
+  return { bot: null, c: store.conversations.find(item => item.id === key || item.title === key) || null, key };
+}
 
 defineTool({
   name: "fleet_list",
@@ -147,18 +156,22 @@ defineTool({
   mainOnly: true,
   sideEffect: true,
   run: (step, args, ctx) => {
-    const bot = fleetBot(args);
-    if (!bot) return fleetGone(args.bot);
-    const { c } = fleetConversation(bot);
-    if (!c) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话，或会话不在本页册里`, display: "无会话" };
-    const caller = botOf(ctx.conversation)?.id || "";
+    const { bot, c, key } = adoptTarget(args);
+    if (!c)
+      return {
+        ok: false,
+        content: t`「${key}」既不是名册位，也认不出是哪段会话——fleet_list 点卯核对名字，或报会话编号`,
+        display: "认不得"
+      };
+    const caller = botOf(ctx.conversation)?.id || "",
+      name = bot ? bot.name || bot.id : c.title || c.id;
     c.adoptedBy = caller;
     markDirty(c.id);
     saveStore();
-    step.title = bot.name || bot.id;
+    step.title = name;
     return {
       ok: true,
-      content: t`已接管 ${bot.id} 的会话${caller ? `（记 ${caller} 名下）` : ""}：此后它的来信只登记不开工，fleet_release 放还为止`,
+      content: t`已接管「${name}」的会话${caller ? `（记 ${caller} 名下）` : ""}：此后它的来信只登记不开工，fleet_release 放还为止`,
       display: "已接管"
     };
   }
@@ -171,18 +184,22 @@ defineTool({
   mainOnly: true,
   sideEffect: true,
   run: (step, args) => {
-    const bot = fleetBot(args);
-    if (!bot) return fleetGone(args.bot);
-    const { c } = fleetConversation(bot);
-    if (!c) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话，或会话不在本页册里`, display: "无会话" };
-    const had = c.adoptedBy;
+    const { bot, c, key } = adoptTarget(args);
+    if (!c)
+      return {
+        ok: false,
+        content: t`「${key}」既不是名册位，也认不出是哪段会话——fleet_list 点卯核对名字，或报会话编号`,
+        display: "认不得"
+      };
+    const had = c.adoptedBy,
+      name = bot ? bot.name || bot.id : c.title || c.id;
     delete c.adoptedBy;
     markDirty(c.id);
     saveStore();
-    step.title = bot.name || bot.id;
+    step.title = name;
     return {
       ok: true,
-      content: had ? t`已放还 ${bot.id} 的会话（原记 ${had} 名下）：恢复自治，来信照常开工` : t`${bot.id} 的会话本就不在接管中`,
+      content: had ? t`已放还「${name}」的会话（原记 ${had} 名下）：恢复自治，来信照常开工` : t`「${name}」的会话本就不在接管中`,
       display: "已放还"
     };
   }

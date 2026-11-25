@@ -289,10 +289,11 @@ function rig(conversation, bots = []) {
           if (options?.pushed) c.messages.push(assistant);
           else c.messages.push(user, assistant);
         };
-        storeBridge = async (path, body) => {
+        storeBridge = bridge = async (path, body) => {
           calls.posts.push({ path, body });
           if (path.endsWith("/claim")) return { claimed: true };
           if (path.endsWith("/post")) return { posted: true, id: "m-x" };
+          if (path.endsWith("/api/chats/load")) return { items: (calls.disk || []).filter(item => body.ids?.includes(item.id)) };
           return {};
         };
         pendingApprovals.clear();
@@ -329,6 +330,34 @@ test("接管链全程：接管只登记→用户手动 halt 后放还也叫不�
   delete conv.userHalted;
   await deliverLetter(letter("m-3"));
   assert.equal(calls.starts, 1);
+});
+test("接管：普通会话也收得归——按标题认，放还照旧；开工前磁盘真身说不许就不开", async () => {
+  const conv = convOf({ id: "c-plain", title: "账房流水" }),
+    f = rig(conv, [{ id: "chief-1", role: "chief", activeConversationId: "c-chief" }]),
+    adopt = f.TOOLS.get("fleet_adopt"),
+    release = f.TOOLS.get("fleet_release"),
+    ctx = { conversation: convOf({ id: "c-chief" }) };
+  // 普通会话按标题接管
+  const taken = await adopt.run({}, { bot: "账房流水" }, ctx);
+  assert.equal(taken.ok, true, JSON.stringify(taken));
+  assert.equal(conv.adoptedBy !== undefined, true);
+  // 接管中来信只登记
+  await f.deliverLetter(letter("m-a1", { to: conv.id }));
+  assert.equal(f.calls.starts, 0);
+  // 放还：标题与编号都认得
+  const back = await release.run({}, { bot: "c-plain" }, ctx);
+  assert.equal(back.ok, true);
+  assert.equal(conv.adoptedBy, undefined);
+  // 磁盘真身竞态：本页旧影没接管，磁盘上已被别页接管——来信不开工，旧影顺带更正
+  f.calls.disk = [{ id: conv.id, adoptedBy: "chief-1" }];
+  await f.deliverLetter(letter("m-a2", { to: conv.id }));
+  assert.equal(f.calls.starts, 0, "磁盘真身说接管着，旧影不该开工");
+  assert.equal(conv.adoptedBy, "chief-1", "旧影顺势更正");
+  // 磁盘干净（无接管无叫停）才照常开工
+  f.calls.disk = [{ id: conv.id }];
+  delete conv.adoptedBy;
+  await f.deliverLetter(letter("m-a3", { to: conv.id }));
+  assert.equal(f.calls.starts, 1);
 });
 test("进展回报（kind:progress）：只登记不开工；普通令照常开", async () => {
   const conv = convOf(),

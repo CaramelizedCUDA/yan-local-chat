@@ -352,8 +352,22 @@ async function deliverLetter(letter) {
       } else {
         // 没在作答：模型可用就由这封信开一问（startTurn 会把它写进册）；叫停过的、主簿接管着的、纯进展回报的、
         // 没有可用的模型或余墨已尽的只记下不自动开工——接管的等主簿放还，进展回报留给它下次醒着自己看
-        const profile = live.userHalted || live.adoptedBy || letter.kind === "progress" ? null : activeProfile(live);
-        if (profile && !quotaBlocked(profile)) void startTurn(live, user, profile, { follow: false });
+        let halted = !!live.userHalted || !!live.adoptedBy;
+        if (!halted && letter.kind !== "progress") {
+          // 开工前再核一遍磁盘上的真身：本页册里的可能是旧影——别页刚把它接管或叫停（接管一落定盘），
+          // 这页还揣着旧物件照常开工，就把主簿的接管绕过去了。租约同理：别处正答着（remoteBusy 在上头滤过一轮，
+          // 认领往返间可能新松手/新上手）的也不开。磁盘读不动时宁稳：照本页所知办，不错杀
+          const fresh = await bridge("/api/chats/load", chatLoadQuery(chatsDir(), [live.id]), AbortSignal.timeout(5000)).catch(() => null);
+          const disk = fresh?.items?.find(item => item.id === live.id);
+          if (disk?.adoptedBy || disk?.userHalted) {
+            halted = true;
+            // 顺把手里的旧影更正过来：下一回来信不必再跑这一趟
+            if (disk.adoptedBy) live.adoptedBy = disk.adoptedBy;
+            if (disk.userHalted) live.userHalted = true;
+          }
+        }
+        const profile = halted || letter.kind === "progress" ? null : activeProfile(live);
+        if (profile && !quotaBlocked(profile) && !runningElsewhere(live.id)) void startTurn(live, user, profile, { follow: false });
         else {
           live.messages.push(user);
           live.updatedAt = now();
