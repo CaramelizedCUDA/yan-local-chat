@@ -299,8 +299,16 @@ function commandOutput(data) {
 function workScope(conversation) {
   const workdir = workRoot(conversation);
   if (!workdir) throw Error(t("此对话没有可用的目录（本机桥接不在线）"));
-  // 名册写护栏：bot 编号跟着请求走，桥接按真本认档位（见 server/work/index.js 的 guardCommand/lockWrite）
-  return { workdir, roam: roamAllowed(), sandbox: sandboxed(), permission: commandPolicyOf(conversation), bot: botOf(conversation)?.id || "" };
+  // 名册写护栏：会话编号跟着请求走，桥接按名册真本反查归属认档位（见 server/work/index.js 的 guardCommand/lockWrite）——
+  // 页面镜像可能陈旧不认得自己是 Bot，但自己这段会话的编号一定报得对；bot 字段顺带带上，旧桥接还认它
+  return {
+    workdir,
+    roam: roamAllowed(),
+    sandbox: sandboxed(),
+    permission: commandPolicyOf(conversation),
+    conversation: conversation.id,
+    bot: botOf(conversation)?.id || ""
+  };
 }
 // 文件工具能不能出目录：设置里的「可及范围」，默认全盘（系统级配置、别处的资料本就该读得到）
 function roamAllowed() {

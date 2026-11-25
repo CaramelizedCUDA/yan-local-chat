@@ -11,6 +11,7 @@ const { SCRATCH_DIR, WORK_SKIP, describeFsError, clampNumber, pathIsInside, reso
 const { pick } = require("./picker.js");
 const createShell = require("./shell.js");
 const createLocks = require("./locks.js");
+const { isReadOnlyCommand } = require("./readonly.js");
 const createArchive = require("./archive.js");
 const createFiles = require("./files.js");
 const createFind = require("./find.js");
@@ -64,7 +65,11 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
   // 名册是桥接自己读的真本（用户手改的坏值在 bots/save 落盘时就拦了），页面只报编号、报不了档位。
   // 只读档一律拒写；写型档（serialized；worktree 暂按串行落，独立工作区还没做）按目录的真实路径排队——
   // 软链接、junction、大小写别名都归到同一把锁。没指到名册位的（普通对谈）照旧，不取目录锁。
+  // 会话归属由桥接按名册真本认：请求带会话编号就按 activeConversationId 反查——页面名册镜像可能陈旧
+  // （刚登记的 Bot，旧页面还不知道自己是 Bot），但会话编号它一定报得对。没带会话编号（旧版页面）才退回 bot 字段
   function botOfBody(body) {
+    const conv = String(body?.conversation || "");
+    if (conv) return (roster().bots || []).find(item => item.activeConversationId === conv) || null;
     const id = String(body?.bot || "");
     return id ? (roster().bots || []).find(item => item.id === id) || null : null;
   }
@@ -92,13 +97,14 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       throw error;
     }
   }
-  // 指令入口的护栏：只读档只放页面标了 readOnly 的（页面过 isReadOnlyCommand 才标——只读分类规则在页面侧，
-  // 桥接以旗标为准、不自己再判一遍指令文本）；写型档拿目录锁，前台指令随请求还、后台指令随 job.ended 还
+  // 指令入口的护栏：只读档只放只读指令——只读不只读桥接自己判（server/work/readonly.js，与页面同一把尺），
+  // 不凭页面报的旗标：旗标是页面的一面之词，旧页面、乱写的页面都能拿它放行写型指令。
+  // 写型档拿目录锁，前台指令随请求还、后台指令随 job.ended 还
   async function guardCommand(workdir, body, res) {
     const bot = botOfBody(body);
     if (!bot) return null;
     if (String(bot.writePolicy) === "readonly") {
-      if (body.readOnly !== true) throw Error(`名册里的 ${bot.id} 是只读档位，只放只读指令`);
+      if (!isReadOnlyCommand(body.command)) throw Error(`名册里的 ${bot.id} 是只读档位，只放只读指令`);
       return null;
     }
     await guardBotRoot(bot, workdir);

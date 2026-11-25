@@ -181,6 +181,73 @@ test("写护栏：父子目录两条写型指令串行——子目录那条排�
   assert.ok(b.done - b.started >= 500, `子目录指令耗时 ${b.done - b.started}ms，疑似没排队`);
 });
 
+test("写护栏：只读判定桥接自己下——页面谎报 readOnly 也放不过写型指令", async () => {
+  // 旧页面/乱写的页面把写型指令标成 readOnly：桥接按指令文本自判，照样拒
+  const denied = await call("run", { bot: "auditor", command: "echo hi > lying.txt", readOnly: true });
+  assert.equal(denied.status, 400);
+  assert.match(denied.data.error, /只读/);
+  assert.equal(existsSync(path.join(root, "lying.txt")), false);
+  // 真只读的（没标旗标）照放
+  const ok = await call("run", { bot: "auditor", command: process.platform === "win32" ? "dir" : "ls", timeout: 30 });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data).slice(0, 200));
+});
+test("写护栏：归属按会话编号反查——不带 bot 字段，只读档会话的写照样拒", async () => {
+  const ROSTER2 = { bots: [{ id: "auditor", writePolicy: "readonly", activeConversationId: "c-conv-1" }] };
+  const work2 = createWork({ archiveHome: () => root, workHome: () => root, toolEnv: env => env, roster: () => ROSTER2 });
+  const req = Readable.from([Buffer.from(JSON.stringify({ workdir: root, conversation: "c-conv-1", path: "conv-denied.txt", content: "x" }))]);
+  let status = 0,
+    text = "";
+  const res = {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    _l: {},
+    on(n, fn) {
+      (this._l[n] ||= []).push(fn);
+      return this;
+    },
+    once(n, fn) {
+      return this.on(n, fn);
+    },
+    removeListener() {
+      return this;
+    },
+    writeHead(code) {
+      status = code;
+    },
+    end(chunk) {
+      text = String(chunk || "");
+      this.writableEnded = true;
+      for (const fn of this._l.finish || []) fn();
+    }
+  };
+  await work2.routes["POST /api/work/write"](req, res);
+  assert.equal(status, 400);
+  assert.match(JSON.parse(text).error, /只读/);
+  assert.equal(existsSync(path.join(root, "conv-denied.txt")), false);
+});
+test("写护栏：桥接与页面的只读判定同尺——样例指令两边同判", async () => {
+  const serverJudge = require("../../server/work/readonly.js").isReadOnlyCommand,
+    f = load(["isReadOnlyCommand"]),
+    samples = [
+      "dir",
+      "ls",
+      "git status",
+      "git log --oneline",
+      "Get-Content a.txt",
+      "echo hi > x.txt",
+      "git commit -m x",
+      "rm -rf x",
+      "cat a.txt | grep x",
+      "node --version",
+      "dir; echo x",
+      "Get-Content a.txt -Wait",
+      "git log --output=x.txt"
+    ];
+  for (const command of samples)
+    assert.equal(serverJudge(command), f.isReadOnlyCommand(command), `判定分歧：${command}`);
+});
+
 // ---------- 页面侧：接管、进展回报、防环、过滤 ----------
 const convOf = (extra = {}) => ({
   id: "c-1",
