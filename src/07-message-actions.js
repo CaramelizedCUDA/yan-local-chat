@@ -92,10 +92,10 @@ async function handleMessageAction(event) {
   if (index < 0) return;
   return action.run({ c, index, message: c.messages[index], button, event });
 }
-// 续写一答：手点「继续生成」，或这一答断着时帮手回报到了（见 wakeWithReports）
-/** @param {Conversation} c @param {Message} message @param {Profile} profile */
-async function resumeAnswer(c, message, profile) {
-  if (!(await preparing(() => prepareTurn(c)))) return;
+// 续写一答：手点「继续生成」，或这一答断着时帮手回报到了（见 wakeWithReports；auto 表明是后者，不是用户亲手开工）
+/** @param {Conversation} c @param {Message} message @param {Profile} profile @param {{ auto?: boolean }} [options] */
+async function resumeAnswer(c, message, profile, { auto = false } = {}) {
+  if (!(await preparing(() => prepareTurn(c, { auto })))) return;
   foldRelayTail(c, message);
   message.status = "streaming";
   message.error = "";

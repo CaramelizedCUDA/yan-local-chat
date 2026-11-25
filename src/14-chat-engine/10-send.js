@@ -15,16 +15,19 @@ async function preparing(task) {
   }
 }
 // 开工前：工作目录立起来，再向桥接认领这段对话——两页同时开工，桥接按先来后到只放一页（见 claimConversation）
-/** @param {Conversation} c */
-async function prepareTurn(c, { fresh = false } = {}) {
+/** @param {Conversation} c @param {{ fresh?: boolean, auto?: boolean }} [options] auto 是自动恢复（回报续写之类），不是用户亲手开工 */
+async function prepareTurn(c, { fresh = false, auto = false } = {}) {
   if (!(await ensureWorkReady(c))) return false;
   if (!(await claimTurn(c))) return false;
-  // 用户自己动手开了工：之前叫停的封印解了，信箱来件照常唤醒
+  // 用户自己动手开了工：之前叫停的封印解了，信箱来件照常唤醒。自动恢复不算——封印只能由用户亲手解，
+  // 不然叫停过后一封进展加一笔回报就把封印抹了（见 wakeWithReports）
   const live = store.conversations.find(item => item.id === c.id) || c;
-  if (live.userHalted) {
+  if (live.userHalted && !auto) {
     delete live.userHalted;
     markDirty(live.id);
   }
+  // 自动恢复撞上停摆/接管：不开。认领往返的工夫里用户可能刚按停——重读当前这份再定
+  if (auto && (live.userHalted || live.adoptedBy)) return false;
   return !conversationRunning(c.id) && (fresh || store.conversations.includes(c));
 }
 // 任何开工入口都认这一道：正文、新对话、旁注、续帮手与回报。目录准备由各入口按需做；

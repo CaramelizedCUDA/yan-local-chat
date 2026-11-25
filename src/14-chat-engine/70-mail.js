@@ -141,7 +141,9 @@ async function wakeWithReports(conversation, items) {
     (conversation.heldReports ||= []).push(...items.map(item => ({ report: item.report, relay: relayOf(item) })));
     markDirty(conversation.id);
     saveStore();
-    if (last.status === "interrupted" && ready) void resumeAnswer(conversation, last, profile);
+    // 用户叫停过、主簿接管着的不自动续写——停机封印只能由用户亲手解（见 prepareTurn），回报照记账，等下次开工
+    if (last.status === "interrupted" && ready && !conversation.userHalted && !conversation.adoptedBy)
+      void resumeAnswer(conversation, last, profile, { auto: true });
     return;
   }
   /** @type {Message} */
