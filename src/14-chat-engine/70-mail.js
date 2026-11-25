@@ -327,7 +327,9 @@ async function deliverLetter(letter) {
       };
       const running = requestJob(live.id),
         host = running && live.messages.find(message => message.id === running.assistantId);
-      if (host?.status === "streaming") {
+      // 进展回报（kind:progress）永不进补言队列：补言会落进正在作答的推理里、回合边界还会再递一回——
+      // 进展只是留个影，记下便罢，等它下次醒着自己看（规范 §4.2：不叫醒、不打断）
+      if (host?.status === "streaming" && letter.kind !== "progress") {
         // 正在作答：照补言的路子递进这一答——行迹里落一步「补言」，回合边界递上。
         // 编号记在步骤上：这份照落盘就是凭据，没递到前断的（刷新、叫停）靠它找回（见 recoverMailOrphans）
         /** @type {Step} */

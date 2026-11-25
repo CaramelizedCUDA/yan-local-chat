@@ -269,6 +269,7 @@ function rig(conversation, bots = []) {
       "fleetRow",
       "pendingApprovals",
       "leaseHold",
+      "requestJobs",
       "TOOLS",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
@@ -337,6 +338,27 @@ test("进展回报（kind:progress）：只登记不开工；普通令照常开"
   await deliverLetter(letter("m-4"));
   assert.equal(calls.starts, 1);
 });
+test('进展回报：作答途中也只落册——不进补言队列、不碍这一答、不再醒一遭', async () => {
+  const conv = convOf(),
+    { deliverLetter, requestJobs } = rig(conv),
+    host = { id: 'a-run', role: 'assistant', status: 'streaming', content: '', reasoning: '', steps: [] };
+  conv.messages.push({ id: 'u-0', role: 'user', content: '先问' }, host);
+  const job = { assistantId: 'a-run', queue: [], reading: false };
+  requestJobs.set(conv.id, job);
+  try {
+    await deliverLetter(letter('m-p1', { kind: 'progress' }));
+    // 落册（凭据在），但队列空、host 的步骤没添、这一答没被打断
+    assert.equal(conv.messages.some(m => m.mailId === 'm-p1'), true, '进展要落册留影');
+    assert.equal(job.queue.length, 0, '进展不进补言队列');
+    assert.equal((host.steps || []).length, 0, '进展不在行迹里落补言步');
+    // 普通令对照：作答途中照旧进补言队列
+    await deliverLetter(letter('m-n1'));
+    assert.equal(job.queue.length, 1, '普通令进补言队列');
+  } finally {
+    requestJobs.delete(conv.id);
+  }
+});
+
 test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 fleet；普通对谈不受限", () => {
   const roConv = convOf({ id: "c-ro" }),
     rigRo = rig(roConv, [{ id: "auditor", role: "worker", writePolicy: "readonly", activeConversationId: "c-ro" }]),
