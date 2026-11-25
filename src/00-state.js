@@ -162,6 +162,7 @@
  * @property {{ root: string, at: string, files: number }} [checkpoint] 这一答头一回动手改文件前记下的目录（见 14-chat-engine/80-checkpoint.js）
  * @property {{ at: string, restored: number, removed: number }[]} [rewound] 人把目录退回到这一答开工前的几回
  * @property {string} [mailId] 信箱来信的编号：同一封不重复入册（见 70-mail.js 的磁盘信箱）
+ * @property {string} [mailKind] 来信的类：progress 是进展留影——只作影子入册，断线恢复时不当正经输入（见 70-mail.js）
  * @property {string[]} [mailIds] 几封信并成一问时记全编号（见 10-send.js 收尾的补言并问）
  */
 /** @typedef {{ at: string, why: string, auto?: boolean }} Break 途中断过的一回：何时、为何；auto 是自动接着写上了的。续写不清，查「为何总断」时翻它 */
