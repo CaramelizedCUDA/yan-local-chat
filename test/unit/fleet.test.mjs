@@ -412,6 +412,7 @@ function rig(conversation, bots = []) {
       "requestJobs",
       "fleetWriteLocks",
       "wakeWithReports",
+      "foldRelayTail",
       "TOOLS",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
@@ -436,7 +437,12 @@ function rig(conversation, bots = []) {
           if (path.endsWith("/post")) return { posted: true, id: "m-x" };
           if (path.endsWith("/api/chats/load")) {
             if (calls.loadGate) await calls.loadGate;
-            return { items: (calls.disk || []).filter(item => body.ids?.includes(item.id)) };
+            // 照桥接真本 shape 包一层（server/chats.js 的 readConversationFile）：状态在 conversation 里，谁读错层级谁落空
+            return {
+              items: (calls.disk || [])
+                .filter(item => body.ids?.includes(item.id))
+                .map(item => ({ id: item.id, savedAt: 1, file: item.id + ".json", conversation: item }))
+            };
           }
           return {};
         };
@@ -561,6 +567,82 @@ test('进展回报：作答途中也只落册——不进补言队列、不碍�
   }
 });
 
+test("查盘竞态：磁盘真身在 conversation 层——裹外层的 id 壳骗不过，接管的照不开工", async () => {
+  const conv = convOf({ id: "c-shape" }),
+    f = rig(conv);
+  // 真本形状：状态裹在 conversation 里。读错层级（直读外层）的会漏过接管照开工——这条就是防那个
+  f.calls.disk = [{ id: conv.id, adoptedBy: "chief-1" }];
+  await f.deliverLetter(letter("m-s1", { to: conv.id }));
+  assert.equal(f.calls.starts, 0, "磁盘裹着的接管真身要认，不许开工");
+  assert.equal(conv.adoptedBy, "chief-1", "旧影顺势更正");
+  f.calls.disk = [{ id: conv.id, userHalted: true }];
+  delete conv.adoptedBy;
+  await f.deliverLetter(letter("m-s2", { to: conv.id }));
+  assert.equal(f.calls.starts, 0, "磁盘裹着的停机真身也要认");
+});
+test("停摆封印：断答续写不替用户解封——回报照记账，userHalted 原样留着", async () => {
+  const conv = convOf({ id: "c-seal" }),
+    f = rig(conv),
+    stepX = { id: "st-seal", name: "run_command", status: "done", title: "跑事" };
+  conv.userHalted = true;
+  conv.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-int", role: "assistant", status: "interrupted", content: "半截", steps: [stepX] }
+  );
+  await f.wakeWithReports(conv, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(conv.userHalted, true, "停机封印不许被自动恢复抹掉");
+  assert.equal(conv.messages[1].status, "interrupted", "断答原样断着，没偷续");
+  assert.equal((conv.heldReports || []).length, 1, "回报照记账，等用户回来");
+});
+test("重领补记：凭据丢了再补的消息沿用原信类别——进展留影还是影子，盖不住断处", async () => {
+  const conv = convOf({ id: "c-rekind" }),
+    f = rig(conv);
+  // 头一回正经收：落册+记 mailSeen
+  await f.deliverLetter(letter("m-k1", { to: conv.id, kind: "progress", payload: "进展流水" }));
+  assert.equal(conv.messages.some(m => m.mailId === "m-k1" && m.mailKind === "progress"), true, "首收就带类别");
+  // 凭据丢失：消息没了（收尾撤步、快照被顶），mailSeen 还在——重领走补记分支
+  conv.messages = conv.messages.filter(m => m.mailId !== "m-k1");
+  await f.deliverLetter(letter("m-k1", { to: conv.id, kind: "progress", payload: "进展流水" }));
+  const restored = conv.messages.find(m => m.mailId === "m-k1");
+  assert.ok(restored, "补记要落一条消息");
+  assert.equal(restored.mailKind, "progress", "补记沿用原信类别——还是影子");
+  assert.equal(f.calls.starts, 0, "补记本来就不开工");
+});
+test("尾部折叠：进展留影不挡空回报归并——影子留原地，空回报的账照收", async () => {
+  const conv = convOf({ id: "c-fold" }),
+    f = rig(conv),
+    interrupted = { id: "a-int", role: "assistant", status: "interrupted", content: "半截" };
+  conv.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    interrupted,
+    // 空回报一答：为叫醒而起的回报，没写出东西就停了
+    { id: "u-relay", role: "user", content: "回报正文", relay: [{ step: "st-1", title: "跑事", ok: true }] },
+    { id: "a-empty", role: "assistant", status: "complete", content: "" },
+    // 末尾压一条进展留影
+    { id: "mailmsg_m-sh", role: "user", content: "进展流水", mailId: "m-sh", mailKind: "progress", relay: [{ kind: "mail", title: "w-1", ok: true }] }
+  );
+  f.foldRelayTail(conv, interrupted);
+  assert.equal(conv.messages.some(m => m.id === "u-relay"), false, "空回报折掉");
+  assert.equal(conv.messages.some(m => m.id === "a-empty"), false, "空答折掉");
+  const shadow = conv.messages.find(m => m.id === "mailmsg_m-sh");
+  assert.ok(shadow, "影子留在原地不折");
+  assert.equal(shadow.mailId, "m-sh", "影子的凭据不丢");
+  assert.equal((conv.heldReports || []).length, 1, "空回报的账照收进续写账");
+  assert.equal(conv.heldReports[0].report, "回报正文");
+  // 对照：末尾是正经来信（非进展）——照样整段不折
+  const conv2 = convOf({ id: "c-fold2" }),
+    f2 = rig(conv2),
+    interrupted2 = { id: "a-int", role: "assistant", status: "interrupted", content: "半截" };
+  conv2.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    interrupted2,
+    { id: "u-relay", role: "user", content: "回报正文", relay: [{ step: "st-1", title: "跑事", ok: true }] },
+    { id: "mailmsg_m-real", role: "user", content: "新的指令", mailId: "m-real", relay: [{ kind: "mail", title: "w-1", ok: true }] }
+  );
+  f2.foldRelayTail(conv2, interrupted2);
+  assert.equal(conv2.messages.some(m => m.id === "u-relay"), true, "正经来信压着，什么都不折");
+  assert.equal((conv2.heldReports || []).length, 0);
+});
 test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 fleet；普通对谈不受限", () => {
   const roConv = convOf({ id: "c-ro" }),
     rigRo = rig(roConv, [{ id: "auditor", role: "worker", writePolicy: "readonly", activeConversationId: "c-ro" }]),
