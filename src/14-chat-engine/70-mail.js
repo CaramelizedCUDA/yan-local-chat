@@ -373,17 +373,26 @@ async function deliverLetter(letter) {
         // 没在作答：模型可用就由这封信开一问（startTurn 会把它写进册）；叫停过的、主簿接管着的、纯进展回报的、
         // 没有可用的模型或余墨已尽的只记下不自动开工——接管的等主簿放还，进展回报留给它下次醒着自己看
         let halted = !!live.userHalted || !!live.adoptedBy;
-        if (!halted && letter.kind !== "progress") {
-          // 开工前再核一遍磁盘上的真身：本页册里的可能是旧影——别页刚把它接管或叫停（接管一落定盘），
-          // 这页还揣着旧物件照常开工，就把主簿的接管绕过去了。租约同理：别处正答着（remoteBusy 在上头滤过一轮，
-          // 认领往返间可能新松手/新上手）的也不开。磁盘读不动时宁稳：照本页所知办，不错杀
+        // 开工前核磁盘上的真身。两个方向都得认：别页刚接管/叫停的漏不得（绕过主簿），别页已放还的也拦不得
+        // （本页旧影还揣着标记就一直吞指令）。本页标记只在一种情形下算数压过磁盘：刚按的停尚在写盘（dirtyChatIds
+        // 在账），在途改动磁盘上还没影。没在途写的，本页标记必已落过盘——磁盘上若没有，就是别页更新的写把它
+        // 放还了，以磁盘为准、两个方向都更正旧影。磁盘读不动时宁稳：照本页所知办，不错杀
+        const inFlight = () => dirtyChatIds.has(live.id);
+        if (letter.kind !== "progress" && !(halted && inFlight())) {
           const fresh = await bridge("/api/chats/load", chatLoadQuery(chatsDir(), [live.id]), AbortSignal.timeout(5000)).catch(() => null);
           const disk = fresh?.items?.find(item => item.id === live.id)?.conversation;
-          if (disk?.adoptedBy || disk?.userHalted) {
-            halted = true;
-            // 顺把手里的旧影更正过来：下一回来信不必再跑这一趟
-            if (disk.adoptedBy) live.adoptedBy = disk.adoptedBy;
-            if (disk.userHalted) live.userHalted = true;
+          if (disk) {
+            if (inFlight()) {
+              // 在途：本页所知与磁盘取并集——在途改动还没影，谁也压不过谁，宁稳
+              halted = halted || !!disk.userHalted || !!disk.adoptedBy;
+            } else {
+              halted = !!disk.userHalted || !!disk.adoptedBy;
+              // 顺把手里的旧影更正过来，两个方向都算：下一回来信不必再跑这一趟
+              if (disk.adoptedBy) live.adoptedBy = disk.adoptedBy;
+              else delete live.adoptedBy;
+              if (disk.userHalted) live.userHalted = true;
+              else delete live.userHalted;
+            }
           }
         }
         // 查盘 await 的工夫里局面可能已变：用户亲手按停/主簿接管（内存物件同一份，重读即知）、
