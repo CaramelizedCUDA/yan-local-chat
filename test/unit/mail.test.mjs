@@ -29,7 +29,7 @@ test("信箱：投递→等信→认领→回执；同号再投判重", async ()
   const home = tmpHome(),
     { post, close } = await serve(home, { waitMs: 200 });
   try {
-    const posted = await post("/api/mail/post", { to: "conv-1", msgId: "m-1", from: "chief", payload: "去查一下" });
+    const posted = await post("/api/mail/post", { to: "conv-1", msgId: "m-1", taskId: "t-test", from: "chief", payload: "去查一下" });
     assert.deepEqual(posted.body, { posted: true, id: "m-1" });
     const { letters } = (await post("/api/mail/wait", {})).body;
     assert.equal(letters.length, 1);
@@ -45,7 +45,7 @@ test("信箱：投递→等信→认领→回执；同号再投判重", async ()
     assert.equal((await post("/api/mail/ack", { id: "m-1", owner: "page-a" })).body.ok, true);
     assert.equal(fs.existsSync(path.join(home, "m-1.json")), false);
     // 回执簿记着：同号再投、再回执都照实说不重复
-    assert.deepEqual(await post("/api/mail/post", { to: "conv-1", msgId: "m-1", payload: "再来" }), {
+    assert.deepEqual(await post("/api/mail/post", { to: "conv-1", msgId: "m-1", taskId: "t-test", payload: "再来" }), {
       status: 200,
       body: { posted: false, dup: true, id: "m-1" }
     });
@@ -60,7 +60,7 @@ test("信箱：租期过了能再领；认领超上限记死不再送", async ()
   const home = tmpHome(),
     { post, close } = await serve(home, { waitMs: 200, claimMinMs: 10 });
   try {
-    await post("/api/mail/post", { to: "conv-1", msgId: "m-2", payload: "一" });
+    await post("/api/mail/post", { to: "conv-1", msgId: "m-2", taskId: "t-test", payload: "一" });
     // 短租期领走不办事：过期后别人领得走（页面刷新、断连的恢复路）
     const short = await post("/api/mail/claim", { id: "m-2", owner: "page-a", ttl: 30 });
     assert.equal(short.body.claimed, true);
@@ -89,7 +89,7 @@ test("信箱：回执先记簿后销正本；带着回执的残信不再送、�
   const home = tmpHome(),
     { post, close } = await serve(home, { waitMs: 200 });
   try {
-    await post("/api/mail/post", { to: "conv-1", msgId: "m-9", payload: "一" });
+    await post("/api/mail/post", { to: "conv-1", msgId: "m-9", taskId: "t-test", payload: "一" });
     await post("/api/mail/claim", { id: "m-9", owner: "page-a" });
     assert.equal((await post("/api/mail/ack", { id: "m-9", owner: "page-a" })).body.ok, true);
     // 模拟先记簿后销正本半途崩的：回执簿里有号、正本又回来了
@@ -102,7 +102,23 @@ test("信箱：回执先记簿后销正本；带着回执的残信不再送、�
     assert.equal(claim.body.claimed, false);
     assert.equal(claim.body.gone, "acked");
     // 同号再投照样判重
-    assert.equal((await post("/api/mail/post", { to: "conv-1", msgId: "m-9", payload: "再来" })).body.dup, true);
+    assert.equal((await post("/api/mail/post", { to: "conv-1", msgId: "m-9", taskId: "t-test", payload: "再来" })).body.dup, true);
+  } finally {
+    close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("信箱：投递边界强制差事编号——没有 taskId 的信当场拒收", async () => {
+  const home = tmpHome(),
+    { post, close } = await serve(home, { waitMs: 200 });
+  try {
+    const denied = await post("/api/mail/post", { to: "conv-1", msgId: "m-noe", payload: "没挂号的" });
+    assert.ok(denied.body.error);
+    assert.match(denied.body.error, /taskId/);
+    // 空串也不行；挂号的照投
+    assert.ok((await post("/api/mail/post", { to: "conv-1", msgId: "m-noe2", payload: "空号", taskId: "" })).body.error);
+    assert.equal((await post("/api/mail/post", { to: "conv-1", msgId: "m-ok", payload: "挂了号的", taskId: "t-1" })).body.posted, true);
   } finally {
     close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -113,8 +129,8 @@ test("信箱：回执簿读不动宁可错回，绝不拿空簿抹掉旧回执",
   const home = tmpHome(),
     { post, close } = await serve(home, { waitMs: 200 });
   try {
-    await post("/api/mail/post", { to: "conv-1", msgId: "m-a", payload: "一" });
-    await post("/api/mail/post", { to: "conv-1", msgId: "m-b", payload: "二" });
+    await post("/api/mail/post", { to: "conv-1", msgId: "m-a", taskId: "t-test", payload: "一" });
+    await post("/api/mail/post", { to: "conv-1", msgId: "m-b", taskId: "t-test", payload: "二" });
     await post("/api/mail/claim", { id: "m-a", owner: "page-a" });
     await post("/api/mail/ack", { id: "m-a", owner: "page-a" });
     await post("/api/mail/claim", { id: "m-b", owner: "page-a" });
@@ -127,7 +143,7 @@ test("信箱：回执簿读不动宁可错回，绝不拿空簿抹掉旧回执",
     assert.equal(fs.readFileSync(path.join(home, "acked-ids.json"), "utf8"), "{不是json");
     assert.equal(fs.existsSync(path.join(home, "m-b.json")), true);
     assert.ok((await post("/api/mail/wait", {})).body.error);
-    assert.ok((await post("/api/mail/post", { to: "conv-1", msgId: "m-a", payload: "重放" })).body.error);
+    assert.ok((await post("/api/mail/post", { to: "conv-1", msgId: "m-a", taskId: "t-test", payload: "重放" })).body.error);
     // 修好后照常：两个号都在簿里
     fs.writeFileSync(path.join(home, "acked-ids.json"), JSON.stringify({ 言: "信箱 · 回执簿", ids: ["m-a"] }));
     assert.equal((await post("/api/mail/ack", { id: "m-b", owner: "page-a" })).body.ok, true);
@@ -143,8 +159,8 @@ test("信箱：重启桥接（同目录另起一份）未回执的信原样可�
   const home = tmpHome(),
     first = await serve(home, { waitMs: 200 });
   try {
-    await first.post("/api/mail/post", { to: "conv-1", msgId: "m-old", payload: "留着" });
-    await first.post("/api/mail/post", { to: "conv-1", msgId: "m-done", payload: "办过" });
+    await first.post("/api/mail/post", { to: "conv-1", msgId: "m-old", taskId: "t-test", payload: "留着" });
+    await first.post("/api/mail/post", { to: "conv-1", msgId: "m-done", taskId: "t-test", payload: "办过" });
     await first.post("/api/mail/claim", { id: "m-done", owner: "page-a" });
     await first.post("/api/mail/ack", { id: "m-done", owner: "page-a" });
   } finally {
@@ -157,7 +173,7 @@ test("信箱：重启桥接（同目录另起一份）未回执的信原样可�
       letters.map(letter => letter.id),
       ["m-old"]
     );
-    assert.equal((await second.post("/api/mail/post", { to: "conv-1", msgId: "m-done", payload: "重放" })).body.dup, true);
+    assert.equal((await second.post("/api/mail/post", { to: "conv-1", msgId: "m-done", taskId: "t-test", payload: "重放" })).body.dup, true);
     assert.equal((await second.post("/api/mail/claim", { id: "m-old", owner: "page-b" })).body.claimed, true);
   } finally {
     second.close();

@@ -64,6 +64,10 @@ module.exports = function createMail({ home, route = jsonRoute, waitMs = WAIT_MS
     if (!to) throw Error("缺少去向");
     const payload = String(body.payload ?? "");
     if (!payload.trim()) throw Error("缺少内容");
+    // 投递边界强制任务身份（规范 §4.3）：没有 taskId 的跨 Bot 指令会让重派防环落空——
+    // 防环账按 taskId 记，空任务身份的信封封都是头一回，踢起皮球来没人喊停
+    const taskId = String(body.taskId || "");
+    if (!taskId.trim()) throw Error("缺少 taskId：每条跨 Bot 指令都要挂差事编号，哪怕一两句的问询也算一件差");
     const id = validId(body.msgId) ? String(body.msgId) : `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     // 同号再来：已回执的或在途的都不再排第二份（重启后重放副作用指令也撞在这里）
     if (ackedIds().has(id) || fs.existsSync(letterFile(id))) return { posted: false, dup: true, id };

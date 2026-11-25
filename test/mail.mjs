@@ -18,7 +18,7 @@ await sleep(1200);
 const conv = `__yanState().conversations[0]`;
 const post = (msgId, payload) =>
   evalJs(
-    `fetch("/api/mail/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ to: ${conv}.id, msgId: ${JSON.stringify(msgId)}, from: "总调度", payload: ${JSON.stringify(payload)} }) }).then(r => r.json())`
+    `fetch("/api/mail/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ to: ${conv}.id, msgId: ${JSON.stringify(msgId)}, from: "总调度", taskId: "t-e2e", payload: ${JSON.stringify(payload)} }) }).then(r => r.json())`
   );
 const queueFile = id => `${HOME}/mail-queue/${id}.json`;
 const fileGone = async (id, timeout = 15000) => {

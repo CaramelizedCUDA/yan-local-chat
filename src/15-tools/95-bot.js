@@ -77,8 +77,16 @@ defineTool({
     const message = String(args.message || "").trim();
     if (!message) return { ok: false, content: "要传的话是空的", display: "空令" };
     const taskId = String(args.taskId || "").trim();
+    // 任务身份必须有（规范 §4.3）：没有 taskId 的差防环账记不上，信箱那头也会拒收——
+    // 一两句的问询也算一件差，给个编号便是
+    if (!taskId)
+      return {
+        ok: false,
+        content: t`缺 taskId：每条跨 Bot 指令都要挂差事编号。同一件差的来回用同一个号，重派到第 ${MAX_REASSIGNS} 回即转人工；无关的新差另起新号`,
+        display: "缺差事编号"
+      };
     let reassignCount = 0;
-    if (taskId) {
+    {
       // 防环账记在主簿自己的会话上：同一件差再派一回计一次，到限转人工——不递、也不许换名再发
       const book = (ctx.conversation.taskReassigns ||= {});
       reassignCount = Number(book[taskId]) || 0;

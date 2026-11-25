@@ -470,11 +470,11 @@
       properties: {
         bot: { type: "string", description: "名册编号或名字" },
         message: { type: "string", description: "要传的话" },
-        taskId: { type: "string", description: "差事编号：同一批事挂同一个，便于认重派" },
+        taskId: { type: "string", description: "差事编号（必填）：同一批事挂同一个，重派到第三回即转人工；无关的新差另起新号" },
         kind: { type: "string", description: "信的种类：progress 是进展回报，不叫醒收信方" },
         correlationId: { type: "string", description: "与来函对应的编号（回信认账用）" }
       },
-      required: ["bot", "message"]
+      required: ["bot", "message", "taskId"]
     }
   },
 

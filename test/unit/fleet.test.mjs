@@ -366,6 +366,20 @@ test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 f
   assert.equal(plainNames.includes("write_file"), true);
   assert.equal(plainNames.includes("fleet_send"), false);
 });
+test('防环：fleet_send 不挂差事编号当场拒发，信不进箱', async () => {
+  const chiefConv = convOf({ id: 'c-chief' }),
+    f = rig(chiefConv, [
+      { id: 'chief-1', role: 'chief', activeConversationId: 'c-chief' },
+      { id: 'w-1', role: 'worker', activeConversationId: 'c-w' }
+    ]),
+    send = f.TOOLS.get('fleet_send'),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal },
+    out = await send.run({}, { bot: 'w-1', message: '没挂号的差' }, ctx);
+  assert.equal(out.ok, false);
+  assert.match(out.content, /taskId/);
+  assert.equal(f.calls.posts.filter(item => item.path.endsWith('/post')).length, 0, '没挂号的信不该进箱');
+});
+
 test("重派防环：同一 taskId 派三回，第四回转人工不再递", async () => {
   const chiefConv = convOf({ id: "c-chief" }),
     f = rig(chiefConv, [
