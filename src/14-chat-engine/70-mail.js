@@ -371,7 +371,7 @@ async function deliverLetter(letter) {
           // 这页还揣着旧物件照常开工，就把主簿的接管绕过去了。租约同理：别处正答着（remoteBusy 在上头滤过一轮，
           // 认领往返间可能新松手/新上手）的也不开。磁盘读不动时宁稳：照本页所知办，不错杀
           const fresh = await bridge("/api/chats/load", chatLoadQuery(chatsDir(), [live.id]), AbortSignal.timeout(5000)).catch(() => null);
-          const disk = fresh?.items?.find(item => item.id === live.id);
+          const disk = fresh?.items?.find(item => item.id === live.id)?.conversation;
           if (disk?.adoptedBy || disk?.userHalted) {
             halted = true;
             // 顺把手里的旧影更正过来：下一回来信不必再跑这一趟
