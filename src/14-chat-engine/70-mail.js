@@ -104,6 +104,13 @@ function sleepUntilMail(box) {
     };
   });
 }
+// 回报的叫醒堰，按名册分：名册 Bot 的会话里按「止」是按住这只 Bot——一切自动开工（另起一答、断答续写）都停，
+// 只记账，等用户回来亲手放；普通对谈里按「止」只杀正在写的那一答，自己挂的定时与后台照醒收尾（老行为，
+// 见 reply-mail-lifecycle 的按止测试）。主簿接管着的一律不醒：放还前会话归主簿——这本就不是用户自己挂的活
+/** @param {Conversation} conversation */
+function reportWakeParked(conversation) {
+  return !!conversation.adoptedBy || (!!conversation.userHalted && !!botOf(conversation));
+}
 /** @param {Conversation} conversation */
 async function wakeWithReports(conversation, items) {
   if (!items.length || !store.conversations.some(c => c.id === conversation.id)) return;
@@ -141,8 +148,8 @@ async function wakeWithReports(conversation, items) {
     (conversation.heldReports ||= []).push(...items.map(item => ({ report: item.report, relay: relayOf(item) })));
     markDirty(conversation.id);
     saveStore();
-    // 用户叫停过、主簿接管着的不自动续写——停机封印只能由用户亲手解（见 prepareTurn），回报照记账，等下次开工
-    if (last.status === "interrupted" && ready && !conversation.userHalted && !conversation.adoptedBy)
+    // 叫停/接管的能不能自动续写，照名册分堰（见 reportWakeParked）；回报照记账，等下次开工
+    if (last.status === "interrupted" && ready && !reportWakeParked(conversation))
       void resumeAnswer(conversation, last, profile, { auto: true });
     return;
   }
@@ -157,15 +164,18 @@ async function wakeWithReports(conversation, items) {
     timestamp: now(),
     relay: items.map(relayOf)
   };
-  if (ready) return void startTurn(conversation, user, profile, { follow: false });
-  // 没有可用的模型或余墨已尽：回报先记下，等用户换了模型再问
+  // 停摆与断答续写同一把尺（见 reportWakeParked）：名册 Bot 的会话里按停一切全拦，普通对谈照老行为醒
+  const parked = reportWakeParked(conversation);
+  if (ready && !parked) return void startTurn(conversation, user, profile, { follow: false });
+  // 叫停/接管/没有可用的模型或余墨已尽：回报先记下，等用户回来或换了模型再问
   conversation.messages.push(user);
   conversation.updatedAt = now();
   markDirty(conversation.id);
   saveStore();
   if (currentId === conversation.id && view === "chat") renderConversation();
   else renderHistory();
-  toast(profile ? t("余墨已尽，帮手的回报先记下了") : t("没有可用的模型，帮手的回报先记下了"));
+  if (parked) toast(t("已叫停，帮手的回报先记下了"));
+  else toast(profile ? t("余墨已尽，帮手的回报先记下了") : t("没有可用的模型，帮手的回报先记下了"));
 }
 // 断着时记下的回报交给开工的这一答：行迹里落一步「回报」，随后当即递上。派它的那一步已不在眼前这条路上的（重答把那一答收成了版本）不递，
 // 免得张冠李戴。返回交出去的几项，这一答一个字没等到就又断了，原样还回去

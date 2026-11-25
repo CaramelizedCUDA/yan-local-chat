@@ -26,8 +26,8 @@ async function prepareTurn(c, { fresh = false, auto = false } = {}) {
     delete live.userHalted;
     markDirty(live.id);
   }
-  // 自动恢复撞上停摆/接管：不开。认领往返的工夫里用户可能刚按停——重读当前这份再定
-  if (auto && (live.userHalted || live.adoptedBy)) return false;
+  // 自动恢复撞上停摆/接管：不开。认领往返的工夫里用户可能刚按停——重读当前这份再定；堰按名册分（见 reportWakeParked）
+  if (auto && reportWakeParked(live)) return false;
   return !conversationRunning(c.id) && (fresh || store.conversations.includes(c));
 }
 // 任何开工入口都认这一道：正文、新对话、旁注、续帮手与回报。目录准备由各入口按需做；
