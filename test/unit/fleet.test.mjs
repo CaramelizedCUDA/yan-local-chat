@@ -648,25 +648,45 @@ test("尾部折叠：进展留影不挡空回报归并——影子留原地，�
   assert.equal(conv2.messages.some(m => m.id === "u-relay"), true, "正经来信压着，什么都不折");
   assert.equal((conv2.heldReports || []).length, 0);
 });
-test("停摆闸：按停之后后台回报不另开一答——照记下，等用户回来", async () => {
+test("停摆闸按名册分堰：名册 Bot 的会话按停全拦照记下；普通对谈照老行为醒", async () => {
+  const stepX = { id: "st-park", name: "run_command", status: "done", title: "跑事" };
+  // 名册 Bot 的会话：按「止」是按住这只 Bot——回报不许另开一答，照记下
   const conv = convOf({ id: "c-park" }),
-    f = rig(conv),
-    stepX = { id: "st-park", name: "run_command", status: "done", title: "跑事" };
-  // 用户在作答途中按了「止」：答成 stopped，封印落下
+    f = rig(conv, [{ id: "w-1", role: "worker", activeConversationId: "c-park" }]);
   conv.userHalted = true;
   conv.messages.push(
     { id: "u-0", role: "user", content: "干活" },
     { id: "a-stop", role: "assistant", status: "stopped", content: "半截", steps: [stepX] }
   );
   await f.wakeWithReports(conv, [{ step: stepX, report: "后台跑完了" }]);
-  assert.equal(f.calls.starts, 0, "按停之后回报不许另开一答");
+  assert.equal(f.calls.starts, 0, "名册会话里按停，回报不许另开一答");
   const recorded = conv.messages.at(-1);
   assert.equal(recorded.role, "user", "回报照记成消息");
   assert.equal(recorded.content, "后台跑完了");
   assert.ok(recorded.relay?.length, "凭据跟着");
-  // 对照：没按停的，同一笔回报照开一答
+  // 普通对谈（无名册位）：按停只杀正在写的那一答，后台回报照醒收尾（老行为）
+  const mine = convOf({ id: "c-mine" }),
+    fm = rig(mine);
+  mine.userHalted = true;
+  mine.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-stop", role: "assistant", status: "stopped", content: "半截", steps: [stepX] }
+  );
+  await fm.wakeWithReports(mine, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(fm.calls.starts, 1, "普通对谈里自己挂的后台照醒——老行为不动");
+  // 主簿接管着的：不管名册不名册都不醒
+  const adopted = convOf({ id: "c-adopted" }),
+    fa = rig(adopted);
+  adopted.adoptedBy = "chief-1";
+  adopted.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-x", role: "assistant", status: "complete", content: "答完了", steps: [stepX] }
+  );
+  await fa.wakeWithReports(adopted, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(fa.calls.starts, 0, "接管着的一律不醒");
+  // 对照：名册会话没按停的，同一笔回报照开一答
   const conv2 = convOf({ id: "c-park2" }),
-    f2 = rig(conv2);
+    f2 = rig(conv2, [{ id: "w-1", role: "worker", activeConversationId: "c-park2" }]);
   conv2.messages.push(
     { id: "u-0", role: "user", content: "干活" },
     { id: "a-ok", role: "assistant", status: "complete", content: "答完了", steps: [stepX] }
