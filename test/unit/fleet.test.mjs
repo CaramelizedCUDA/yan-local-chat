@@ -13,13 +13,15 @@ const createLocks = require("../../server/work/locks.js");
 
 const root = path.resolve("test/.tmp/fleet"),
   other = path.resolve("test/.tmp/fleet-other");
-rmSync(root, { recursive: true, force: true });
-rmSync(other, { recursive: true, force: true });
+// Windows 上被杀的进程咽气有延迟（taskkill 放手即回）：cwd 还锁着临时目录，rmdir 撞上 EBUSY——加几拍重试
+const rmrf = dir => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+rmrf(root);
+rmrf(other);
 mkdirSync(root, { recursive: true });
 mkdirSync(other, { recursive: true });
 after(() => {
-  rmSync(root, { recursive: true, force: true });
-  rmSync(other, { recursive: true, force: true });
+  rmrf(root);
+  rmrf(other);
 });
 // 名册：readonly 稽核、serialized 写型（各一只不限域的与一只拴在 root 的）
 const ROSTER = {
@@ -297,6 +299,94 @@ test("写护栏：桥接与页面的只读判定同尺——样例指令两边�
     assert.equal(serverJudge(command), f.isReadOnlyCommand(command), `判定分歧：${command}`);
 });
 
+test("写护栏：图的写也进名册护栏——只读档拒、写型档照写认版本", async () => {
+  const denied = await call("intent", { bot: "auditor", data: { nodes: [] }, base: "" });
+  assert.equal(denied.status, 400);
+  assert.match(denied.data.error, /只读/);
+  const ok = await call("intent", { bot: "writer", data: { nodes: [] }, base: "" });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data).slice(0, 200));
+  assert.ok(ok.data.version, "写成了要回版本");
+  assert.equal(existsSync(path.join(root, ".yan", "图.json")), true);
+  // 版本对不上：冲突交回，不互相覆盖
+  const conflict = await call("intent", { bot: "writer", data: { nodes: [] }, base: "对不上的版本" });
+  assert.equal(conflict.data.conflict, true);
+});
+test("票径：onJob 在溅出进程的同一刻同步回调——锁移交不等等待落定", async () => {
+  const createShell = require("../../server/work/shell.js"),
+    shell = createShell({ toolEnv: env => env }),
+    { killTree } = require("../../server/platform.js"),
+    // 短睡即可：断言只关同步性。立刻杀壳时孙进程可能还没挂进树、被 taskkill 漏收成孤儿——别让它活得比整套测试久
+    sleeper = process.platform === "win32" ? "powershell -c Start-Sleep -Seconds 2" : "sleep 2";
+  let captured = null;
+  const pending = shell.runForeground(sleeper, root, false, 3000, undefined, "t-onjob-1", false, job => (captured = job));
+  // 不等落定：溅出与回调是同步的——这正是锁能抢在响应断开之前过继给 job.ended 的根据
+  assert.ok(captured, "onJob 要同步回调，等 promise 落定就晚了");
+  assert.equal(typeof captured.ended?.then, "function", "job.ended 要是承诺，锁才有所依附");
+  killTree(captured.child);
+  await captured.ended;
+  await pending.catch(() => {});
+});
+
+test("游目执行闸：桥接按名册真本拦浏览器服务——none 档会话拒，普通会话与普通服务放行到下一道", async () => {
+  const createMcp = require("../../server/mcp/index.js"),
+    mcp = createMcp({
+      version: "test",
+      toolEnv: env => env,
+      roster: () => ({
+        bots: [
+          { id: "scribe", browserPolicy: "none", activeConversationId: "c-scribe" },
+          { id: "surfer", browserPolicy: "foreground_exclusive", activeConversationId: "c-surfer" }
+        ]
+      })
+    }),
+    stage = { command: "node", args: ["x.js"], stage: {} };
+  const ask = async body => {
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]);
+    let status = 0,
+      text = "";
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      _l: {},
+      on(n, fn) {
+        (this._l[n] ||= []).push(fn);
+        return this;
+      },
+      once(n, fn) {
+        return this.on(n, fn);
+      },
+      removeListener() {
+        return this;
+      },
+      writeHead(code) {
+        status = code;
+      },
+      end(chunk) {
+        text = String(chunk || "");
+        this.writableEnded = true;
+        for (const fn of this._l.finish || []) fn();
+      }
+    };
+    await mcp.routes["POST /api/mcp/call"](req, res);
+    return { status, data: JSON.parse(text || "{}") };
+  };
+  // none 档的会话调浏览器服务：桥接真本认得出，哪怕页面镜像还不知道自己是 Bot
+  const denied = await ask({ server: "游目", config: stage, tool: "browser_tabs", conversation: "c-scribe" });
+  assert.equal(denied.status, 400);
+  assert.match(denied.data.error, /browserPolicy/);
+  // 没报会话编号（旧页面）、或非浏览器服务、或非 none 档：这道闸都不拦（后面的登记检查照规矩办）
+  for (const [label, body] of [
+    ["不带会话编号", { server: "游目", config: stage, tool: "browser_tabs" }],
+    ["非 none 档", { server: "游目", config: stage, tool: "browser_tabs", conversation: "c-surfer" }],
+    ["none 档但普通服务", { server: "算盘", config: { command: "node" }, tool: "add", conversation: "c-scribe" }]
+  ]) {
+    const out = await ask(body);
+    assert.equal(out.status, 400);
+    assert.match(out.data.error, /未登记/, `${label} 不该被名册闸拦下`);
+  }
+});
+
 // ---------- 页面侧：接管、进展回报、防环、过滤 ----------
 const convOf = (extra = {}) => ({
   id: "c-1",
@@ -342,7 +432,10 @@ function rig(conversation, bots = []) {
           calls.posts.push({ path, body });
           if (path.endsWith("/claim")) return { claimed: true };
           if (path.endsWith("/post")) return { posted: true, id: "m-x" };
-          if (path.endsWith("/api/chats/load")) return { items: (calls.disk || []).filter(item => body.ids?.includes(item.id)) };
+          if (path.endsWith("/api/chats/load")) {
+            if (calls.loadGate) await calls.loadGate;
+            return { items: (calls.disk || []).filter(item => body.ids?.includes(item.id)) };
+          }
           return {};
         };
         pendingApprovals.clear();
@@ -407,6 +500,34 @@ test("接管：普通会话也收得归——按标题认，放还照旧；开�
   delete conv.adoptedBy;
   await f.deliverLetter(letter("m-a3", { to: conv.id }));
   assert.equal(f.calls.starts, 1);
+});
+test("开工竞态：查盘的工夫里按停/先开一轮，落定后都不再新开工", async () => {
+  const conv = convOf({ id: "c-race" }),
+    f = rig(conv);
+  // 场景一：查盘 await 期间用户亲手按停——内存物件同一份，落定后重读要认账
+  let release;
+  f.calls.loadGate = new Promise(r => (release = r));
+  const d1 = f.deliverLetter(letter("m-r1", { to: conv.id }));
+  await new Promise(r => setTimeout(r, 20));
+  conv.userHalted = true;
+  release();
+  await d1;
+  assert.equal(f.calls.starts, 0, "查盘期间按的停，旧快照不许开工");
+  assert.equal(conv.messages.some(m => m.mailId === "m-r1"), true, "信仍要落册");
+  // 场景二：查盘期间这头先手动开了一轮——再开一轮会顶掉它的 job 登记，要改走补言
+  delete conv.userHalted;
+  const host = { id: "a-live", role: "assistant", status: "streaming", content: "", reasoning: "", steps: [] };
+  conv.messages.push({ id: "u-x", role: "user", content: "手动开的一轮" }, host);
+  f.calls.loadGate = new Promise(r => (release = r));
+  const d2 = f.deliverLetter(letter("m-r2", { to: conv.id }));
+  await new Promise(r => setTimeout(r, 20));
+  const job = { assistantId: "a-live", queue: [], reading: false };
+  f.requestJobs.set(conv.id, job);
+  release();
+  await d2;
+  assert.equal(f.calls.starts, 0, "已有一轮在跑，不许再开一轮");
+  assert.equal(job.queue.length, 1, "信要改走补言递进行在跑的这一答");
+  f.requestJobs.delete(conv.id);
 });
 test("进展回报（kind:progress）：只登记不开工；普通令照常开", async () => {
   const conv = convOf(),
