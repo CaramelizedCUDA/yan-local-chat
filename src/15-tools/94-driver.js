@@ -1,6 +1,23 @@
 // 言 · 工具 · SessionDriver：把「会话」收成统一的四动词 send/halt/status/readTrace，名册上的 Bot 按 driver 字段选实现。
 // 现在只有 native（言自己的对话）；ACP 会话的驱动后续挂进同一张表。
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
+// 名册面板的写锁灯：认桥接手里真实捂着的目录写锁（/api/work/locks），不拿页面答题租约（leaseHold）冒充——
+// 租约是「哪页在答」的十五日心跳，与后台持锁任务全不相干。缓存随面板开阖与常刷更新，差一两拍无妨：灯是给人看的
+/** @type {string[]} 桥接此刻捂着的目录写锁（规范路径小写键） */
+let fleetWriteLocks = [];
+async function refreshFleetWriteLocks() {
+  try {
+    const { dirs } = await storeBridge("/api/work/locks", {});
+    if (Array.isArray(dirs)) fleetWriteLocks = dirs;
+  } catch {
+    // 桥接不在：留旧影，下一刷再正
+  }
+}
+// 这段对话的目录此刻有没有被桥接的写锁捂着： bot 的写型指令/写文件在跑或排队兑现时灯亮
+function fleetWriteLocked(conversation) {
+  const root = workRoot(conversation);
+  return !!root && fleetWriteLocks.some(dir => dirsOverlap(dir, root));
+}
 const SessionDrivers = {
   native: {
     driver: "native",
@@ -48,7 +65,7 @@ const SessionDrivers = {
               : "idle",
         waitingApproval: approvals.length > 0,
         waitingSince: approvals.length ? Math.min(...approvals.map(item => item.since || 0)) || null : null,
-        holdingWriteLock: leaseHold.has(conversationId),
+        holdingWriteLock: fleetWriteLocked(c),
         driver: "native"
       };
     },

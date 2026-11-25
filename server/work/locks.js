@@ -147,5 +147,5 @@ module.exports = function createLocks() {
   async function lockDir(dir, signal) {
     return acquireDir(lockKey(await canonical(dir)), signal);
   }
-  return { lockFile, lockDir, canonical };
+  return { lockFile, lockDir, canonical, heldDirs: () => [...dirHeld] };
 };

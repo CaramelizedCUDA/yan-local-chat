@@ -270,6 +270,7 @@ function rig(conversation, bots = []) {
       "pendingApprovals",
       "leaseHold",
       "requestJobs",
+      "fleetWriteLocks",
       "TOOLS",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
@@ -438,7 +439,7 @@ test("点卯行：待定夺的亮徽标带挂起时长；持写锁/在跑的给�
     };
   // 后台请示挂了一分多钟 + 写锁在手：行上要有「待你定夺 · 时长」徽标、持写锁、中止钮、waiting 态
   f.pendingApprovals.set("ap-1", { conversationId: "c-b1", since: Date.now() - 65000 });
-  f.leaseHold.add("c-b1");
+  f.fleetWriteLocks.push("/w");
   const row = f.fleetRow(bot);
   assert.match(row, /fleet-await/);
   assert.match(row, /待你定夺 · /);
@@ -447,7 +448,7 @@ test("点卯行：待定夺的亮徽标带挂起时长；持写锁/在跑的给�
   assert.match(row, /fleet-state-text">候批/);
   // 闲着的：徽标、锁、中止钮一概没有
   f.pendingApprovals.clear();
-  f.leaseHold.clear();
+  f.fleetWriteLocks.length = 0;
   const idle = f.fleetRow(bot);
   assert.equal(idle.includes("fleet-await"), false);
   assert.equal(idle.includes("data-fleet-stop"), false);

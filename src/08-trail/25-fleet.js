@@ -46,7 +46,8 @@ function openFleetPanel() {
   if (!modal) return;
   showNow(modal);
   if (!modal.contains(document.activeElement)) modal.focus({ preventScroll: true });
-  void syncBots().then(renderFleetPanel);
+  // 写锁灯认桥接真锁：开窗与常刷都先补一拍再画
+  void Promise.all([syncBots(), refreshFleetWriteLocks()]).then(renderFleetPanel);
 }
 function closeFleetPanel() {
   const modal = $("#fleetModal");
@@ -67,14 +68,12 @@ function bindFleetEvents() {
     if (event.key === "Tab") trapModalFocus(event, $("#fleetModal"));
   });
   $("#fleetBody").addEventListener("click", event => {
-    // 中止释放写锁：刹住会话即交还租约（40-leases 的巡视也会把没在跑的清掉，这里当场抹掉给面板看）
+    // 「止」是用户亲手按的：走用户停机入口（byUser 真）——记下 userHalted，信箱来信只登记不再自动开工，
+    // 直到用户再发话。借主簿的手（byUser 假）刹一程不算数：信一到它又爬起来，用户明明按过停
     const stop = event.target.closest("[data-fleet-stop]");
     if (stop) {
       const bot = allBots().find(item => item.id === stop.dataset.fleetStop);
-      if (bot) {
-        leaseHold.delete(bot.activeConversationId);
-        void sessionDriver(bot).halt(bot.activeConversationId, { byUser: false }).then(renderFleetPanel);
-      }
+      if (bot) void sessionDriver(bot).halt(bot.activeConversationId, { byUser: true }).then(renderFleetPanel);
       event.stopPropagation();
       return;
     }
@@ -86,10 +85,10 @@ function bindFleetEvents() {
       openConversation(bot.activeConversationId);
     }
   });
-  // 徽标常刷（待定夺的要人看）；开窗期间一并重画名册——状态与挂起时长在变
+  // 徽标常刷（待定夺的要人看）；开窗期间一并重画名册——状态与挂起时长在变。写锁灯跟着真锁走，先补一拍再画
   setInterval(() => {
     renderFleetBadge();
-    if (fleetPanelOpen()) renderFleetPanel();
+    if (fleetPanelOpen()) void refreshFleetWriteLocks().then(renderFleetPanel);
   }, 2000);
 }
 // 点卯的窗与差遣的窗同层：Esc 收最上面那一层
