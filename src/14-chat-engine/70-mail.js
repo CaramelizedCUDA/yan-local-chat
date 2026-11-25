@@ -325,13 +325,9 @@ async function deliverLetter(letter) {
         mailId: letter.id,
         relay: [{ kind: "mail", title: String(letter.from || ""), ok: true }]
       };
-      const running = requestJob(live.id),
-        host = running && live.messages.find(message => message.id === running.assistantId);
-      // 进展回报（kind:progress）永不进补言队列：补言会落进正在作答的推理里、回合边界还会再递一回——
-      // 进展只是留个影，记下便罢，等它下次醒着自己看（规范 §4.2：不叫醒、不打断）
-      if (host?.status === "streaming" && letter.kind !== "progress") {
-        // 正在作答：照补言的路子递进这一答——行迹里落一步「补言」，回合边界递上。
-        // 编号记在步骤上：这份照落盘就是凭据，没递到前断的（刷新、叫停）靠它找回（见 recoverMailOrphans）
+      // 照补言的路子递进正在作答的这一答——行迹里落一步「补言」，回合边界递上。
+      // 编号记在步骤上：这份照落盘就是凭据，没递到前断的（刷新、叫停）靠它找回（见 recoverMailOrphans）
+      const supplement = (host, running) => {
         /** @type {Step} */
         const step = {
           id: `note_${uid().slice(0, 8)}`,
@@ -349,7 +345,13 @@ async function deliverLetter(letter) {
         (host.steps ||= []).push(step);
         refreshSteps(host);
         if (running.reading) watchSteer(running, host);
-      } else {
+      };
+      const running = requestJob(live.id),
+        host = running && live.messages.find(message => message.id === running.assistantId);
+      // 进展回报（kind:progress）永不进补言队列：补言会落进正在作答的推理里、回合边界还会再递一回——
+      // 进展只是留个影，记下便罢，等它下次醒着自己看（规范 §4.2：不叫醒、不打断）
+      if (host?.status === "streaming" && letter.kind !== "progress") supplement(host, running);
+      else {
         // 没在作答：模型可用就由这封信开一问（startTurn 会把它写进册）；叫停过的、主簿接管着的、纯进展回报的、
         // 没有可用的模型或余墨已尽的只记下不自动开工——接管的等主簿放还，进展回报留给它下次醒着自己看
         let halted = !!live.userHalted || !!live.adoptedBy;
@@ -366,11 +368,21 @@ async function deliverLetter(letter) {
             if (disk.userHalted) live.userHalted = true;
           }
         }
-        const profile = halted || letter.kind === "progress" ? null : activeProfile(live);
-        if (profile && !quotaBlocked(profile) && !runningElsewhere(live.id)) void startTurn(live, user, profile, { follow: false });
+        // 查盘 await 的工夫里局面可能已变：用户亲手按停/主簿接管（内存物件同一份，重读即知）、
+        // 这段会话被删了，或这头先手动开了一轮——再开一轮会顶掉那一轮的 job 登记。落子前重估一遍：
+        // 已在作答的改走补言，停摆/接管/删掉的只登记
+        const runningNow = requestJob(live.id),
+          hostNow = runningNow && live.messages.find(message => message.id === runningNow.assistantId),
+          gone = !store.conversations.includes(live);
+        halted = halted || !!live.userHalted || !!live.adoptedBy;
+        if (!gone && hostNow?.status === "streaming" && letter.kind !== "progress") supplement(hostNow, runningNow);
         else {
-          live.messages.push(user);
-          live.updatedAt = now();
+          const profile = halted || letter.kind === "progress" ? null : activeProfile(live);
+          if (!gone && profile && !quotaBlocked(profile) && !runningElsewhere(live.id)) void startTurn(live, user, profile, { follow: false });
+          else if (!gone) {
+            live.messages.push(user);
+            live.updatedAt = now();
+          }
         }
         if (currentId === live.id && view === "chat") renderConversation();
         else renderHistory();
