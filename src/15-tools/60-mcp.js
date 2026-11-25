@@ -111,6 +111,17 @@ function mcpReadOnly(spec, server) {
       (Array.isArray(config.readOnlyTools) && config.readOnlyTools.includes(spec.name)))
   );
 }
+// 这个服务是不是浏览器：游目（内建 stage 配置）算。名册 browserPolicy 为 none 的位，内联、按需两条路都不许摸到它
+function mcpIsBrowser(server) {
+  const config = mcpConfigs()[server];
+  return server === STAGE_SERVER || !!config?.stage;
+}
+// 名册位动得了这个服务吗：browserPolicy 为 none 的位碰不到浏览器服务（内联摊开的按 usesBrowser 在注册表层拦，
+// 按需的 mcp_describe/mcp_call 在目录与调用两处拦）
+/** @param {string} server @param {object|null} bot */
+function mcpBrowserBlocked(server, bot) {
+  return bot?.browserPolicy === "none" && mcpIsBrowser(server);
+}
 // 逐件摊开的：名字写成 mcp__服务__工具（接口只认字母数字与 _-，最长 64），说明与参数用服务端自带的
 /**
  * @param {McpToolSpec} spec
@@ -123,6 +134,8 @@ function mcpInlineTool(server, spec) {
     label: server,
     mcp: true,
     server,
+    // 浏览器服务的内联工具按 usesBrowser 记：browserPolicy 为 none 的名册位在注册表层就被滤掉
+    usesBrowser: mcpIsBrowser(server) || undefined,
     schema: { description: spec.description || spec.title || spec.name, parameters: spec.inputSchema },
     lookup: readOnly,
     parallel: readOnly,
@@ -155,8 +168,10 @@ const MCP_LAZY_TOOLS = [
     mcp: true,
     // 旁注也给：目录只列只读的几件，mcp_call 也只放这几件（逐件摊开的同此，见 mcpInlineTool 的 lookup）
     lookup: true,
-    offer: ctx => mcpLazyServers(ctx.preset).some(server => mcpServerTools(server, ctx.lookup).length),
-    vars: ctx => ({ directory: mcpDirectory(ctx.preset, ctx.lookup) }),
+    // 浏览器服务对 browserPolicy 为 none 的名册位连目录都不列——看不见也就起不了调它的心
+    offer: ctx =>
+      mcpLazyServers(ctx.preset).some(server => !mcpBrowserBlocked(server, ctx.bot) && mcpServerTools(server, ctx.lookup).length),
+    vars: ctx => ({ directory: mcpDirectory(ctx.preset, ctx.lookup, ctx.bot) }),
     parallel: true,
     cache: true,
     run(step, args, ctx) {
@@ -180,7 +195,8 @@ const MCP_LAZY_TOOLS = [
     label: "MCP",
     mcp: true,
     lookup: true,
-    offer: ctx => mcpLazyServers(ctx.preset).some(server => mcpServerTools(server, ctx.lookup).length),
+    offer: ctx =>
+      mcpLazyServers(ctx.preset).some(server => !mcpBrowserBlocked(server, ctx.bot) && mcpServerTools(server, ctx.lookup).length),
     sideEffect: true,
     approval: mcpApprovalHtml,
     digest: true,
@@ -188,6 +204,9 @@ const MCP_LAZY_TOOLS = [
       const spec = mcp.servers[args.server]?.tools?.find(tool => tool.name === args.tool);
       step.title = `${args.server} · ${args.tool}`;
       if (!spec) return mcpUnknown(args.server, args.tool);
+      // 按需这条路的执行闸：目录滤掉了不代表它不会照名字硬调——浏览器服务对 none 档名册位一律不调
+      if (mcpBrowserBlocked(args.server, botOf(ctx.conversation)))
+        return { ok: false, content: t`名册browserPolicy 是 none，${args.server} 是浏览器服务，此处不调`, display: "名册护栏拦下" };
       if (ctx.lookup && !mcpReadOnly(spec, args.server))
         return { ok: false, content: t`旁注只查不改：${args.server} 的 ${args.tool} 不是只读的工具，此处不调`, display: "非只读" };
       // 外层只核了 server / tool；params 对着目标工具自己的参数表再理一遍
@@ -217,11 +236,11 @@ function mcpServerTools(server, lookup = false) {
   const tools = mcp.servers[server]?.tools || [];
   return lookup ? tools.filter(tool => mcpReadOnly(tool, server)) : tools;
 }
-// 目录：一服务一段，一件一行（名字与说明的头一句）；只读的标出来
-/** @param {Preset|null} preset @param {boolean} [lookup] */
-function mcpDirectory(preset, lookup = false) {
+// 目录：一服务一段，一件一行（名字与说明的头一句）；只读的标出来。browserPolicy 为 none 的名册位看不到浏览器服务
+/** @param {Preset|null} preset @param {boolean} [lookup] @param {object|null} [bot] */
+function mcpDirectory(preset, lookup = false, bot = null) {
   return mcpLazyServers(preset)
-    .filter(server => mcpServerTools(server, lookup).length)
+    .filter(server => !mcpBrowserBlocked(server, bot) && mcpServerTools(server, lookup).length)
     .map(server => {
       const state = mcp.servers[server],
         head = [state.server?.title || state.server?.name, state.server?.description].filter(Boolean).join("：");
@@ -257,6 +276,9 @@ async function runMcpTool(step, server, tool, args, ctx) {
     spec = mcp.servers[server]?.tools?.find(item => item.name === tool);
   // 预设没挑这个服务：照着名字调来的也不跑
   if (!config || !spec || !presetAllows(presetOf(ctx.conversation), /** @type {Tool} */ ({ server }))) return mcpUnknown(server, tool);
+  // 执行层的总闸：内联照名字硬调的、按需 mcp_call 拐进来的都过这里——浏览器服务对 none 档名册位一律不调
+  if (mcpBrowserBlocked(server, botOf(ctx.conversation)))
+    return { ok: false, content: t`名册browserPolicy 是 none，${server} 是浏览器服务，此处不调`, display: "名册护栏拦下" };
   step.title ||= spec.title || tool;
   step.code = JSON.stringify(args, null, 2);
   // 守的关口刚批过这一步（见 keepHook）：不再另问
