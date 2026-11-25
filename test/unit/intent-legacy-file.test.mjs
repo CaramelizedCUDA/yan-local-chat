@@ -18,7 +18,9 @@ function bridge(dir) {
     },
     resolveWorkdir: value => path.resolve(value),
     targetOf: async (workdir, body) => path.join(workdir, body.path),
-    lockFile: async () => () => {}
+    lockFile: async () => () => {},
+    // 名册写护栏的入口：普通对谈（不带名册归属）退为文件锁——mock 与 lockWrite 的这个分支同形
+    lockWrite: async () => () => {}
   };
   const route = createIntent(work)["POST /api/work/intent"];
   return async body => {
