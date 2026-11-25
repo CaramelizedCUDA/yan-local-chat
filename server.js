@@ -220,7 +220,9 @@ const MCP = require("./server/mcp/index.js")({
   version: APP_VERSION,
   toolEnv: ENV.apply,
   // 游目自己的浏览器拼成整条；起 Playwright 的 MCP 时补齐游目要的接法（调试口、放行来源、窗口挪到屏幕外，并不占任务栏），见 server/stage.js
-  prepare: config => STAGE_LIB.prepareMcp(config, { root: STORE.paths().root, bridgePort: PORT, offscreen: hideFromTaskbar })
+  prepare: config => STAGE_LIB.prepareMcp(config, { root: STORE.paths().root, bridgePort: PORT, offscreen: hideFromTaskbar }),
+  // 名册 browserPolicy 的桥接侧执行闸按真本查归属（请求时才取，与执事的写护栏同一个懒法）
+  roster: () => BOTS.load()
 });
 // 看台：替页面问出模型所用浏览器的调试地址，其余页面直连（见 server/stage.js）
 const STAGE = STAGE_LIB({ root: () => STORE.paths().root });

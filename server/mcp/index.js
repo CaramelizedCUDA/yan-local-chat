@@ -49,7 +49,7 @@ async function attachLinkedImages(result, config) {
     } catch {}
 }
 
-module.exports = function createMcp({ version, toolEnv, prepare = config => config }) {
+module.exports = function createMcp({ version, toolEnv, prepare = config => config, roster = () => ({ bots: [] }) }) {
   /** @type {Map<string, { key: string, client: McpClient, ready: Promise<McpClient> }>} */
   const clients = new Map();
   const keyOf = config => JSON.stringify(CONNECTION_KEYS.map(key => config[key]));
@@ -136,6 +136,15 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
     const signal = requestSignal(res);
     try {
       const body = await readJson(req);
+      // 名册 browserPolicy 的执行闸在桥接也守一道（页面的 botsCache 只是镜像——别页更新名册后，
+      // 还没同步的页面会当普通会话放行）：会话编号按名册真本反查归属，none 档不许调浏览器服务。
+      // 带 stage 接法的就是浏览器服务：游目自带的、人另接的 Playwright 都算
+      const caller = String(body.conversation || ""),
+        owner = caller ? (roster().bots || []).find(bot => bot.activeConversationId === caller) : null;
+      if (owner?.browserPolicy === "none" && body.config?.stage) {
+        sendJson(res, 400, { error: `名册里的 ${owner.id} 的 browserPolicy 是 none，不许调浏览器服务` });
+        return;
+      }
       // 只接受 /api/mcp/list 当前登记过的服务与连接配置。页面不能借调用接口临时
       // 起任意 MCP 进程、改远端地址或传入一件未列出的工具。
       const entry = clients.get(body.server);

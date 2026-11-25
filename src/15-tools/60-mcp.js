@@ -315,7 +315,8 @@ async function runMcpTool(step, server, tool, args, ctx) {
     const denied = flag && (await reviewGate(step, args, ctx, flag));
     if (denied) return denied;
   }
-  const data = await bridge("/api/mcp/call", { server, config, tool, arguments: args, timeout: config.timeout }, ctx.signal)
+  // 会话编号一并报上：桥接按名册真本反查归属，browserPolicy 的执行闸不凭页面镜像一面之词
+  const data = await bridge("/api/mcp/call", { server, config, tool, arguments: args, timeout: config.timeout, conversation: ctx.conversation?.id || "" }, ctx.signal)
     .catch(error => {
       // 桥接按当前清单拒绝了旧工具：让下一问重新拉清单，不持续展示过期工具。
       if (error.data?.toolsChanged) mcp.key = "";
