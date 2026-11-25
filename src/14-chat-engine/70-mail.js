@@ -203,9 +203,16 @@ function foldRelayTail(conversation, message) {
       ? // 信不是「为叫醒而起的回报」：它是收下的指令，得留在册。当空回报折掉，凭据正文会一起丢
         !!m.relay?.length && !m.relay.some(relay => relay?.kind === "mail")
       : m.role === "assistant" && m.status !== "streaming" && !m.content.trim() && !m.steps?.length;
-  if (at < 0 || !tail.length || !tail.every(empty) || (conversation.forks || []).some(fork => ids.has(fork.parentId))) return;
-  conversation.messages = conversation.messages.slice(0, at + 1);
-  const folded = tail
+  // 进展留影（kind:progress 的信）不算空回报、也不算正经输入：它只是影子——折掉会丢凭据正文，
+  // 拿它当边界又会让影子前面的空回报永远归并不了。看透它：留在原地，不挡归并
+  const shadow = m => m.role === "user" && m.mailKind === "progress";
+  if (at < 0 || !tail.length || !tail.every(m => empty(m) || shadow(m)) || (conversation.forks || []).some(fork => ids.has(fork.parentId)))
+    return;
+  // 只收空回报那些；影子留在原处，次序不动。一尾全是影子的没有可折之物，不动册也不动账
+  const removable = tail.filter(empty);
+  if (!removable.length) return;
+  conversation.messages = [...conversation.messages.slice(0, at + 1), ...tail.filter(m => !empty(m))];
+  const folded = removable
     .filter(m => m.role === "user")
     .flatMap(m => (m.relay || []).map((relay, i) => ({ report: i ? "" : m.content, relay })));
   conversation.heldReports = [...folded, ...(conversation.heldReports || [])];
