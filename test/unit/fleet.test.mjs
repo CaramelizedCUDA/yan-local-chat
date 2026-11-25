@@ -410,6 +410,7 @@ function rig(conversation, bots = []) {
       "leaseHold",
       "requestJobs",
       "fleetWriteLocks",
+      "wakeWithReports",
       "TOOLS",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
@@ -623,6 +624,51 @@ test("重派防环：同一 taskId 派三回，第四回转人工不再递", asy
   assert.match(fourth.content, /人定夺/);
   // 没递第四封：post 只走了三回
   assert.equal(f.calls.posts.filter(item => item.path.endsWith("/post")).length, 3);
+});
+test("防环：进展回报不占重派额度——同号 progress 发多少回都不计，正经差遣照计", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    f = rig(chiefConv, [
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "w-1", role: "worker", activeConversationId: "c-w" }
+    ]),
+    send = f.TOOLS.get("fleet_send"),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  // 同号进展发五回：账上一回都不计
+  for (let i = 0; i < 5; i++) {
+    const out = await send.run({}, { bot: "w-1", message: "进展流水", taskId: "差-9", kind: "progress" }, ctx);
+    assert.equal(out.ok, true, `进展第 ${i + 1} 回要照常递`);
+  }
+  assert.equal(chiefConv.taskReassigns?.["差-9"] || 0, 0, "进展不占额度");
+  // 正经差遣照计：三回之后第四回转人工
+  for (let i = 0; i < 3; i++) await send.run({}, { bot: "w-1", message: "接着办", taskId: "差-9" }, ctx);
+  assert.equal(chiefConv.taskReassigns["差-9"], 3);
+  const fourth = await send.run({}, { bot: "w-1", message: "接着办", taskId: "差-9" }, ctx);
+  assert.equal(fourth.display, "转人工");
+});
+test("断线恢复：末尾的进展留影不盖住断处——回报照记续写账，不另起一答", async () => {
+  const conv = convOf({ id: "c-wake" }),
+    f = rig(conv),
+    stepX = { id: "st-1", name: "run_command", status: "done", title: "跑事" };
+  // 前一答断着（error），断处底下又落了几封进展留影
+  conv.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-int", role: "assistant", status: "error", content: "半截", steps: [stepX] },
+    { id: "mailmsg_m-p9", role: "user", content: "进展流水一", mailId: "m-p9", mailKind: "progress", timestamp: 1 },
+    { id: "mailmsg_m-p10", role: "user", content: "进展流水二", mailId: "m-p10", mailKind: "progress", timestamp: 2 }
+  );
+  await f.wakeWithReports(conv, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(f.calls.starts, 0, "断处被影子盖住也不许另起一答");
+  assert.equal((conv.heldReports || []).length, 1, "回报要照续写的账记下");
+  // 对照：末尾是真来信（非进展）——那是正经输入，照开新一答
+  const conv2 = convOf({ id: "c-wake2" }),
+    f2 = rig(conv2);
+  conv2.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-int", role: "assistant", status: "error", content: "半截", steps: [stepX] },
+    { id: "mailmsg_m-n9", role: "user", content: "新的指令", mailId: "m-n9", timestamp: 1 }
+  );
+  await f2.wakeWithReports(conv2, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(f2.calls.starts, 1, "末尾是正经输入的照开新一答");
 });
 test("点卯行：待定夺的亮徽标带挂起时长；持写锁/在跑的给一键中止钮", () => {
   const conv = convOf({ id: "c-b1" }),

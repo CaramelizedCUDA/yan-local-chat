@@ -128,7 +128,15 @@ async function wakeWithReports(conversation, items) {
     ready = profile && !quotaBlocked(profile);
   // 上一答断着（断网中断、报错）：另起一答会在断处底下留一截，续上那一答时它就成了残留，主线也从此分成两头。
   // 回报先记在这段对话上（见 takeHeldReports）；中断且模型可用时直接续写，报错或不可用时留给下次开工。
-  const last = conversation.messages.at(-1);
+  // 末尾的进展留影（kind:progress 的信只落册不叫醒）不算数：它只是影子，不该盖住前一答的断处——
+  // 盖住了，续写就成了另起一答，断着的那一答从此分岔。越过它们找真正压底的一条
+  let last = null;
+  for (let at = conversation.messages.length - 1; at >= 0; at--) {
+    const message = conversation.messages[at];
+    if (message.role === "user" && message.mailKind === "progress") continue;
+    last = message;
+    break;
+  }
   if (last?.role === "assistant" && (last.status === "interrupted" || last.status === "error")) {
     (conversation.heldReports ||= []).push(...items.map(item => ({ report: item.report, relay: relayOf(item) })));
     markDirty(conversation.id);
@@ -323,6 +331,7 @@ async function deliverLetter(letter) {
         content: String(letter.payload || ""),
         timestamp: now(),
         mailId: letter.id,
+        mailKind: String(letter.kind || ""),
         relay: [{ kind: "mail", title: String(letter.from || ""), ok: true }]
       };
       // 照补言的路子递进正在作答的这一答——行迹里落一步「补言」，回合边界递上。

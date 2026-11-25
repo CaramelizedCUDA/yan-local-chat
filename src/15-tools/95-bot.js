@@ -95,7 +95,8 @@ defineTool({
         display: "缺差事编号"
       };
     let reassignCount = 0;
-    {
+    // 进展回报不是再派：不占防环额度——同一差事下的进展流水不该把正经差遣的账掏空（但 taskId 照挂，信箱那头认号）
+    if (String(args.kind || "") !== "progress") {
       // 防环账记在主簿自己的会话上：同一件差再派一回计一次，到限转人工——不递、也不许换名再发
       const book = (ctx.conversation.taskReassigns ||= {});
       reassignCount = Number(book[taskId]) || 0;
