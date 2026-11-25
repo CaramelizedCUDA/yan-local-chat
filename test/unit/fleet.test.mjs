@@ -107,12 +107,16 @@ test("写护栏：目录锁按真实路径归一认同一把——小写盘符�
     queued = locks
       .lockDir(root.toLowerCase() === root ? root : root.toLowerCase())
       .then(release => (order.push("lower"), release))
-      .catch(error => assert.fail(`小写盘符的锁申请出错：${error}`)),
-    aliased = locks
-      .lockDir(root + path.sep + ".")
-      .then(release => (order.push("alias"), release))
-      .catch(error => assert.fail(`别名的锁申请出错：${error}`));
-  await new Promise(resolve => setTimeout(resolve, 30));
+      .catch(error => assert.fail(`小写盘符的锁申请出错：${error}`));
+  // 逐条启动、逐条确认入队：realpath 完成的先后不定，两条一起放，入队次序就是赌——FIFO 的验证得先把次序钉死
+  for (let i = 0; i < 200 && locks.queuedDirs() < 1; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(locks.queuedDirs(), 1, "小写盘符的申请要先排进队");
+  const aliased = locks
+    .lockDir(root + path.sep + ".")
+    .then(release => (order.push("alias"), release))
+    .catch(error => assert.fail(`别名的锁申请出错：${error}`));
+  for (let i = 0; i < 200 && locks.queuedDirs() < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(locks.queuedDirs(), 2, "别名的申请也要排进队");
   assert.deepEqual(order, []);
   // FIFO：先排的小写盘符先拿到；握着不还，别名那条就得一直排——串行就是这么证的
   releaseA();
@@ -413,6 +417,7 @@ function rig(conversation, bots = []) {
       "fleetWriteLocks",
       "wakeWithReports",
       "foldRelayTail",
+      "dirtyChatIds",
       "TOOLS",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
@@ -642,6 +647,58 @@ test("尾部折叠：进展留影不挡空回报归并——影子留原地，�
   f2.foldRelayTail(conv2, interrupted2);
   assert.equal(conv2.messages.some(m => m.id === "u-relay"), true, "正经来信压着，什么都不折");
   assert.equal((conv2.heldReports || []).length, 0);
+});
+test("停摆闸：按停之后后台回报不另开一答——照记下，等用户回来", async () => {
+  const conv = convOf({ id: "c-park" }),
+    f = rig(conv),
+    stepX = { id: "st-park", name: "run_command", status: "done", title: "跑事" };
+  // 用户在作答途中按了「止」：答成 stopped，封印落下
+  conv.userHalted = true;
+  conv.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-stop", role: "assistant", status: "stopped", content: "半截", steps: [stepX] }
+  );
+  await f.wakeWithReports(conv, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(f.calls.starts, 0, "按停之后回报不许另开一答");
+  const recorded = conv.messages.at(-1);
+  assert.equal(recorded.role, "user", "回报照记成消息");
+  assert.equal(recorded.content, "后台跑完了");
+  assert.ok(recorded.relay?.length, "凭据跟着");
+  // 对照：没按停的，同一笔回报照开一答
+  const conv2 = convOf({ id: "c-park2" }),
+    f2 = rig(conv2);
+  conv2.messages.push(
+    { id: "u-0", role: "user", content: "干活" },
+    { id: "a-ok", role: "assistant", status: "complete", content: "答完了", steps: [stepX] }
+  );
+  await f2.wakeWithReports(conv2, [{ step: stepX, report: "后台跑完了" }]);
+  assert.equal(f2.calls.starts, 1, "没停摆的照常开工");
+});
+test("磁盘真身双向：别页已放还的照开工、旧影顺势清；本页刚按的停尚在写盘的认账不开", async () => {
+  const conv = convOf({ id: "c-bidir" }),
+    f = rig(conv);
+  // 场景一：本页旧影揣着接管标记，但磁盘上别页已放还——没在途写，以磁盘为准：开工、旧影清掉
+  conv.adoptedBy = "chief-1";
+  f.calls.disk = [{ id: conv.id }];
+  await f.deliverLetter(letter("m-b1", { to: conv.id }));
+  assert.equal(f.calls.starts, 1, "磁盘说放还了就该开工，旧影拦不住");
+  assert.equal(conv.adoptedBy, undefined, "旧影的接管标记顺势清掉");
+  // 场景二：本页刚按的停尚在写盘（dirtyChatIds 在账）——磁盘上还没影也认账，不开工
+  const conv2 = convOf({ id: "c-inflight" }),
+    f2 = rig(conv2);
+  conv2.userHalted = true;
+  f2.dirtyChatIds.add(conv2.id);
+  f2.calls.disk = [{ id: conv2.id }];
+  await f2.deliverLetter(letter("m-b2", { to: conv2.id }));
+  assert.equal(f2.calls.starts, 0, "刚按的停在写盘，磁盘还没影——不许开工");
+  assert.equal(conv2.userHalted, true, "在途的封印不动");
+  // 场景三：接管标记得磁盘与本页都没了才算放还——磁盘仍接管着、本页没在途写的，以磁盘为准：不开、旧影更正
+  const conv3 = convOf({ id: "c-still" }),
+    f3 = rig(conv3);
+  f3.calls.disk = [{ id: conv3.id, userHalted: true }];
+  await f3.deliverLetter(letter("m-b3", { to: conv3.id }));
+  assert.equal(f3.calls.starts, 0, "磁盘说停着就不开");
+  assert.equal(conv3.userHalted, true, "旧影顺势补上停机");
 });
 test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 fleet；普通对谈不受限", () => {
   const roConv = convOf({ id: "c-ro" }),
