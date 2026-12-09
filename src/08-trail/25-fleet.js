@@ -27,10 +27,53 @@ function renderFleetPanel() {
   const bots = allBots();
   body.innerHTML = bots.length
     ? bots.map(fleetRow).join("")
-    : `<div class="fleet-empty">${t("名册是空的——主簿 spawn_bot 立册，或去存储根改 bots.json")}</div>`;
+    : `<div class="fleet-empty">${t("名册是空的——先立一只主簿，再让它 spawn_bot 立册遣使")}<button type="button" class="outline-btn fleet-enroll" data-fleet-enroll>${t("立主簿")}</button></div>`;
   const waiting = bots.filter(bot => sessionDriver(bot).status(bot.activeConversationId).waitingApproval).length;
   $("#fleetPanelSub").textContent = waiting ? t`${bots.length} 只 · ${waiting} 只待你定夺` : t`${bots.length} 只`;
   renderFleetBadge();
+}
+// 空名册时的出口：立头一只主簿——新起一段会话记它名下（与 spawn_bot 同款会话，唯 workdir 空着：
+// 主簿调度不亲自动手，需要办事的地界由立书吏时定）。名册位才接得住信，自此向它发话即可差遣
+async function enrollChief() {
+  const profile = profiles().find(item => item.id === store.settings.activeProfileId) || profiles()[0],
+    c = {
+      id: uid(),
+      title: "主簿",
+      forks: [],
+      threads: [],
+      createdAt: now(),
+      updatedAt: now(),
+      profileId: profile?.id || "",
+      messages: [],
+      workdir: "",
+      presetId: "",
+      groupId: "",
+      commandPolicy: normalizeCommandPolicy(store.settings.commandPolicyDefault),
+      reasoning: normalizeReasoning(profile?.reasoning)
+    };
+  store.conversations.unshift(c);
+  markDirty(c.id);
+  saveStore();
+  const entry = {
+    id: "chief-1",
+    name: "主簿",
+    role: "chief",
+    driver: "native",
+    instructions: "你是主簿：用户把成件的事托付给你。你点卯名册、spawn_bot 立书吏、fleet_send 分派差事（挂好差事编号，回音也挂同号）、fleet_read 查阅行迹；办成的汇拢起来回报用户，办不成的、重派到限的，向用户如实说。",
+    profileId: c.profileId,
+    activeConversationId: c.id,
+    memoryRef: "bots/chief-1/memory.md",
+    scope: { groups: [], botIds: [] },
+    identity: { gitName: "", gitEmail: "" },
+    writePolicy: "serialized",
+    browserPolicy: "none",
+    workRoot: "",
+    capabilities: [],
+    status: "active"
+  };
+  await saveBots([...allBots(), entry]);
+  closeFleetPanel();
+  openConversation(c.id);
 }
 // 侧栏钮上的数：有待定夺的只数它（要人看的才亮），否则记名册总数
 function renderFleetBadge() {
@@ -68,6 +111,11 @@ function bindFleetEvents() {
     if (event.key === "Tab") trapModalFocus(event, $("#fleetModal"));
   });
   $("#fleetBody").addEventListener("click", event => {
+    if (event.target.closest("[data-fleet-enroll]")) {
+      void enrollChief();
+      event.stopPropagation();
+      return;
+    }
     // 「止」是用户亲手按的：走用户停机入口（byUser 真）——记下 userHalted，信箱来信只登记不再自动开工，
     // 直到用户再发话。借主簿的手（byUser 假）刹一程不算数：信一到它又爬起来，用户明明按过停
     const stop = event.target.closest("[data-fleet-stop]");

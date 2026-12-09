@@ -96,6 +96,10 @@
   color: var(--ink-4, var(--faint));
   text-align: center;
 }
+.fleet-enroll {
+  display: block;
+  margin: 16px auto 0;
+}
 /* 侧栏「卯」钮上的待定夺数：亮朱提醒 */
 #fleetCount.awaiting {
   color: var(--rouge);
