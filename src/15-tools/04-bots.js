@@ -1,12 +1,32 @@
 // 言 · 名册：页面侧的 bots.json 镜像与按会话认 Bot——工具过滤（00-registry.js）与桥接写护栏（workScope 带 bot 编号）都据此查档位。
 // 真本在桥接（server/bots.js）：这里只缓存。启动时重读一遍；fleet 工具写完名册、点卯面板开窗时都会再重读。
 const botsCache = { bots: [], updatedAt: 0, loaded: false };
-/** 重读名册；桥接不在线（纯阅读等）时保留旧值，只标 loaded */
+// 名册位各自记事的页面镜像：按 bot 编号存 { content, updatedAt }。记事真本在存储根的 memoryRef 文件里，
+// 跟着 Bot 走不跟会话——换段（activeConversationId 换去新会话）后新会话照读同一份，经验不断。
+// 系统提示同步取用（50-prompt.js），刷新全走异步：启动/名册写回时的 syncBots、recollect 写后
+const botMemoryCache = new Map();
+/** 这只 Bot 此刻镜像里的记事（没读过或没有即空串） @param {string} botId */
+function botMemoryOf(botId) {
+  return String(botMemoryCache.get(botId)?.content || "");
+}
+/** 重读一只 Bot 的记事进镜像；写回后的 updatedAt 也走这里对齐 @param {string} botId */
+async function syncBotMemory(botId, signal) {
+  const data = await storeBridge("/api/bots/memory", { id: botId }, signal).catch(() => null);
+  if (!data) return botMemoryCache.get(botId) || null;
+  const entry = { content: String(data.content || ""), updatedAt: Number(data.updatedAt) || 0 };
+  botMemoryCache.set(botId, entry);
+  return entry;
+}
+/** 重读名册；桥接不在线（纯阅读等）时保留旧值，只标 loaded。顺路把各只的记事镜像刷一遍——
+ *  名册位的系统提示带自己的记事，换段继承靠它 */
 async function syncBots(signal) {
   const data = await storeBridge("/api/bots/load", {}, signal).catch(() => null);
   if (data?.bots) {
     botsCache.bots = data.bots;
     botsCache.updatedAt = Number(data.updatedAt) || 0;
+    const ids = new Set(botsCache.bots.map(bot => bot.id));
+    for (const key of [...botMemoryCache.keys()]) if (!ids.has(key)) botMemoryCache.delete(key);
+    for (const bot of botsCache.bots) void syncBotMemory(bot.id, signal);
   }
   botsCache.loaded = true;
   return botsCache.bots;

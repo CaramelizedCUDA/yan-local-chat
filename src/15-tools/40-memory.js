@@ -245,3 +245,48 @@ defineTool({
     };
   }
 });
+
+// 名册位自己的记事：跟着 Bot 走不跟会话（换段继承的真本就是 memoryRef 那份文件），与用户的录互不沾染。
+// 一整份而非分类：一只 Bot 的差事规程单一，记事贵在一眼翻完；写是整份替换，带上回读到的版本防盖掉别处刚写的
+defineTool({
+  name: "recollect",
+  group: "memory",
+  label: t("记事"),
+  botOnly: true,
+  mainOnly: true,
+  sideEffect: true,
+  run: async (step, args, ctx) => {
+    const bot = botOf(ctx.conversation);
+    if (!bot) return { ok: false, content: t`这段对话不在名册上，没有自己的记事簿`, display: "非名册位" };
+    step.title = bot.name || bot.id;
+    // 不传 text 是翻：先照磁盘真本刷一遍镜像再交回——别页或别处刚写的也看得见
+    if (args.text === undefined || args.text === null) {
+      const entry = await syncBotMemory(bot.id, ctx.signal);
+      const content = String(entry?.content || "").trim();
+      return {
+        ok: true,
+        content: content || t`记事簿还是空的——值得跨段留着的经验，传 text 整份写下`,
+        display: content ? "记事交回" : "空的"
+      };
+    }
+    const text = String(args.text).replace(/\n{3,}/g, "\n\n").trim(),
+      base = botMemoryCache.get(bot.id)?.updatedAt;
+    try {
+      const res = await storeBridge("/api/bots/memory/write", { id: bot.id, content: text, base: base ?? 0 }, ctx.signal);
+      botMemoryCache.set(bot.id, { content: text, updatedAt: Number(res?.updatedAt) || Date.now() });
+      return {
+        ok: true,
+        content: text ? t`已记下（换段也跟着你）：\n${text}` : t`记事簿已清空`,
+        display: text ? "已记下" : "已清空"
+      };
+    } catch (error) {
+      // 409：别处刚写过。把最新真本取回来交给它，让它在这份上重改——不硬盖
+      const latest = await syncBotMemory(bot.id, ctx.signal).catch(() => null);
+      return {
+        ok: false,
+        content: t`记事在别处刚改过，没有写入。以下是最新真本，请在这份上重改再写：\n${latest?.content || "（空）"}`,
+        display: "记事已变化"
+      };
+    }
+  }
+});

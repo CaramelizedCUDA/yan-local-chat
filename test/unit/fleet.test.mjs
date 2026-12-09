@@ -419,6 +419,8 @@ function rig(conversation, bots = []) {
       "foldRelayTail",
       "dirtyChatIds",
       "TOOLS",
+      "botMemoryCache",
+      "memoryOn",
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
         bootstrap = { store: { root: "/tmp/root" } };
@@ -1000,4 +1002,32 @@ test("房长两级·划转：fleet_scope 整圈替换——点名与组牌照写
     entry = saved.body.bots.find(bot => bot.id === "lead-1");
   assert.deepEqual(entry.scope.botIds, ["w-2", "w-3"]);
   assert.deepEqual(entry.scope.groups, ["文案"]);
+});
+
+test("记事：recollect 整份写进 memoryRef 路由，翻照磁盘刷镜像；普通对谈拿不到这件", async () => {
+  const workerConv = convOf({ id: "c-w" }),
+    f = rig(workerConv, [{ id: "w-1", role: "worker", activeConversationId: "c-w" }]),
+    recollect = f.TOOLS.get("recollect"),
+    ctx = { conversation: workerConv, signal: new AbortController().signal };
+  // 名册位拿得到；普通对谈拿不到
+  assert.equal(f.toolDefinitions(workerConv).map(def => def.function.name).includes("recollect"), true);
+  const plainConv = convOf({ id: "c-p" }),
+    rigPlain = rig(plainConv, []);
+  assert.equal(rigPlain.toolDefinitions(plainConv).map(def => def.function.name).includes("recollect"), false, "普通对谈没有记事簿");
+  // 写：整份替换照 memory/write 路由递出，镜像顺势记下
+  const out = await recollect.run({}, { text: "【要领】先查后写" }, ctx);
+  assert.equal(out.ok, true);
+  const posted = f.calls.posts.find(item => item.path.endsWith("/api/bots/memory/write"));
+  assert.equal(posted.body.id, "w-1");
+  assert.equal(posted.body.content, "【要领】先查后写");
+  assert.equal(f.botMemoryCache.get("w-1").content, "【要领】先查后写");
+  // 翻：照 /memory 刷一遍镜像再交回（rig 的桥回空，内容即空——但刷的路由要走对）
+  const before = f.calls.posts.filter(item => item.path.endsWith("/api/bots/memory")).length;
+  await recollect.run({}, {}, ctx);
+  assert.equal(f.calls.posts.filter(item => item.path.endsWith("/api/bots/memory")).length, before + 1, "翻要先刷磁盘真本");
+  // 名册位的会话不再进用户的记忆：remember/recall 不给了
+  assert.equal(f.memoryOn(workerConv), false, "名册位不用用户的录");
+  const names = f.toolDefinitions(workerConv).map(def => def.function.name);
+  assert.equal(names.includes("remember"), false);
+  assert.equal(names.includes("recall"), false);
 });

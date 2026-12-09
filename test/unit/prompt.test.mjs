@@ -12,6 +12,7 @@ const f = load([
   "systemPrompt",
   "toolDefinitions",
   "botsCache",
+  "botMemoryCache",
   `setup: prompts => {
     Object.assign(PROMPTS, prompts);
     bootstrap = { work: { archive: "C:/卷宗", platform: "win32", shell: "PowerShell 7", scratch: ".草稿" } };
@@ -55,6 +56,12 @@ test("名册位的身份与规程进系统提示；普通对谈与帮手、旁�
   assert.ok(mine.includes("你是名册上的 Bot「文书」（w-1，worker）。"), "身份行要在");
   assert.ok(mine.includes("专司誊写与归档"), "长期规程要在");
   assert.ok(mine.includes("［信 · 寄件"), "信封的读法要在");
+  // 记事进系统提示：换段也跟着这只 Bot 的经验就带在身份段里；空簿给一句 recollect 的引路
+  assert.ok(system(work, "main").includes("你的记事簿还空着"), "空簿要有引路句");
+  f.botMemoryCache.set("w-1", { content: "【要领】先查后写", updatedAt: 1 });
+  const withMemo = system(work, "main");
+  assert.ok(withMemo.includes("你的记事（换段也跟着你；recollect 翻与写）："), "记事引题要在");
+  assert.ok(withMemo.includes("【要领】先查后写"), "记事正文要在");
   // 规程没写的补一句照办的，不留半截话
   f.botsCache.bots[0].instructions = "";
   assert.ok(system(work, "main").includes("立册时没定差事规程"), "空规程要有兜底句");

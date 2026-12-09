@@ -95,12 +95,30 @@ module.exports = function createBots({ home, route = jsonRoute }) {
     if (!fs.existsSync(target)) return { id, ref, content: null };
     return { id, ref, content: fs.readFileSync(target, "utf8"), updatedAt: Number(fs.statSync(target).mtimeMs) || 0 };
   }, error => `记忆读不出来：${errorText(error, 200)}`);
+  // 记忆的写：整份替换。带 base（上回读到的 mtime）防覆盖别处刚写的——房长换段继承、多页同开都指着这份真本
+  const handleMemoryWrite = route((body, req, res) => {
+    const id = String(body.id || "");
+    if (!/^[\w-]{1,64}$/.test(id)) throw Error("编号无效");
+    const bot = load().bots.find(item => item.id === id),
+      ref = String(bot?.memoryRef || `bots/${id}/memory.md`),
+      root = path.resolve(home()),
+      target = path.resolve(root, expandHome(ref));
+    if (!pathIsInside(root, target)) throw Error("记忆路径越出存储根");
+    const current = fs.existsSync(target) ? Number(fs.statSync(target).mtimeMs) || 0 : 0;
+    if (body.base !== undefined && current > (Number(body.base) || 0))
+      return sendJson(res, 409, { error: "记忆已在别处更新", id, ref, updatedAt: current });
+    const text = String(body.content || "");
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    writeAtomic(target, text);
+    return { id, ref, updatedAt: Number(fs.statSync(target).mtimeMs) || 0 };
+  }, error => `记忆未能落盘：${errorText(error, 200)}`);
   return {
     load,
     routes: {
       "POST /api/bots/load": handleLoad,
       "POST /api/bots/save": handleSave,
-      "POST /api/bots/memory": handleMemory
+      "POST /api/bots/memory": handleMemory,
+      "POST /api/bots/memory/write": handleMemoryWrite
     }
   };
 };

@@ -10,11 +10,16 @@ const PROMPT_VARS = {
   "assistant.bot": ctx => {
     const bot = botOf(ctx.conversation);
     if (!bot) return null;
+    // 记事跟着 Bot 走不跟会话：换段后新会话照读同一份——「带长期职责的 Bot」的经验不断档
+    const notepad = botMemoryOf(bot.id).trim();
     return {
       id: bot.id,
       name: bot.name || bot.id,
       role: bot.role,
-      instructions: String(bot.instructions || "").trim() || "立册时没定差事规程——照来信办，办完照信封回话。"
+      instructions: String(bot.instructions || "").trim() || "立册时没定差事规程——照来信办，办完照信封回话。",
+      memory: notepad
+        ? `\n\n你的记事（换段也跟着你；recollect 翻与写）：\n${notepad}`
+        : "\n\n你的记事簿还空着——值得跨段留着的经验用 recollect 记下，换段也跟着你。"
     };
   },
   "work.hint": ctx => workVars(ctx.conversation),

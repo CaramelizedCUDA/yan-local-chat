@@ -125,3 +125,34 @@ test("记忆：照 memoryRef 读出来；缺文件回空，越出存储根的拒
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("记忆：memoryRef 读写往返——越界拒、带旧 base 撞 409、空文件读出 null", async () => {
+  const home = tmpHome(),
+    { post, close } = await serve(home);
+  try {
+    await post("/api/bots/save", { bots: [{ id: "bot-a", memoryRef: "bots/bot-a/memory.md" }] });
+    // 还没写过：content 是 null
+    const first = await post("/api/bots/memory", { id: "bot-a" });
+    assert.equal(first.body.content, null);
+    // 写整份，读回来一致；updatedAt 跟着真本走
+    const written = await post("/api/bots/memory/write", { id: "bot-a", content: "【要领】先查后写", base: 0 });
+    assert.equal(written.status, 200);
+    const read = await post("/api/bots/memory", { id: "bot-a" });
+    assert.equal(read.body.content, "【要领】先查后写");
+    // 带旧 base 的写撞 409，磁盘真本不动
+    const stale = await post("/api/bots/memory/write", { id: "bot-a", content: "覆盖", base: 1 });
+    assert.equal(stale.status, 409);
+    assert.equal((await post("/api/bots/memory", { id: "bot-a" })).body.content, "【要领】先查后写");
+    // 带新 base 写得进
+    const fresh = await post("/api/bots/memory/write", { id: "bot-a", content: "v2", base: read.body.updatedAt });
+    assert.equal(fresh.status, 200);
+    assert.equal((await post("/api/bots/memory", { id: "bot-a" })).body.content, "v2");
+    // 越出存储根的 memoryRef 读写都拒
+    await post("/api/bots/save", { bots: [{ id: "bot-a", memoryRef: "../outside.md" }] });
+    assert.equal((await post("/api/bots/memory", { id: "bot-a" })).status, 400);
+    assert.equal((await post("/api/bots/memory/write", { id: "bot-a", content: "x" })).status, 400);
+  } finally {
+    close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

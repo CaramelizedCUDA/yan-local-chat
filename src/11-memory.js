@@ -14,6 +14,8 @@ let memoryEditing = false;
  * @param {Conversation} [conversation]
  */
 function memoryOn(conversation) {
+  // 名册位不用用户的记忆：它们的经验记在自己的 memoryRef（recollect），既不污染用户的录，也不被别人的事扰
+  if (conversation && botOf(conversation)) return false;
   const preset = conversation ? presetOf(conversation) : null;
   return store.settings.memoryEnabled !== false && (!preset?.tools || preset.tools.includes("memory"));
 }

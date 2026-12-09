@@ -360,6 +360,15 @@
     }
   },
 
+  recollect: {
+    description:
+      "名册位自己的记事：跟着你走不跟会话——换了新会话分段也照读同一份。不传 text 是翻整份；传 text 是整份替换写下（空串清空）。值得跨段留着的经验、差事的要领与教训都记在这里；写是把整份改过写回，仍成立的照留，过时的删去。",
+    parameters: {
+      type: "object",
+      properties: { text: { type: "string", description: "整份记事改后的全文；不传即只翻不写" } }
+    }
+  },
+
   recall: {
     description: "翻跨对话记忆的正文；按类取全文，给标题则只读同名条目。系统提示带省略号时，相关细节用此件翻阅。",
     parameters: {
