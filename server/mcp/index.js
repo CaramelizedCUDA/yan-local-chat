@@ -182,8 +182,9 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
       // 名册 browserPolicy 的执行闸在桥接也守一道（页面的 botsCache 只是镜像——别页更新名册后，
       // 还没同步的页面会当普通会话放行）：会话编号按名册真本反查归属，none 档不许调浏览器服务。
       // 带 stage 接法的就是浏览器服务：游目自带的、人另接的 Playwright 都算
+      // 换段退下的旧段也算这只 Bot 的（priorConversationIds）：它收尾那一程的游目闸不半路卸掉
       const caller = String(body.conversation || ""),
-        owner = caller ? (roster().bots || []).find(bot => bot.activeConversationId === caller) : null;
+        owner = caller ? (roster().bots || []).find(bot => bot.activeConversationId === caller || (bot.priorConversationIds || []).includes(caller)) : null;
       if (owner?.browserPolicy === "none" && body.config?.stage) {
         sendJson(res, 400, { error: `名册里的 ${owner.id} 的 browserPolicy 是 none，不许调浏览器服务` });
         return;

@@ -418,6 +418,7 @@ function rig(conversation, bots = [], extraConvs = []) {
       "wakeWithReports",
       "mailReport",
       "takeHeldReports",
+      "botOf",
       "foldRelayTail",
       "dirtyChatIds",
       "TOOLS",
@@ -1182,4 +1183,29 @@ test("换段继承用户叫停：旧段 userHalted 的名册位，新段收差�
   await f.deliverLetter({ id: "m-rot-1", to: freshId, from: "chief-1", taskId: "差-h", payload: "再办一件", postedAt: Date.now() });
   assert.equal(f.calls.starts, before, "叫停未解，来信只登记不叫醒");
   assert.equal(fresh.messages.length, 1, "信照记入册");
+});
+
+test("名册历史认归属：换段后旧段凭 priorConversationIds 仍是这只 Bot——除名才回到普通对谈", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-stamp" }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-stamp" }
+      ],
+      [workerOld]
+    ),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, ctx);
+  assert.equal(out.ok, true, `换段要成：${out.content}`);
+  const entry = f.calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1");
+  assert.deepEqual(entry.priorConversationIds, ["c-w-stamp"], "旧段编号记进名册历史");
+  // 名册历史进镜像后：旧段不再是 active，凭历史 botOf 仍认得出——写护栏、游目闸、向上回报不半路卸掉
+  f.botsCache.bots.splice(0, f.botsCache.bots.length, ...f.calls.roster);
+  assert.equal(f.botOf(workerOld)?.id, "w-1", "旧段收尾那程仍是这只 Bot");
+  assert.equal(f.botOf(f.calls.storeRef.conversations.find(c => c.id === entry.activeConversationId))?.id, "w-1", "新段照 active 认");
+  // 除名后历史失效：回到普通对谈
+  f.botsCache.bots.splice(0, f.botsCache.bots.length, ...f.botsCache.bots.filter(b => b.id !== "w-1"));
+  assert.equal(f.botOf(workerOld), null, "除名即回到普通对谈");
 });

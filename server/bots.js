@@ -57,6 +57,8 @@ function normalizeBot(raw) {
     workRoot: String(raw.workRoot || ""),
     capabilities: (Array.isArray(raw.capabilities) ? raw.capabilities : []).map(String).filter(Boolean),
     groups: (Array.isArray(raw.groups) ? raw.groups : []).map(String).filter(Boolean),
+    // 换段退下的旧段（新→旧排，至多留 16 个）：它们收尾那一程仍旧是这只 Bot——MCP 闸与页面 botOf 照它认归属
+    priorConversationIds: (Array.isArray(raw.priorConversationIds) ? raw.priorConversationIds : []).map(String).filter(Boolean).slice(0, 16),
     status
   };
 }

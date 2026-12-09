@@ -390,3 +390,35 @@ test("部分交付：慢服务未连好时不挡健康服务，下一次沿用�
     restore();
   }
 });
+
+test("游目闸的归属认定：换段退下的旧段凭 priorConversationIds 照旧不许调浏览器；除名才放行到下一道", async () => {
+  const bot = { id: "w-1", browserPolicy: "none", activeConversationId: "c-new", priorConversationIds: ["c-old"] };
+  const pool = createMcp({ version: "test", toolEnv: env => env, roster: () => ({ bots: [bot] }) });
+  const server = http
+    .createServer((req, res) => {
+      const route = pool.routes[`POST ${req.url}`];
+      if (route) return route(req, res);
+      res.statusCode = 404;
+      res.end();
+    })
+    .listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  const post = body =>
+    fetch(`http://127.0.0.1:${server.address().port}/api/mcp/call`, { method: "POST", body: JSON.stringify(body) }).then(async r => ({
+      status: r.status,
+      ...(await r.json())
+    }));
+  try {
+    const call = conv => post({ server: "游目", config: { stage: { browser: "msedge" } }, tool: "x", arguments: {}, conversation: conv });
+    for (const [conv, label] of [["c-new", "现役段"], ["c-old", "换段退下的旧段"]]) {
+      const out = await call(conv);
+      assert.equal(out.status, 400, `${label}要拦`);
+      assert.match(out.error || "", /browserPolicy 是 none/, `${label}收尾那程游目闸不半路卸掉`);
+    }
+    // 名册上没有这段的归属（除名、普通对谈）：这道闸不拦，落在后续的登记校验上
+    const free = await call("c-plain");
+    assert.ok(!/browserPolicy 是 none/.test(free.error || ""), "普通对谈不该吃这道闸");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

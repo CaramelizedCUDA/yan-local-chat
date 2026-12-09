@@ -34,9 +34,12 @@ async function syncBots(signal) {
 function allBots() {
   return botsCache.bots;
 }
-/** 这段对话是谁的：名册里 activeConversationId 指到它的那只 Bot；普通对谈没有名册位 */
+/** 这段对话是谁的：名册里 activeConversationId 指到它的那只 Bot；普通对谈没有名册位。
+ *  换段退下的旧段照名册的 priorConversationIds 认：它收尾那一程仍旧是这只 Bot 在做——
+ *  写护栏、游目闸、向上回报都不能半路卸掉。除名（名册上没了）即回到普通对谈 */
 function botOf(conversation) {
-  return botsCache.bots.find(bot => bot.activeConversationId === conversation?.id) || null;
+  const id = conversation?.id;
+  return botsCache.bots.find(bot => bot.activeConversationId === id || (bot.priorConversationIds || []).includes(id)) || null;
 }
 /** 写名册：整份交回 normalizeBot 校验，带 base 时间戳防别处的写被盖掉；写完把缓存换新 */
 async function saveBots(bots, signal) {

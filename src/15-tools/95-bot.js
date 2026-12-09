@@ -409,7 +409,22 @@ defineTool({
     store.conversations.unshift(c);
     markDirty(c.id);
     saveStore();
-    await saveBots(allBots().map(item => (item.id === bot.id ? { ...item, activeConversationId: c.id } : item)), ctx.signal);
+    // 旧段编号记进名册的 priorConversationIds：它收尾那一程仍旧是这只 Bot 在做——写护栏、游目闸、
+    // 向上回报的路都照着名册这份真本认（桥接的 MCP 闸也查它），不是换段就半路卸甲
+    await saveBots(
+      allBots().map(item =>
+        item.id === bot.id
+          ? {
+              ...item,
+              activeConversationId: c.id,
+              priorConversationIds: old
+                ? [...new Set([...(item.priorConversationIds || []), old.id])].slice(-16)
+                : item.priorConversationIds || []
+            }
+          : item
+      ),
+      ctx.signal
+    );
     step.title = bot.name || bot.id;
     return {
       ok: true,
