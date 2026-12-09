@@ -1159,3 +1159,27 @@ test("断答续写：名册位的无锚步到点回报出得了暂存——换�
   await new Promise(r => setTimeout(r, 20));
   assert.equal((plain.heldReports || []).length, 0, "普通无步骤定时回报在入口就不收");
 });
+
+test("换段继承用户叫停：旧段 userHalted 的名册位，新段收差只登记不开工，用户开口才放行", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-halted", userHalted: true }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-halted" }
+      ],
+      [workerOld]
+    ),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, ctx);
+  assert.equal(out.ok, true, `换段要成：${out.content}`);
+  const freshId = f.calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1").activeConversationId,
+    fresh = f.calls.storeRef.conversations.find(c => c.id === freshId);
+  assert.equal(fresh.userHalted, true, "用户叫停的锁要继承到新段");
+  // 新段收到差事：只登记，不开工——用户的锁主簿绕不过
+  const before = f.calls.starts;
+  await f.deliverLetter({ id: "m-rot-1", to: freshId, from: "chief-1", taskId: "差-h", payload: "再办一件", postedAt: Date.now() });
+  assert.equal(f.calls.starts, before, "叫停未解，来信只登记不叫醒");
+  assert.equal(fresh.messages.length, 1, "信照记入册");
+});

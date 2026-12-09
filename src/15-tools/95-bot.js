@@ -401,7 +401,9 @@ defineTool({
         presetId: old?.presetId || "",
         groupId: old?.groupId || "",
         commandPolicy: old?.commandPolicy || normalizeCommandPolicy(store.settings.commandPolicyDefault),
-        reasoning: old?.reasoning ?? normalizeReasoning(profile?.reasoning)
+        reasoning: old?.reasoning ?? normalizeReasoning(profile?.reasoning),
+        // 用户亲手叫停的锁跟着名册位走：换段不是放行——用户在新段开口才算（10-send.js 开口即解）
+        ...(old?.userHalted ? { userHalted: true } : {})
       };
     store.conversations.unshift(c);
     markDirty(c.id);
