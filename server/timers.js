@@ -94,7 +94,7 @@ module.exports = function createTimers({ home, known, resolveBot = () => "", rou
       next = every ? due + every * (1 + Math.floor((now - due) / every)) : undefined;
     // 名册位的约照 botId 路由：发射这一刻现查名册，换段后自动跟到新的 activeConversationId；
     // 名册上没了（除名、名册损坏）落回发约时的那段，那一回照老路送
-    const to = timer.bot ? resolveBot(timer.bot) || timer.to : timer.to;
+    const to = targetOf(timer);
     fs.mkdirSync(firedDir(), { recursive: true });
     writeAtomic(
       file,
@@ -282,6 +282,11 @@ module.exports = function createTimers({ home, known, resolveBot = () => "", rou
     const at = Date.now() + RETRY_MS;
     for (const timer of timers) retryAt.set(timer.id, at);
   }
+  // 这一约此刻该往哪段送：名册位的约现查名册跟到新段；除名或名册不在落回原段。
+  // 发射与验存共用一个解析——删了归档旧段的，照名册新指的会话论存亡
+  function targetOf(timer) {
+    return timer.bot ? resolveBot(timer.bot) || timer.to : timer.to;
+  }
   // 逐约投递：一回没写成不耽误别的。周期落一回，下一次排在实际投递后（睡过去的几回不补）。
   function fire() {
     try {
@@ -299,7 +304,7 @@ module.exports = function createTimers({ home, known, resolveBot = () => "", rou
         let reason = "未能确认对话是否存在";
         try {
           // 确认已删才退约；读盘失败和投递失败一样，保留原到点，稍后重试。
-          const exists = known(timer.to);
+          const exists = known(targetOf(timer));
           reason = "到点记录未能写成";
           const next = exists ? post(timer, now) : undefined;
           if (next !== undefined) timers.push({ ...timer, due: next });

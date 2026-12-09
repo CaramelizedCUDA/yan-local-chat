@@ -195,3 +195,25 @@ test("名册位的约照 botId 路由：发射时现查名册，换段后自动�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("删了归档旧段不退约：名册指着活的新段，到点照送新段——存亡照解析后的投递目标论", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "yan-timer-"));
+  // 归档旧段已删：只有新段活着。发射前若照原 to 验存，周期约会被静默退掉（Codex P2 复审 Block）
+  const { routes } = createTimers({ home: () => home, known: id => id === "c-new", resolveBot: () => "c-new" });
+  const server = http.createServer((req, res) => routes[`POST ${req.url}`](req, res)).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  const post = (route, body) =>
+    fetch(`http://127.0.0.1:${server.address().port}${route}`, { method: "POST", body: JSON.stringify(body) }).then(r => r.json());
+  try {
+    await post("/api/timer/set", { to: "c-old", step: "s1", bot: "w-1", note: "巡检", due: soon(), every: 60000 });
+    await settle();
+    const { fired } = await post("/api/timer/wait", {});
+    assert.equal(fired.length, 1, "旧段删了也要照名册新指的新段投递");
+    assert.equal(fired[0].to, "c-new");
+    // 周期的还要排在簿上，没被退掉
+    const { timers } = await post("/api/timer/list", {});
+    assert.equal(timers.length, 1, "周期约要续排，不能因旧段删除静默退掉");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
