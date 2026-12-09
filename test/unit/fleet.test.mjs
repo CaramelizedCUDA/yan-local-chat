@@ -416,6 +416,7 @@ function rig(conversation, bots = [], extraConvs = []) {
       "requestJobs",
       "fleetWriteLocks",
       "wakeWithReports",
+      "mailReport",
       "foldRelayTail",
       "dirtyChatIds",
       "TOOLS",
@@ -1074,4 +1075,28 @@ test("换段：fleet_rotate 新会话接棒——名册指到新段、会话档�
     ]),
     blocked = await f2.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, { conversation: leadConv, signal: new AbortController().signal });
   assert.equal(blocked.display, "越圈");
+});
+
+test("到点回报：名册位的约无锚步也送到（换段后新段本无那一步）；普通定时无步骤照旧不送", async () => {
+  const conv = convOf({ id: "c-w" }),
+    f = rig(conv, [{ id: "w-1", role: "worker", activeConversationId: "c-w" }]);
+  f.mailReport(conv, {
+    report: "到点了，巡检",
+    step: undefined,
+    relay: { kind: "timer", bot: "w-1", ok: true, title: "巡检", delivery: "f-bot-1" },
+    profile: { id: "p1" }
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.calls.starts, 1, "名册位的到点约无锚步也要叫醒");
+  // 对照：普通定时无步骤照样不送
+  const plain = convOf({ id: "c-p" }),
+    f2 = rig(plain, []);
+  f2.mailReport(plain, {
+    report: "到点了",
+    step: undefined,
+    relay: { kind: "timer", ok: true, title: "巡检", delivery: "f-plain-1" },
+    profile: { id: "p1" }
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f2.calls.starts, 0, "普通定时无步骤不送");
 });

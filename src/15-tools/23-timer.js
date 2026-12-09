@@ -28,7 +28,12 @@ defineTool({
     step.title = step.gist = note;
     let timer;
     try {
-      timer = await storeBridge("/api/timer/set", { to: conversation.id, step: step.id, note, due: when.due, every }, signal);
+      // 名册位的约挂上名册编号：发射时桥接照它路由到当下的 activeConversationId，换段也不断
+      timer = await storeBridge(
+        "/api/timer/set",
+        { to: conversation.id, step: step.id, note, due: when.due, every, ...(botOf(conversation) ? { bot: botOf(conversation).id } : {}) },
+        signal
+      );
     } catch (error) {
       // 回执没到手（点停止、断线）：桥接可能已经记下这一约。补一句按对话与步骤撤，免得留下谁也撤不掉的孤约。
       // 不带这一答的 signal（它已经中止了，这句仍要发得出去），也不等它回话：桥接要是卡着不回，等下去就把这一答的

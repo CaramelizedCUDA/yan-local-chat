@@ -16,7 +16,7 @@ const WAIT_MS = 60000;
 const RETRY_MS = 5000;
 const TAKE_MS = 60000;
 
-/** @typedef {{ id: string, to: string, step?: string, note: string, due: number, every?: number, created?: number }} Timer */
+/** @typedef {{ id: string, to: string, step?: string, bot?: string, note: string, due: number, every?: number, created?: number }} Timer */
 /** @typedef {{ seq: number, timers: Timer[] }} Book */
 // JSON 能读不等于约簿完整：坏条目不得进入排程（null 会在算投递号时抛错，非法 due 会让 setTimeout 反复立即触发）。
 function validBook(saved) {
@@ -32,6 +32,7 @@ function validBook(saved) {
         timer.id &&
         typeof timer.to === "string" &&
         timer.to &&
+        (timer.bot === undefined || typeof timer.bot === "string") &&
         (timer.created === undefined || Number.isFinite(timer.created)) &&
         Number.isFinite(timer.due) &&
         (timer.every === undefined || (Number.isFinite(timer.every) && timer.every >= 1000))
@@ -46,8 +47,8 @@ const firedId = ({ id, to, created, due }) =>
     .digest("base64url")
     .slice(0, 36)}`;
 
-/** @param {{ home: () => string, known: (id: string) => boolean, route?: typeof jsonRoute, start?: boolean }} options */
-module.exports = function createTimers({ home, known, route = jsonRoute, start = true }) {
+/** @param {{ home: () => string, known: (id: string) => boolean, resolveBot?: (botId: string) => string, route?: typeof jsonRoute, start?: boolean }} options */
+module.exports = function createTimers({ home, known, resolveBot = () => "", route = jsonRoute, start = true }) {
   const firedDir = () => path.join(home(), "到点"),
     bookFile = () => path.join(home(), "约.json");
   /** @type {Set<() => void>} 正等着的页面 */
@@ -91,14 +92,17 @@ module.exports = function createTimers({ home, known, route = jsonRoute, start =
     if (posted) return posted.next;
     const { due, every, step, note, created } = timer,
       next = every ? due + every * (1 + Math.floor((now - due) / every)) : undefined;
+    // 名册位的约照 botId 路由：发射这一刻现查名册，换段后自动跟到新的 activeConversationId；
+    // 名册上没了（除名、名册损坏）落回发约时的那段，那一回照老路送
+    const to = timer.bot ? resolveBot(timer.bot) || timer.to : timer.to;
     fs.mkdirSync(firedDir(), { recursive: true });
     writeAtomic(
       file,
       JSON.stringify({
         id,
         at: now,
-        to: timer.to,
-        timer: { id: timer.id, step, created, note, due, late: now - due, ...(every ? { every, next } : {}) }
+        to,
+        timer: { id: timer.id, step, created, note, due, late: now - due, ...(every ? { every, next } : {}), ...(timer.bot ? { bot: timer.bot } : {}) }
       })
     );
     for (const wake of [...waiters]) wake();
@@ -361,6 +365,7 @@ module.exports = function createTimers({ home, known, route = jsonRoute, start =
         id: `t${seq}`,
         to,
         step: String(body.step || ""),
+        ...(body.bot ? { bot: String(body.bot).slice(0, 64) } : {}),
         note: String(body.note || "").slice(0, 2000),
         due,
         ...(every ? { every } : {}),

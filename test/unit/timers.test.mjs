@@ -159,3 +159,39 @@ test("领取后未确认就重启：正本仍可重投，确认后不再留下",
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("名册位的约照 botId 路由：发射时现查名册，换段后自动跟到新段；名册没了落回原段", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "yan-timer-"));
+  // resolveBot 是可变的：模拟换段——第一回发射时名册还指旧段，第二回指新段
+  let active = "c-old";
+  const { routes } = createTimers({ home: () => home, known: () => true, resolveBot: () => active });
+  const server = http.createServer((req, res) => routes[`POST ${req.url}`](req, res)).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  const post = (route, body) =>
+    fetch(`http://127.0.0.1:${server.address().port}${route}`, { method: "POST", body: JSON.stringify(body) }).then(r => r.json());
+  try {
+    // 名册位的周期约：第一回到点时名册已换新段——投递该去新段，且带着 bot 标记
+    await post("/api/timer/set", { to: "c-old", step: "s1", bot: "w-1", note: "巡检", due: soon(), every: 60000 });
+    active = "c-new";
+    await settle();
+    const { fired } = await post("/api/timer/wait", {});
+    assert.equal(fired.length, 1);
+    assert.equal(fired[0].to, "c-new", "换段后投递自动跟到新段");
+    assert.equal(fired[0].timer.bot, "w-1", "bot 标记随投递交出");
+    // 名册上没了（resolveBot 空）：落回发约时的那段
+    active = "";
+    const home2 = fs.mkdtempSync(path.join(os.tmpdir(), "yan-timer-"));
+    const fallback = createTimers({ home: () => home2, known: () => true, resolveBot: () => "" });
+    const server2 = http.createServer((req, res) => fallback.routes[`POST ${req.url}`](req, res)).listen(0, "127.0.0.1");
+    await new Promise(resolve => server2.once("listening", resolve));
+    const post2 = (route, body) =>
+      fetch(`http://127.0.0.1:${server2.address().port}${route}`, { method: "POST", body: JSON.stringify(body) }).then(r => r.json());
+    await post2("/api/timer/set", { to: "c-old", step: "s1", bot: "w-gone", note: "巡检", due: soon() });
+    await settle();
+    const second = (await post2("/api/timer/wait", {})).fired;
+    assert.equal(second[0].to, "c-old", "名册没了落回发约时的那段");
+    server2.close();
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

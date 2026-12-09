@@ -229,6 +229,16 @@ const CHECKPOINTS = require("./server/checkpoints.js")({
 const TIMERS = require("./server/timers.js")({
   home: () => path.join(STORE.paths().root, "候"),
   known: CHATS.exists,
+  // 名册位的约照 botId 路由：发射这一刻现读名册真本，换段后自动跟到新段（BOTS 在下行装配，闭包到点才叫）
+  resolveBot: botId => {
+    try {
+      return String(
+        BOTS.load().bots.find(item => item && item.id === botId && item.status === "active")?.activeConversationId || ""
+      );
+    } catch {
+      return "";
+    }
+  },
   route: STORE.scopedRoute,
   start: false
 });

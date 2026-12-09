@@ -138,7 +138,8 @@ async function listenTimers() {
         // 整段不见而又没有墓碑时，仍须全量读齐（定向读只找标准文件名）。
         const saved = disk?.items.find(entry => entry.id === item.to),
           diskStep = saved && timerStepOf(saved.conversation, item.timer),
-          stopped = !step || step.timer?.state === "stopped",
+          // 名册位的约：新段本无锚步不算「停了」——步在且停了才算（撤约是显式的，不随换段死了又活）
+          stopped = item.timer.bot ? !!(step && step.timer?.state === "stopped") : !step || step.timer?.state === "stopped",
           dead =
             disk &&
             stopped &&
@@ -162,19 +163,23 @@ async function listenTimers() {
   }
 }
 
-/** @param {{ id?: string, to: string, timer: { id: string, step?: string, created?: number, note: string, due: number, late: number, every?: number, next?: number } }} fired */
+/** @param {{ id?: string, to: string, timer: { id: string, step?: string, bot?: string, created?: number, note: string, due: number, late: number, every?: number, next?: number } }} fired */
 function deliverTimer({ id, to, timer }) {
-  const conversation = store.conversations.find(c => c.id === to),
-    step = conversation && timerStepOf(conversation, timer);
-  // 对话已删、挂它的那一答已换下、或已取消：不叫
-  if (!step || step.timer?.state === "stopped" || timerRetiring(to, step.id)) return;
-  if (timer.next) {
-    step.timer.due = Math.max(step.timer.due, timer.next);
-    markDirty(conversation.id);
-    renderClepsydra();
-  } else {
-    // 一次约到点已从约簿移走，开页可能先标未恢复；收到明确指向这一步的投递即可纠正。
-    settleTimer(step, "done", null, timer.step ? timer.step === step.id : timerCreationMatches(step, timer));
+  const conversation = store.conversations.find(c => c.id === to);
+  if (!conversation) return;
+  const step = timerStepOf(conversation, timer);
+  // 对话已删、挂它的那一答已换下、或已取消：不叫。
+  // 名册位的约（timer.bot）跟着 Bot 走：换段后新段本就没有挂它的那一步——步不在照寄，步在照老规矩
+  if (step ? step.timer?.state === "stopped" || timerRetiring(to, step.id) : !timer.bot) return;
+  if (step) {
+    if (timer.next) {
+      step.timer.due = Math.max(step.timer.due, timer.next);
+      markDirty(conversation.id);
+      renderClepsydra();
+    } else {
+      // 一次约到点已从约簿移走，开页可能先标未恢复；收到明确指向这一步的投递即可纠正。
+      settleTimer(step, "done", null, timer.step ? timer.step === step.id : timerCreationMatches(step, timer));
+    }
   }
   // 迟了一分钟以上才说（桥接那时没开、电脑睡着）：差几秒是计时的常态
   const late = timer.late >= 60000 ? timer.late : 0;
@@ -188,6 +193,14 @@ function deliverTimer({ id, to, timer }) {
     }),
     step,
     profile: requestJob(conversation.id)?.profile || activeProfile(conversation),
-    relay: { step: step.id, title: timer.note, ok: true, kind: "timer", ...(id ? { delivery: id } : {}), ...(late ? { late } : {}) }
+    relay: {
+      ...(step ? { step: step.id } : {}),
+      ...(timer.bot ? { bot: timer.bot } : {}),
+      title: timer.note,
+      ok: true,
+      kind: "timer",
+      ...(id ? { delivery: id } : {}),
+      ...(late ? { late } : {})
+    }
   });
 }

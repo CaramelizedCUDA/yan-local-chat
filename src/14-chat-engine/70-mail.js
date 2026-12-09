@@ -26,8 +26,9 @@ function mailReport(conversation, item) {
   // 帮手开的后台指令，结束时叫醒的是帮手自己（见 mailHelper），不是主对话
   if (item.step?.scope) return void mailHelper(conversation, item.step.scope, item);
   // 挂它的那一步已不在眼前这一条路上（切了版本、重答把那一答换下）：结果是另一版的，不往这一版里送。
-  // 这一段已不在 store 里（删了、目录正重读）时不比——没有「眼前这一条路」可比，照旧寄给手里这份
-  if (live && !stepInPath(live, item.step?.id, item.relay?.kind === "timer")) return;
+  // 这一段已不在 store 里（删了、目录正重读）时不比——没有「眼前这一条路」可比，照旧寄给手里这份。
+  // 名册位的到点约（relay.bot）换段后新段本就没有锚步：步不在不挡——约跟着 Bot 走；步在照查
+  if (live && (item.step?.id || !item.relay?.bot) && !stepInPath(live, item.step?.id, item.relay?.kind === "timer")) return;
   const job = requestJob(conversation.id);
   const bag = mailbags.get(conversation.id);
   const delivery = item.relay?.delivery;
@@ -160,7 +161,8 @@ async function wakeWithReports(conversation, items) {
   const seenDeliveries = new Set();
   items = items.filter(item => {
     const delivery = item.relay?.delivery;
-    if (!stepInPath(conversation, item.step?.id, item.relay?.kind === "timer")) return false;
+    // 名册位的到点约（relay.bot）无锚步不挡——与 mailReport 入口同尺：约跟着 Bot 走，步在才照查
+    if ((item.step?.id || !item.relay?.bot) && !stepInPath(conversation, item.step?.id, item.relay?.kind === "timer")) return false;
     if (!delivery) return true;
     if (
       seenDeliveries.has(delivery) ||
