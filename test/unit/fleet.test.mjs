@@ -444,6 +444,13 @@ function rig(conversation, bots = [], extraConvs = []) {
           calls.posts.push({ path, body });
           if (path.endsWith("/claim")) return { claimed: true };
           if (path.endsWith("/post")) return { posted: true, id: "m-x" };
+          // 名册服务端的模拟：写存进 calls.roster、读回它——saveBots 后的 syncBots 缓存刷新链路照真走
+          if (path.endsWith("/api/bots/save")) {
+            calls.roster = body.bots;
+            return { updatedAt: 2 };
+          }
+          if (path.endsWith("/api/bots/load")) return { bots: calls.roster || [], updatedAt: 2 };
+          if (path.endsWith("/api/bots/memory")) return { content: "", updatedAt: 0 };
           if (path.endsWith("/api/chats/load")) {
             if (calls.loadGate) await calls.loadGate;
             // 照桥接真本 shape 包一层（server/chats.js 的 readConversationFile）：状态在 conversation 里，谁读错层级谁落空
@@ -469,6 +476,7 @@ function rig(conversation, bots = [], extraConvs = []) {
   calls.extraConvs = extraConvs;
   f.setup(conversation, calls);
   f.botsCache.bots.splice(0, f.botsCache.bots.length, ...bots);
+  calls.roster = bots;
   return { ...f, calls };
 }
 const letter = (id, extra = {}) => ({ id, to: "c-1", from: "总调度", payload: "去办一件事", postedAt: Date.now(), ...extra });
@@ -1099,4 +1107,27 @@ test("到点回报：名册位的约无锚步也送到（换段后新段本无�
   });
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(f2.calls.starts, 0, "普通定时无步骤不送");
+});
+
+test("换段后寄信路由到新段：主簿再寄差，投邮的落点是名册新指的会话，不是归档的旧段", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-old" }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-old" }
+      ],
+      [workerOld]
+    ),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const rotate = await f.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, ctx);
+  assert.equal(rotate.ok, true, `换段要成：${rotate.content}`);
+  const freshId = (calls => calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1").activeConversationId)(f.calls);
+  assert.notEqual(freshId, "c-w-old");
+  // 换段后再寄差：投邮落点要是新段——缓存照 saveBots→syncBots 链路刷过，不能再往归档的旧段寄
+  const sent = await f.TOOLS.get("fleet_send").run({}, { bot: "w-1", message: "新段接差", taskId: "差-rot-1" }, ctx);
+  assert.equal(sent.ok, true, `寄信要成：${sent.content}`);
+  const post = f.calls.posts.find(item => item.path.endsWith("/api/mail/post"));
+  assert.equal(post.body.to, freshId, `投邮落点要指到新段 ${freshId}，不是归档的 c-w-old——寄到的是 ${post.body.to}`);
 });
