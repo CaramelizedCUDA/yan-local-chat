@@ -67,6 +67,7 @@ function relayLabel(relay) {
 function relayClassText(relay) {
   if (relay.kind === "timer") return t("候到点");
   if (relay.kind === "bg") return t("后台回报");
+  if (relay.kind === "mail") return t("来信");
   return t("帮手回报");
 }
 // 一条消息在一段转写里挂什么头：回报按它各自的身份标，其余照角色
@@ -363,6 +364,23 @@ async function listenMail() {
     }
   }
 }
+// 信封：冠在正文头一行，寄件、差事、对应编号照信上原值写——收信方回信照抄就有号可挂（规范 §4.3 的
+// taskId/correlationId 得见着才能照办）。系统落笔：寄件方正文里编不出、也漏不掉；并问合并多封时各冠各的，归并不丢。
+// 进展信标明——它只是留个影，收信方不该拿它当新差。给模型读的 protocol 字，照 tool 结果的惯例不收译文
+/** @param {{ from?: string, taskId?: string, correlationId?: string, kind?: string }} letter */
+function mailEnvelope(letter) {
+  const flat = value => String(value || "").replace(/\s+/g, " ").trim(),
+    from = flat(letter.from),
+    task = flat(letter.taskId),
+    correlation = flat(letter.correlationId);
+  const fields = [
+    from ? `寄件 ${from}` : "",
+    task ? `差事 ${task}` : "",
+    correlation ? `对应 ${correlation}` : "",
+    letter.kind === "progress" ? "进展" : ""
+  ].filter(Boolean);
+  return fields.length ? `［信 · ${fields.join(" · ")}］\n` : "";
+}
 /** @param {{ id: string, to: string, from?: string, payload: string, postedAt?: number, kind?: string }} letter */
 async function deliverLetter(letter) {
   const conversation = store.conversations.find(c => c.id === letter.to);
@@ -390,7 +408,7 @@ async function deliverLetter(letter) {
         // 信的入册 id 由编号定：两页从同一快照各自收信/恢复，并出来是同一个 id 的两份，按 id 合一而非两条
         id: "mailmsg_" + letter.id,
         role: "user",
-        content: String(letter.payload || ""),
+        content: mailEnvelope(letter) + String(letter.payload || ""),
         timestamp: now(),
         mailId: letter.id,
         mailKind: String(letter.kind || ""),
@@ -472,7 +490,7 @@ async function deliverLetter(letter) {
       live.messages.push({
         id: "mailmsg_" + letter.id,
         role: "user",
-        content: String(letter.payload || ""),
+        content: mailEnvelope(letter) + String(letter.payload || ""),
         timestamp: now(),
         mailId: letter.id,
         mailKind: String(letter.kind || ""),

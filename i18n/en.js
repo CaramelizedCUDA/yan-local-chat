@@ -280,6 +280,7 @@ var YAN_EN = {
   "候「{0}」到点": "Timer “{0}” is due",
   候到点: "Timer due",
   后台回报: "Background report",
+  来信: "Letter",
   帮手回报: "Subagent report",
   "迟 {0}": "{0} late",
   "每 {0}": "every {0}",

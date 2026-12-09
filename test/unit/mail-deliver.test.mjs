@@ -55,7 +55,7 @@ const convOf = (extra = {}) => ({
   updatedAt: 1,
   ...extra
 });
-const letter = id => ({ id, to: "c-1", from: "总调度", payload: "去办一件事", postedAt: Date.now() });
+const letter = id => ({ id, to: "c-1", from: "总调度", taskId: "t-1", payload: "去办一件事", postedAt: Date.now() });
 // 模拟一份落盘的快照：writeConversation 真落盘时会拿这份原文过 mailOnDiskWrite
 const snap = c => JSON.stringify(c);
 
@@ -65,7 +65,7 @@ test("收信：认领→由这封信开一问→照里有凭据才回执；同�
   await deliverLetter(letter("m-1"));
   assert.equal(conv.messages.length, 2);
   assert.equal(conv.messages[0].mailId, "m-1");
-  assert.equal(conv.messages[0].content, "去办一件事");
+  assert.equal(conv.messages[0].content, "［信 · 寄件 总调度 · 差事 t-1］\n去办一件事");
   assert.deepEqual(conv.mailSeen, ["m-1"]);
   assert.equal(calls.starts, 1);
   // 光认领不落盘不回执；照里带着凭据的那份一落盘就回执
@@ -120,7 +120,7 @@ test("收信：正在作答的递成补言一步——编号跟步骤走，照�
   const step = assistant.steps.at(-1);
   assert.equal(step.name, "user_note");
   assert.equal(step.mailId, "m-8");
-  assert.equal(step.note, "去办一件事");
+  assert.equal(step.note, "［信 · 寄件 总调度 · 差事 t-1］\n去办一件事");
   assert.equal(requestJobs.get(conv.id).queue.length, 1);
   await mailOnDiskWrite(conv.id, snap(conv));
   assert.deepEqual(calls.posts.filter(path => path.endsWith("/ack")), ["/api/mail/ack"]);
@@ -320,4 +320,35 @@ test("收信：这页认不得的对话不领；认领失败的也不碰", async
   ]);
   f.setup(convOf({ id: "busy-1" }));
   await f.deliverLetter({ id: "m-6", to: "busy-1", payload: "一" });
+});
+
+test("信封：进展信冠进展标记，对应编号照信上原值", async () => {
+  const conv = convOf(),
+    { deliverLetter } = rig(conv);
+  await deliverLetter({ id: "m-p1", to: "c-1", from: "总调度", taskId: "t-9", correlationId: "m-0", kind: "progress", payload: "做到一半", postedAt: Date.now() });
+  const message = conv.messages[0];
+  assert.equal(
+    message.content,
+    "［信 · 寄件 总调度 · 差事 t-9 · 对应 m-0 · 进展］\n做到一半"
+  );
+});
+
+test("信封：凭据补记（重领）也冠信封——凭据没了送信方也有号可挂", async () => {
+  // 号在 mailSeen 里（领过）、册里却找不着凭据（号被挤出去、步骤被撤）：走 else if (!recorded) 的补记分支
+  const conv = convOf({ mailSeen: ["m-x"] }),
+    { deliverLetter, calls } = rig(conv);
+  await deliverLetter({ id: "m-x", to: "c-1", from: "总调度", taskId: "t-2", payload: "原话", postedAt: Date.now() });
+  const recorded = conv.messages.find(m => m.mailId === "m-x");
+  assert.ok(recorded);
+  assert.equal(recorded.content, "［信 · 寄件 总调度 · 差事 t-2］\n原话");
+  // 补记只留凭据，不另起一答
+  assert.equal(calls.starts, 0);
+});
+
+test("信封：编号里的换行压成空格，信封始终只占头一行", async () => {
+  const conv = convOf(),
+    { deliverLetter } = rig(conv);
+  await deliverLetter({ id: "m-nl", to: "c-1", from: "总\n调度", taskId: "t\n3", payload: "话", postedAt: Date.now() });
+  const head = conv.messages[0].content.split("\n")[0];
+  assert.equal(head, "［信 · 寄件 总 调度 · 差事 t 3］");
 });
