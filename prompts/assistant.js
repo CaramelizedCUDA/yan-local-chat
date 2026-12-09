@@ -11,6 +11,10 @@
   // 星期给定时用：「下周一九点」模型自己推算常错
   today: "今日{{iso}}，周{{week}}。",
 
+  // 名册位的身份：这段对话挂在名册里才带（见 04-bots.js）。instructions 是立册时定下的长期职责，随名册，不是某一封信的话；
+  // 信封的读法写在这儿——它是页面与模型之间的呈现约定，fleet_send 怎么用则在工具说明里，不重复
+  bot: "你是名册上的 Bot「{{name}}」（{{id}}，{{role}}）。{{instructions}}\n\n别的 Bot 寄来的话由磁盘信箱送来：落成一问，或作答途中递进的一小步——正文头一行是系统冠的信封（［信 · 寄件 … · 差事 …］），随后才是寄件方写的话。办完差事寄回寄件一方，寄件与差事编号照信封写；标了「进展」的是给对方留个影，不必当新差。",
+
   // 模型不看这句便不知道能查新近的事；引用附链接是页面的约定
   search: "涉时效或超出所知的事可先联网搜，引用时附上链接。",
 
@@ -67,6 +71,8 @@
 window.YAN_PROMPTS.order = [
   { key: "assistant.identity" },
   { key: "assistant.today" },
+  // 名册位的身份紧跟今日：先知道自己是谁、规程是什么，再读环境（名册外的对谈此行不出现，见 50-prompt.js）
+  { key: "assistant.bot", roles: ["main"] },
   { key: "work.role", tool: "run_command", mode: "work", roles: ["main"] },
   // 帮手的身份与主答的执事身份同一个位置：先知道自己是谁，再读环境
   { key: "delegate.system", roles: ["sub"] },

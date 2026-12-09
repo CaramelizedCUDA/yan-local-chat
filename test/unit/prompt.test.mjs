@@ -11,6 +11,7 @@ for (const name of readdirSync(dir).filter(file => file.endsWith(".js")))
 const f = load([
   "systemPrompt",
   "toolDefinitions",
+  "botsCache",
   `setup: prompts => {
     Object.assign(PROMPTS, prompts);
     bootstrap = { work: { archive: "C:/卷宗", platform: "win32", shell: "PowerShell 7", scratch: ".草稿" } };
@@ -40,4 +41,26 @@ test("日期写本地的年月日与星期", () => {
     pad = n => String(n).padStart(2, "0"),
     day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   assert.ok(system(chat, "main").includes(`今日${day}，周${"日一二三四五六"[date.getDay()]}。`));
+});
+
+test("名册位的身份与规程进系统提示；普通对谈与帮手、旁注都不带这段", () => {
+  f.botsCache.bots.splice(0, f.botsCache.bots.length, {
+    id: "w-1",
+    name: "文书",
+    role: "worker",
+    instructions: "专司誊写与归档，办完照信封回话。",
+    activeConversationId: "w"
+  });
+  const mine = system(work, "main");
+  assert.ok(mine.includes("你是名册上的 Bot「文书」（w-1，worker）。"), "身份行要在");
+  assert.ok(mine.includes("专司誊写与归档"), "长期规程要在");
+  assert.ok(mine.includes("［信 · 寄件"), "信封的读法要在");
+  // 规程没写的补一句照办的，不留半截话
+  f.botsCache.bots[0].instructions = "";
+  assert.ok(system(work, "main").includes("立册时没定差事规程"), "空规程要有兜底句");
+  // 名册位挂着的会话，帮手与旁注也不带这段（只给主答）；普通对谈本就不带
+  assert.ok(!system(work, "sub").includes("你是名册上的 Bot"), "帮手不带");
+  assert.ok(!system(work, "side").includes("你是名册上的 Bot"), "旁注不带");
+  assert.ok(!system(chat, "main").includes("你是名册上的 Bot"), "普通对谈不带");
+  f.botsCache.bots.splice(0);
 });

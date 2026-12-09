@@ -6,6 +6,17 @@
 const PROMPT_VARS = {
   // 都取本地日期：取 UTC 的话，东八区零点到八点之间差一天
   "assistant.today": () => ({ iso: localDay(), week: "日一二三四五六"[new Date().getDay()] }),
+  // 名册位才带这段：普通对谈为 null，此行整个不进系统提示。规程没写的补一句照办的，不留半截话
+  "assistant.bot": ctx => {
+    const bot = botOf(ctx.conversation);
+    if (!bot) return null;
+    return {
+      id: bot.id,
+      name: bot.name || bot.id,
+      role: bot.role,
+      instructions: String(bot.instructions || "").trim() || "立册时没定差事规程——照来信办，办完照信封回话。"
+    };
+  },
   "work.hint": ctx => workVars(ctx.conversation),
   "work.archive": ctx => workVars(ctx.conversation),
   "work.env": () => envVars(),
