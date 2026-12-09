@@ -231,7 +231,12 @@ function takeHeldReports(conversation, job) {
   delete conversation.heldReports;
   const onPath = new Set(conversation.messages.flatMap(message => (message.steps || []).map(step => step.id)));
   return held
-    .filter(item => (item.relay.kind === "timer" ? stepInPath(conversation, item.relay.step, true) : onPath.has(item.relay.step)))
+    .filter(item => {
+      if (item.relay.kind !== "timer") return onPath.has(item.relay.step);
+      // 名册位的到点约（relay.bot）无锚步照递——与 mailReport、wakeWithReports 同尺：约跟着 Bot 走，步在才照查
+      if (!item.relay.step && item.relay.bot) return true;
+      return stepInPath(conversation, item.relay.step, true);
+    })
     .map(item => {
       deliverInline(conversation, job, item);
       return job.queue.at(-1);

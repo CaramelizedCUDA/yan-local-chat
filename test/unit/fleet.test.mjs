@@ -417,6 +417,7 @@ function rig(conversation, bots = [], extraConvs = []) {
       "fleetWriteLocks",
       "wakeWithReports",
       "mailReport",
+      "takeHeldReports",
       "foldRelayTail",
       "dirtyChatIds",
       "TOOLS",
@@ -1130,4 +1131,31 @@ test("换段后寄信路由到新段：主簿再寄差，投邮的落点是名�
   assert.equal(sent.ok, true, `寄信要成：${sent.content}`);
   const post = f.calls.posts.find(item => item.path.endsWith("/api/mail/post"));
   assert.equal(post.body.to, freshId, `投邮落点要指到新段 ${freshId}，不是归档的 c-w-old——寄到的是 ${post.body.to}`);
+});
+
+test("断答续写：名册位的无锚步到点回报出得了暂存——换段后新段续写不丢回报", async () => {
+  // 新段末尾一条断着的答复（error）：回报先进 heldReports；开工续写时 takeHeldReports 要把它交出来
+  const conv = convOf({ id: "c-w2" });
+  conv.messages.push({ id: "m-err", role: "assistant", status: "error", content: "断" });
+  const f = rig(conv, [{ id: "w-1", role: "worker", activeConversationId: "c-w2" }]);
+  f.mailReport(conv, {
+    report: "到点了",
+    step: undefined,
+    relay: { kind: "timer", bot: "w-1", ok: true, title: "巡检", delivery: "f-held-1" },
+    profile: { id: "p1" }
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(f.calls.starts, 0, "断答续写路不开新答");
+  assert.equal((conv.heldReports || []).length, 1, "回报要先记在暂存");
+  const job = { assistantId: "none", queue: [] },
+    taken = f.takeHeldReports(conv, job);
+  assert.equal(taken.length, 1, "无锚步的名册位回报要出得了暂存进本轮");
+  assert.equal(job.queue.length, 1);
+  // 对照：普通无步骤定时回报在入口就不收
+  const plain = convOf({ id: "c-p2" });
+  plain.messages.push({ id: "m-err2", role: "assistant", status: "error", content: "断" });
+  const f2 = rig(plain, []);
+  f2.mailReport(plain, { report: "x", step: undefined, relay: { kind: "timer", ok: true, title: "t", delivery: "f-held-2" }, profile: { id: "p1" } });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal((plain.heldReports || []).length, 0, "普通无步骤定时回报在入口就不收");
 });
