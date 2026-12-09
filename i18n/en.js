@@ -466,6 +466,11 @@ var YAN_EN = {
   越级立册: "Enrollment beyond authority",
   已划转: "Ring reassigned",
   划转: "Reassign ring",
+  换段: "Rotate segment",
+  已换段: "Rotated",
+  "已换段：{0} 的新会话是 {1}，旧段 {2} 归档留存——记事、来信与到点定时都自动跟到新段":
+    "Rotated: {0}'s new conversation is {1}; old segment {2} archived — notepad, mail and timers follow to the new segment",
+  "已换段：{0} 的新会话是 {1}（此前没挂会话）": "Rotated: {0}'s new conversation is {1} (none attached before)",
   "「{0}」不在你的圈内——房长只能差遣 scope 内的名册位，要扩圈请主簿 fleet_scope 划转":
     '"{0}" is not in your ring — a lead may only direct bots in scope; ask the chief to reassign with fleet_scope',
   "接管普通会话只认主簿——房长只能接管圈内名册位挂着的会话":

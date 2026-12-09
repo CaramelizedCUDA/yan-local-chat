@@ -542,6 +542,12 @@
     }
   },
 
+  fleet_rotate: {
+    description:
+      "换段：给一只 Bot 新起一段会话接棒——会话长了、事办了一程就用。旧段归档留存（还在对话册里）。记事、来信、到点定时跟着名册编号自动路由到新段，经验与职事不断。趁它闲着换：在答、在途的信仍落旧段收尾。",
+    parameters: { type: "object", properties: { bot: { type: "string", description: "名册编号或名字" } }, required: ["bot"] }
+  },
+
   fleet_scope: {
     description:
       "划转：划定一只房长的圈（scope）——它能差遣哪些名册位。整圈替换，原来的一并不留。授权只能主簿动手：房长碰不到这把刀。",

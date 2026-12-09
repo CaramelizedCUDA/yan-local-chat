@@ -403,7 +403,7 @@ const convOf = (extra = {}) => ({
   updatedAt: 1,
   ...extra
 });
-function rig(conversation, bots = []) {
+function rig(conversation, bots = [], extraConvs = []) {
   const calls = { posts: [], starts: 0 },
     f = load([
       "deliverLetter",
@@ -424,7 +424,8 @@ function rig(conversation, bots = []) {
       "fleet: () => TOOLS",
       `setup: (conv, calls) => {
         bootstrap = { store: { root: "/tmp/root" } };
-        store = { settings: {}, conversations: [conv], drafts: {}, memory: { items: [] } };
+        store = { settings: {}, conversations: [conv, ...(calls.extraConvs || [])], drafts: {}, memory: { items: [] } };
+        calls.storeRef = store;
         markDirty = saveStore = saveStoreSoon = () => {};
         flushConversations = () => [];
         renderHistory = renderConversation = renderSendButtons = refreshSteps = renderApprovalBar = () => {};
@@ -464,6 +465,7 @@ function rig(conversation, bots = []) {
         presetOf = () => null;
       }`
     ]);
+  calls.extraConvs = extraConvs;
   f.setup(conversation, calls);
   f.botsCache.bots.splice(0, f.botsCache.bots.length, ...bots);
   return { ...f, calls };
@@ -1039,4 +1041,37 @@ test("记事：recollect 整份写进 memoryRef 路由，翻照磁盘刷镜像�
   const names = f.toolDefinitions(workerConv).map(def => def.function.name);
   assert.equal(names.includes("remember"), false);
   assert.equal(names.includes("recall"), false);
+});
+
+test("换段：fleet_rotate 新会话接棒——名册指到新段、会话档照抄旧段；越圈照拦", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-old", workdir: "E:/差事", profileId: "p1" }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-old" }
+      ],
+      [workerOld]
+    ),
+    rotate = f.TOOLS.get("fleet_rotate"),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await rotate.run({}, { bot: "w-1" }, ctx);
+  assert.equal(out.ok, true, `换段要成：${out.content}`);
+  assert.match(out.content, /旧段 c-w-old 归档留存/);
+  const saved = f.calls.posts.find(item => item.path.endsWith("/api/bots/save")),
+    entry = saved.body.bots.find(bot => bot.id === "w-1");
+  assert.notEqual(entry.activeConversationId, "c-w-old", "名册要指到新段");
+  const fresh = f.calls.storeRef.conversations.find(c => c.id === entry.activeConversationId);
+  assert.ok(fresh, "新段要在对话册里");
+  assert.equal(fresh.workdir, "E:/差事", "写域照抄旧段");
+  assert.equal(fresh.messages.length, 0, "新段是干净的一段");
+  // 房长越圈照拦
+  const leadConv = convOf({ id: "c-lead" }),
+    f2 = rig(leadConv, [
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: [], groups: [] } },
+      { id: "w-1", role: "worker", activeConversationId: "c-w1" }
+    ]),
+    blocked = await f2.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, { conversation: leadConv, signal: new AbortController().signal });
+  assert.equal(blocked.display, "越圈");
 });

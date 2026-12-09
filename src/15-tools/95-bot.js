@@ -371,3 +371,49 @@ defineTool({
     };
   }
 });
+defineTool({
+  name: "fleet_rotate",
+  group: "delegate",
+  label: t("换段"),
+  managerOnly: true,
+  mainOnly: true,
+  sideEffect: true,
+  run: async (step, args, ctx) => {
+    // 换段：会话长了、事办了一程，给名册位新起一段会话接棒——旧段归档留存（还在对话册里，可翻可删）。
+    // 记事（memoryRef）、来信、到点定时都跟着名册编号走，换段即自动路由到新段，经验与职事不断档。
+    // 趁它闲着换：正在作答、还有信在途时换，那一答与那几封仍落在旧段收尾
+    const bot = fleetBot(args);
+    if (!bot) return fleetGone(args.bot);
+    const outOfRing = fleetScopeBlock(botOf(ctx.conversation), bot);
+    if (outOfRing) return outOfRing;
+    const { c: old } = fleetConversation(bot),
+      profile = profiles().find(item => item.id === (old?.profileId || bot.profileId)) || profiles()[0],
+      c = {
+        id: uid(),
+        title: bot.name || bot.id,
+        forks: [],
+        threads: [],
+        createdAt: now(),
+        updatedAt: now(),
+        profileId: old?.profileId || bot.profileId || profile?.id || "",
+        messages: [],
+        workdir: old?.workdir ?? bot.workRoot ?? "",
+        presetId: old?.presetId || "",
+        groupId: old?.groupId || "",
+        commandPolicy: old?.commandPolicy || normalizeCommandPolicy(store.settings.commandPolicyDefault),
+        reasoning: old?.reasoning ?? normalizeReasoning(profile?.reasoning)
+      };
+    store.conversations.unshift(c);
+    markDirty(c.id);
+    saveStore();
+    await saveBots(allBots().map(item => (item.id === bot.id ? { ...item, activeConversationId: c.id } : item)), ctx.signal);
+    step.title = bot.name || bot.id;
+    return {
+      ok: true,
+      content: old
+        ? t`已换段：${bot.id} 的新会话是 ${c.id}，旧段 ${old.id} 归档留存——记事、来信与到点定时都自动跟到新段`
+        : t`已换段：${bot.id} 的新会话是 ${c.id}（此前没挂会话）`,
+      display: "已换段"
+    };
+  }
+});
