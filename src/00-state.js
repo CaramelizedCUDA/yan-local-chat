@@ -130,6 +130,7 @@
  * @property {boolean} [lost] 后台指令随桥接重启而止（旧记录：现已不为它叫醒）
  * @property {number} [late] 时刻到时迟了多久（桥接那时没开）
  * @property {string} [delivery] 候的本次投递号，周期的每一次不同，用于落盘确认与重投去重
+ * @property {string} [bot] 名册位的约：跟着 Bot 走不跟会话——换段后无锚步也照寄（75-timers.js、70-mail.js 三道闸同尺）
  */
 /**
  * @typedef {Object} Message
