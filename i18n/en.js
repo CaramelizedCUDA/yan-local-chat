@@ -423,7 +423,7 @@ var YAN_EN = {
   闲着: "idle",
   认不得: "unknown",
   翻阅: "Inspect",
-  传令: "Dispatch",
+  寄信: "Send letter",
   叫停: "Halt",
   接管: "Adopt",
   放还: "Release",
@@ -443,6 +443,8 @@ var YAN_EN = {
   已立册: "Enrolled",
   名册护栏拦下: "Blocked by roster guard",
   缺差事编号: "Missing task ID",
+  非名册位: "Not on roster",
+  越级寄信: "Hierarchy violation",
 
   // ---- 附件 ----
   收入卷宗: "Save to Files",

@@ -477,15 +477,15 @@
 
   fleet_send: {
     description:
-      "传令：把一句话寄给一只 Bot（磁盘信箱，投递即返）。taskId 记差事归属，同一件差重派到第三回即转人工不再递；kind 为 progress 的只登记不叫醒。",
+      "寄信：把一句话寄给名册上的一只 Bot（磁盘信箱，投递即返）。主簿可寄任何名册位；其余名册位只能寄给主簿（chief）或房长（lead）——回差照来信信封上的寄件与差事编号写。taskId 记差事归属：同一件差的来回挂同一个号，会叫醒对方的信同号至多三回、到限转人工不再递；无关的新差另起新号。不挂 kind 的信会把对方叫醒接着干；kind 为 progress 的是进展回报——只登记留影、不叫醒收信方，也不占那三回的额度，中途报进展用它。",
     parameters: {
       type: "object",
       properties: {
-        bot: { type: "string", description: "名册编号或名字" },
+        bot: { type: "string", description: "名册编号或名字；非主簿只能寄主簿或房长" },
         message: { type: "string", description: "要传的话" },
         taskId: { type: "string", description: "差事编号（必填）：同一批事挂同一个，重派到第三回即转人工；无关的新差另起新号" },
-        kind: { type: "string", description: "信的种类：progress 是进展回报，不叫醒收信方" },
-        correlationId: { type: "string", description: "与来函对应的编号（回信认账用）" }
+        kind: { type: "string", description: "progress 是进展回报：只登记不叫醒收信方、不占重派额度；办完事的终报、要对方接手办的不带——会把对方叫醒" },
+        correlationId: { type: "string", description: "与来函对应的编号（回信认账用，照来信信封上的写）" }
       },
       required: ["bot", "message", "taskId"]
     }

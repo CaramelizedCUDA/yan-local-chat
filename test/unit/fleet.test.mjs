@@ -720,19 +720,21 @@ test("磁盘真身双向：别页已放还的照开工、旧影顺势清；本�
   assert.equal(f3.calls.starts, 0, "磁盘说停着就不开");
   assert.equal(conv3.userHalted, true, "旧影顺势补上停机");
 });
-test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 fleet；普通对谈不受限", () => {
+test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 fleet 管理件；普通对谈不受限", () => {
   const roConv = convOf({ id: "c-ro" }),
     rigRo = rig(roConv, [{ id: "auditor", role: "worker", writePolicy: "readonly", activeConversationId: "c-ro" }]),
     names = rigRo.toolDefinitions(roConv).map(def => def.function.name);
   assert.equal(names.includes("write_file"), false);
   assert.equal(names.includes("edit_file"), false);
   assert.equal(names.includes("run_command"), true);
-  assert.equal(names.includes("fleet_send"), false);
+  // 只读档照拿寄信：回报不是写——稽核簿查出问题正要仗着它回主簿；管理六件仍不在
+  assert.equal(names.includes("fleet_send"), true);
+  assert.equal(names.includes("spawn_bot"), false);
   // 兜底闸：照名字硬调也拦——写工具与写型指令都过 botToolBlock；只读指令放行
   assert.match(String(rigRo.botToolBlock(rigRo.TOOLS.get("write_file"), {}, roConv) || ""), /只读/);
   assert.match(String(rigRo.botToolBlock(rigRo.TOOLS.get("run_command"), { command: "echo x > f" }, roConv) || ""), /只读/);
   assert.equal(rigRo.botToolBlock(rigRo.TOOLS.get("run_command"), { command: process.platform === "win32" ? "dir" : "ls" }, roConv), null);
-  // 主簿会话：fleet 七件都在；worker 会话：都不在
+  // 主簿会话：fleet 七件都在；worker 会话：寄信在（向上回差的通道），其余六件管理工具不在
   const chiefConv = convOf({ id: "c-chief" }),
     rigChief = rig(chiefConv, [{ id: "chief-1", role: "chief", activeConversationId: "c-chief" }]),
     chiefNames = rigChief.toolDefinitions(chiefConv).map(def => def.function.name);
@@ -740,14 +742,49 @@ test("护栏：只读档拿不到写工具与写型指令；非主簿拿不到 f
   const workerConv = convOf({ id: "c-w" }),
     rigWorker = rig(workerConv, [{ id: "w-1", role: "worker", activeConversationId: "c-w" }]),
     workerNames = rigWorker.toolDefinitions(workerConv).map(def => def.function.name);
-  assert.equal(workerNames.includes("fleet_send"), false);
-  assert.match(String(rigWorker.botToolBlock(rigWorker.TOOLS.get("fleet_send"), {}, workerConv) || ""), /主簿/);
-  // 普通对谈：写工具照给，fleet 不给（它不是主簿名册位）
+  assert.equal(workerNames.includes("fleet_send"), true, "worker 要有向上回信的通道");
+  for (const managed of ["fleet_list", "fleet_read", "fleet_stop", "fleet_adopt", "fleet_release", "spawn_bot"])
+    assert.equal(workerNames.includes(managed), false, `${managed} 仍是主簿专属`);
+  // 普通对谈：写工具照给，fleet 一件都不给（它不在名册上）；兜底闸硬调也拦
   const plainConv = convOf({ id: "c-p" }),
     rigPlain = rig(plainConv, []),
     plainNames = rigPlain.toolDefinitions(plainConv).map(def => def.function.name);
   assert.equal(plainNames.includes("write_file"), true);
   assert.equal(plainNames.includes("fleet_send"), false);
+  assert.match(String(rigPlain.botToolBlock(rigPlain.TOOLS.get("fleet_send"), {}, plainConv) || ""), /不在名册/);
+});
+
+test("回信路：worker 可寄主簿与房长，寄平级 worker 越级拒发；主簿照寄任何名册位", async () => {
+  const workerConv = convOf({ id: "c-w" }),
+    f = rig(workerConv, [
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead" },
+      { id: "w-1", role: "worker", activeConversationId: "c-w" },
+      { id: "w-2", role: "worker", activeConversationId: "c-w2" }
+    ]),
+    send = f.TOOLS.get("fleet_send"),
+    ctx = { conversation: workerConv, signal: new AbortController().signal };
+  // worker → 主簿 / 房长：放行，from 落 worker 自己的号
+  const up = await send.run({}, { bot: "chief-1", message: "办完了", taskId: "差-1" }, ctx);
+  assert.equal(up.ok, true, "寄主簿要放行");
+  const post = f.calls.posts.find(item => item.path.endsWith("/post"));
+  assert.equal(post.body.from, "w-1");
+  const toLead = await send.run({}, { bot: "lead-1", message: "办完了", taskId: "差-1" }, ctx);
+  assert.equal(toLead.ok, true, "寄房长要放行");
+  // worker → 平级 worker：越级拒发，信不进箱
+  const before = f.calls.posts.filter(item => item.path.endsWith("/post")).length,
+    sideways = await send.run({}, { bot: "w-2", message: "你替我办", taskId: "差-2" }, ctx);
+  assert.equal(sideways.ok, false);
+  assert.equal(sideways.display, "越级寄信");
+  assert.equal(f.calls.posts.filter(item => item.path.endsWith("/post")).length, before, "越级的信不进箱");
+  // 主簿照寄任何名册位（对照）
+  const chiefConv = convOf({ id: "c-chief" }),
+    f2 = rig(chiefConv, [
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "w-1", role: "worker", activeConversationId: "c-w" }
+    ]),
+    down = await f2.TOOLS.get("fleet_send").run({}, { bot: "w-1", message: "去办", taskId: "差-3" }, { conversation: chiefConv, signal: new AbortController().signal });
+  assert.equal(down.ok, true, "主簿寄 worker 照旧放行");
 });
 test('防环：fleet_send 不挂差事编号当场拒发，信不进箱', async () => {
   const chiefConv = convOf({ id: 'c-chief' }),

@@ -74,13 +74,23 @@ defineTool({
 defineTool({
   name: "fleet_send",
   group: "delegate",
-  label: t("传令"),
-  chiefOnly: true,
+  label: t("寄信"),
+  botOnly: true,
   mainOnly: true,
   sideEffect: true,
   run: async (step, args, ctx) => {
     const bot = fleetBot(args);
     if (!bot) return fleetGone(args.bot);
+    // 编制是枢纽不是 mesh：主簿可寄任何名册位，其余名册位只能向上寄给主簿或房长——
+    // 平级相交、向下寄信都会踢成来回的皮球；回信照来信信封上的寄件与差事编号写便是
+    const caller = botOf(ctx.conversation);
+    if (!caller) return { ok: false, content: t`这段对话不在名册上，寄不了信`, display: "非名册位" };
+    if (caller.role !== "chief" && bot.role !== "chief" && bot.role !== "lead")
+      return {
+        ok: false,
+        content: t`名册里的 ${caller.id}（${caller.role}）只能向主簿（chief）或房长（lead）寄信——「${bot.id}」是 ${bot.role}。回差照来信信封上的寄件写`,
+        display: "越级寄信"
+      };
     const { id } = fleetConversation(bot);
     if (!id) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话`, display: "无会话" };
     const message = String(args.message || "").trim();
