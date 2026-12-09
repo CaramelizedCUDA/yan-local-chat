@@ -355,11 +355,12 @@ async function cancelRetiredTimer(conversation, message, step) {
 // 后台指令连进程收掉（不然成了占着端口的孤儿，新的一版再起同一个服务就撞上），约好的时刻取消。按「止」不经这里（见 haltConversation）
 /** @param {Conversation} conversation @param {Message[]} messages */
 /** @param {Conversation} conversation @param {Message[]} messages @returns {number} 发起停止的条数（后台与定时合计） */
-function releaseBackground(conversation, messages) {
+function releaseBackground(conversation, messages, { keepTimers = false } = {}) {
   let released = 0;
   for (const message of messages)
     for (const step of allSteps(message)) {
-      if (step.timer?.state === "waiting") {
+      // 删除名册位退下的旧段时保住继承的约：约跟着 Bot 走，落点在新段（见 10-send.js haltConversation）
+      if (step.timer?.state === "waiting" && !keepTimers) {
         void cancelRetiredTimer(conversation, message, step);
         released += 1;
       }

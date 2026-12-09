@@ -17,19 +17,24 @@ async function syncBotMemory(botId, signal) {
   botMemoryCache.set(botId, entry);
   return entry;
 }
-/** 重读名册；桥接不在线（纯阅读等）时保留旧值，只标 loaded。顺路把各只的记事镜像刷一遍——
- *  名册位的系统提示带自己的记事，换段继承靠它 */
-async function syncBots(signal) {
+/** 只重读名册本身（不带记事镜像）：管事的差遣执行前对齐授权用——轻，一回桥接调用 */
+async function syncRoster(signal) {
   const data = await storeBridge("/api/bots/load", {}, signal).catch(() => null);
   if (data?.bots) {
     botsCache.bots = data.bots;
     botsCache.updatedAt = Number(data.updatedAt) || 0;
-    const ids = new Set(botsCache.bots.map(bot => bot.id));
-    for (const key of [...botMemoryCache.keys()]) if (!ids.has(key)) botMemoryCache.delete(key);
-    for (const bot of botsCache.bots) void syncBotMemory(bot.id, signal);
   }
   botsCache.loaded = true;
   return botsCache.bots;
+}
+/** 重读名册；桥接不在线（纯阅读等）时保留旧值，只标 loaded。顺路把各只的记事镜像刷一遍——
+ *  名册位的系统提示带自己的记事，换段继承靠它 */
+async function syncBots(signal) {
+  const bots = await syncRoster(signal);
+  const ids = new Set(bots.map(bot => bot.id));
+  for (const key of [...botMemoryCache.keys()]) if (!ids.has(key)) botMemoryCache.delete(key);
+  for (const bot of bots) void syncBotMemory(bot.id, signal);
+  return bots;
 }
 function allBots() {
   return botsCache.bots;

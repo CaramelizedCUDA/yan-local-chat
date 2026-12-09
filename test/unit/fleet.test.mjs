@@ -419,6 +419,8 @@ function rig(conversation, bots = [], extraConvs = []) {
       "mailReport",
       "takeHeldReports",
       "botOf",
+      "haltConversation",
+      "runTool",
       "foldRelayTail",
       "dirtyChatIds",
       "TOOLS",
@@ -430,7 +432,10 @@ function rig(conversation, bots = [], extraConvs = []) {
         store = { settings: {}, conversations: [conv, ...(calls.extraConvs || [])], drafts: {}, memory: { items: [] } };
         calls.storeRef = store;
         markDirty = saveStore = saveStoreSoon = () => {};
-        flushConversations = () => [];
+        flushConversations = ids => {
+          (calls.flushes ||= []).push(...(ids || []));
+          return ids || [];
+        };
         renderHistory = renderConversation = renderSendButtons = refreshSteps = renderApprovalBar = () => {};
         notifyDesktop = () => {};
         currentId = null;
@@ -1248,4 +1253,75 @@ test("无锚步例外只认真换路：同段的名册位约没换路，换版�
   });
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(f.calls.starts, 0, "同段未换路的无锚步约不叫——免锚步只认 rerouted");
+});
+
+test("验权对齐名册真本：房长镜像里还在圈内的，桥接真本已收权——执行这一刻刷新，差遣被拒", async () => {
+  const leadConv = convOf({ id: "c-lead" }),
+    // 页面镜像：w-1 在房内圈（陈旧）；桥接真本（calls.roster）：圈已空——照真本验权要拒
+    f = rig(leadConv, [
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: ["w-1"], groups: [] } },
+      { id: "w-1", role: "worker", activeConversationId: "c-w1" }
+    ]);
+  // 真本收权：模拟别页刚划转——磁盘名册里 lead-1 的圈已空
+  f.calls.roster = [
+    { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: [], groups: [] } },
+    { id: "w-1", role: "worker", activeConversationId: "c-w1" }
+  ];
+  const out = await f.runTool(
+    { name: "fleet_send", arguments: JSON.stringify({ bot: "w-1", message: "去办", taskId: "差-r1" }) },
+    { conversation: leadConv, signal: new AbortController().signal }
+  );
+  assert.equal(out.ok, false, "真本已收权，镜像里的旧圈不能作数");
+  assert.match(out.content, /不在圈内/);
+});
+
+test("删除换段退下的旧段：名册位还有活的新段，继承的约不连坐收掉", async () => {
+  // 旧段挂一步等着的候；名册上它已退进 priorConversationIds，新段活着
+  const old = convOf({ id: "c-old-del" }),
+    fresh = convOf({ id: "c-new-live" });
+  old.messages.push({
+    id: "m-t",
+    role: "assistant",
+    status: "complete",
+    content: "答",
+    steps: [{ id: "s-t", name: "set_timer", status: "done", timer: { state: "waiting", id: "t-9" } }]
+  });
+  const f = rig(old, [
+    { id: "w-1", role: "worker", activeConversationId: "c-new-live", priorConversationIds: ["c-old-del"] }
+  ], [fresh]);
+  f.haltConversation("c-old-del", { removing: true });
+  const cancels = f.calls.posts.filter(p => p.path.includes("/api/timer/cancel"));
+  assert.equal(cancels.length, 0, "名册位有活段的，删除旧段不收继承的约");
+  // 对照：普通会话删除照收
+  const plain = convOf({ id: "c-plain-del" });
+  plain.messages.push({
+    id: "m-t2",
+    role: "assistant",
+    status: "complete",
+    content: "答",
+    steps: [{ id: "s-t2", name: "set_timer", status: "done", timer: { state: "waiting", id: "t-10" } }]
+  });
+  const f2 = rig(plain, []);
+  f2.haltConversation("c-plain-del", { removing: true });
+  // cancelRetiredTimer 是异步发的——等它一拍
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f2.calls.posts.filter(p => p.path.includes("/api/timer/cancel")).length, 1, "普通会话删除照收不误");
+});
+
+test("换段先落新段再发名册：名册指针不到达早于会话落盘的空窗", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-ord" }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-ord" }
+      ],
+      [workerOld]
+    ),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, ctx);
+  assert.equal(out.ok, true, `换段要成：${out.content}`);
+  const freshId = f.calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1").activeConversationId;
+  assert.ok((f.calls.flushes || []).includes(freshId), "新段要先经强制落盘队列，名册才发出去");
 });

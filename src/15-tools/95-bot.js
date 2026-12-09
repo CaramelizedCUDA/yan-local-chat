@@ -412,6 +412,9 @@ defineTool({
     store.conversations.unshift(c);
     markDirty(c.id);
     saveStore();
+    // 先落新段、再发名册：名册指针先于会话落盘到位的话，这一空窗里到点的约照名册路由过来，
+    // 桥接查不到新段会把周期约当「对话已删」退掉（见 server/timers.js 的发射验存）——顺序反过来就没事
+    await flushImportedConversations([c.id]);
     // 旧段编号记进名册的 priorConversationIds：它收尾那一程仍旧是这只 Bot 在做——写护栏、游目闸、
     // 向上回报的路都照着名册这份真本认（桥接的 MCP 闸也查它），不是换段就半路卸甲
     await saveBots(

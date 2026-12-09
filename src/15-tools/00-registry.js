@@ -207,6 +207,10 @@ async function runTool(step, ctx) {
   // 给人看的一句（工具参数里的 description）：请示条与行迹题头用它，守的关口在工具跑之前就问，所以这里先记下
   if (toolSpec(step.name)?.parameters?.properties?.description && typeof args.description === "string" && args.description.trim())
     step.gist = args.description.trim();
+  // 差遣族（fleet_*）按名册真本验权：别页刚收权（fleet_scope 划转、除名），本页镜像没刷过来不能照旧放行——
+  // 圈内验权在工具各自里头（fleet_send 分档后 worker 也用，不是 managerOnly 圈得住的），整族执行这一刻
+  // 先对齐名册（桥接不在就照手里的镜像，反正投邮本身也得桥接在）。全量刷新（带记事）照旧走 syncBots
+  if (tool?.group === "delegate" && !ctx.lookup) await syncRoster(ctx.signal);
   // 名册写护栏的兜底闸：offer 层没给它的也拦（见 04-bots.js），照名字硬调的在此处按档位挡
   const policyBlocked = botToolBlock(tool, args, ctx.conversation);
   if (policyBlocked) return { ok: false, content: policyBlocked, display: "名册护栏拦下" };

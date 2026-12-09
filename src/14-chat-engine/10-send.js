@@ -497,7 +497,12 @@ function haltJob(key, job) {
 function haltConversation(id, { removing = false } = {}) {
   stopCrew(id);
   const conversation = store.conversations.find(item => item.id === id);
-  if (conversation && removing) releaseBackground(conversation, everyMessage(conversation));
+  // 删的是名册位换段退下的旧段、而它还有活着的新段：候的约跟着 Bot 走（发射时照名册路由到新段），
+  // 删除旧段不能把继承的差事钟点连坐收掉——它们的落点本来就不在这段了
+  const owner = conversation ? botOf(conversation) : null,
+    keepFleetTimers =
+      !!owner && owner.activeConversationId !== id && store.conversations.some(item => item.id === owner.activeConversationId);
+  if (conversation && removing) releaseBackground(conversation, everyMessage(conversation), { keepTimers: keepFleetTimers });
   for (const [key, job] of [...requestJobs]) if (key === id || (removing && job.conversationId === id)) haltJob(key, job);
 }
 // 输入区那方印上的「止」
