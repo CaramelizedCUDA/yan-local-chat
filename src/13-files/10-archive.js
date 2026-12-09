@@ -1,7 +1,6 @@
 // 言 · 文件 · 卷宗：跨对话保存的文件库——列表、件图、夹，收入、置入、改名与移动
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
-let libraryQuery = "",
-  libraryKind = "all";
+let libraryQuery = "";
 // ---------- 卷宗：跨对话保存的文件库 ----------
 // 卷宗是存储根里的一个目录（bootstrap.work.archive）：拖进来的文件落盘，没绑目录的对话里模型写出的文件也在这里，页面即目录的视图。
 let archiveEntries = null,
@@ -14,21 +13,39 @@ let archiveEntries = null,
   libraryDir = "",
   // 正在就地改名的那一项（文件或夹的路径）；空即没有
   libraryRenaming = "";
-const ARCHIVE_DRAG = "application/x-yan-archive";
+const ARCHIVE_DRAG = "application/x-yan-archive",
+  ATTACHMENT_DRAG = "application/x-yan-attachment",
+  LOCAL_FILE_DRAG = "application/x-yan-local-file",
+  QUOTE_DRAG = "application/x-yan-quote";
 function parentDir(path) {
   const at = String(path).lastIndexOf("/");
   return at < 0 ? "" : path.slice(0, at);
 }
+function resetArchiveState() {
+  archiveEntries = archiveScratch = archiveLoading = archiveQueued = null;
+  archiveDirs = [];
+  libraryDir = libraryRenaming = "";
+}
 async function refreshArchive() {
+  const scope = bootstrap.store,
+    root = archiveDir(),
+    sameRoot = () => scope === bootstrap.store && root === archiveDir();
   // 正取着的那一趟可能早于刚才的改动（新建夹、改名、收入）：复用它就拿回改动前的列表，重画时冲掉新夹与改名框。
-  // 排一趟在它后面再取，几处同时要的并成这一趟
-  if (archiveLoading)
-    return (archiveQueued ||= archiveLoading.then(() => {
-      archiveQueued = null;
-      return refreshArchive();
-    }));
-  archiveLoading = bridge("/api/archive/list", { root: archiveDir() }, AbortSignal.timeout(8000))
+  // 排一趟在它后面再取，几处同时要的并成这一趟；换根后旧请求不再接手新请求的状态。
+  if (archiveLoading) {
+    if (!archiveQueued) {
+      const queued = archiveLoading.then(() => {
+        if (archiveQueued !== queued || !sameRoot()) return;
+        archiveQueued = null;
+        return refreshArchive();
+      });
+      archiveQueued = queued;
+    }
+    return archiveQueued;
+  }
+  const loading = bridge("/api/archive/list", { root }, AbortSignal.timeout(8000))
     .then(data => {
+      if (!sameRoot()) return;
       archiveEntries = data.entries || [];
       archiveDirs = data.dirs || [];
       archiveScratch = data.scratch || null;
@@ -36,16 +53,19 @@ async function refreshArchive() {
       if (libraryDir && !archiveDirs.some(dir => dir.path === libraryDir)) libraryDir = "";
     })
     .catch(error => {
-      if (archiveEntries === null) toast(t`卷宗目录不可用：${String(error.message || error).slice(0, 80)}`);
+      if (sameRoot() && archiveEntries === null) toast(t`卷宗目录不可用：${String(error.message || error).slice(0, 80)}`);
     })
     .finally(() => {
+      if (archiveLoading !== loading) return;
       archiveLoading = null;
+      if (!sameRoot()) return;
       renderLibraryCount();
       if (view === "library") renderLibrary();
       // 答末的成品条：卷宗里删掉的那几件标成「已移出卷宗」
       syncDeliverables();
     });
-  return archiveLoading;
+  archiveLoading = loading;
+  return loading;
 }
 
 // ---------- 件图：每一件画成一张右上折角的小纸，纸面上的记号分出是什么；夹与分组是一只布面小函 ----------
@@ -63,12 +83,14 @@ const FIGURE_MARKS = {
   video: `<path class="f" d="M6.4 9.4L10.4 12.2L6.4 15ZM3 8h1.2v1.2H3zM3 10.9h1.2v1.2H3zM3 13.8h1.2v1.2H3zM12.1 8h1.2v1.2h-1.2zM12.1 10.9h1.2v1.2h-1.2zM12.1 13.8h1.2v1.2h-1.2z"/>`,
   zip: `<path class="m" d="M8.2 1.2V3M8.2 4.4V6.2M8.2 7.6V9.4M7 10.6H9.4V14.4H7Z"/>`
 };
-/** 一件的小图：图片就是它自己的缩略（file 是那件文件），别的按类画记号 */
-function fileFigure(name, file = "") {
-  const figure = fileKind(name).figure;
+/** 一件的小图：图片就是它自己的缩略（file 是那件文件），别的按类画记号。
+ * state 只在工作区「改动」那一面给：add / mod / del / missing 换成石绿 / 泥金 / 朱 / 灰（见 styles/56-stage/60-work.css） */
+function fileFigure(name, file = "", state = "") {
+  const figure = fileKind(name).figure,
+    mark = state ? ` data-state="${state}"` : "";
   if (figure === "image" && file)
-    return `<span class="fi fi-thumb" aria-hidden="true"><img src="${escapeHtml(localFileUrl(file))}" alt="" loading="lazy"></span>`;
-  return `<svg class="fi" data-figure="${figure}" viewBox="0 0 16 20" aria-hidden="true"><path class="body" d="M1 .5H11L15.5 5V19.5H1Z"/><path class="fold" d="M11 .5V5H15.5Z"/>${FIGURE_MARKS[figure] || ""}</svg>`;
+    return `<span class="fi fi-thumb"${mark} aria-hidden="true"><img src="${escapeHtml(localFileUrl(file))}" alt="" loading="lazy"></span>`;
+  return `<svg class="fi" data-figure="${figure}"${mark} viewBox="0 0 16 20" aria-hidden="true"><path class="body" d="M1 .5H11L15.5 5V19.5H1Z"/><path class="fold" d="M11 .5V5H15.5Z"/>${FIGURE_MARKS[figure] || ""}</svg>`;
 }
 function caseFigure() {
   return `<svg class="fi" viewBox="0 0 16 20" aria-hidden="true"><rect class="case" x="1" y=".5" width="14.5" height="19"/><rect class="slip" x="4" y="3" width="4" height="11.5"/></svg>`;
@@ -101,23 +123,58 @@ function libraryNameCell(item, where = "") {
     return `<span class="strip-name"><input class="strip-rename" value="${escapeHtml(item.name)}" maxlength="200" spellcheck="false" autocomplete="off" aria-label="${t(`新名称`)}"></span>`;
   return `<span class="strip-name"><strong title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</strong>${where ? `<small>${escapeHtml(where)}</small>` : ""}</span>`;
 }
+// 条尾的几样动作各是一枚笔意小画，名字写在 title 与 aria-label 里；预览不另设一枚——点条子即是预览（图进看图，余者进预览器）
+const STRIP_ACTS = /** @type {Record<string, [string, string]>} */ ({
+  download: ["download", "下载"],
+  rename: ["edit", "改名"],
+  remove: ["strike", "删除"]
+});
+/** @param {string[]} actions */
+function stripActs(...actions) {
+  return `<span class="strip-acts">${actions
+    .map(action => {
+      const [icon, label] = STRIP_ACTS[action];
+      return `<button type="button"${action === "remove" ? ` class="danger"` : ""} data-library-action="${action}" title="${t(label)}" aria-label="${t(label)}">${brushIcon(icon)}</button>`;
+    })
+    .join("")}</span>`;
+}
+// 卷宗与工作区共用四列的外壳；名称、数量及操作仍由各自的视图提供。
+/** @param {string} figure @param {string} name @param {string} detail @param {string} when @param {string} [actions] */
+function fileStripCells(figure, name, detail, when, actions = "") {
+  return `<span>${figure}</span>${name}${detail}<span class="strip-date"><span class="strip-when">${escapeHtml(when)}</span>${actions}</span>`;
+}
 function libraryRowHtml(file, showDir = true) {
   const path = escapeHtml(file.path),
     renaming = libraryRenaming === file.path;
-  return `<div class="strip file" data-library-disk="${path}" data-library-item="${path}" draggable="${!renaming}" tabindex="0"><span>${fileFigure(file.name, archiveFile(file.path))}</span>${libraryNameCell(
-    file,
-    showDir ? parentDir(file.path) : ""
-  )}<span>${formatFileSize(file.size)}</span><span class="strip-date"><span class="strip-when">${escapeHtml(formatDay(file.modifiedAt))}</span><span class="strip-acts"><button type="button" data-library-action="view">${t(`预览`)}</button><button type="button" data-library-action="download">${t(`下载`)}</button><button type="button" data-library-action="rename">${t(`改名`)}</button><button type="button" class="danger" data-library-action="remove">${t(`删除`)}</button></span></span></div>`;
+  return `<div class="strip file" data-library-disk="${path}" data-library-item="${path}" draggable="${!renaming}" tabindex="0">${fileStripCells(
+    fileFigure(file.name, archiveFile(file.path)),
+    libraryNameCell(file, showDir ? parentDir(file.path) : ""),
+    `<span>${formatFileSize(file.size)}</span>`,
+    formatDay(file.modifiedAt),
+    stripActs("download", "rename", "remove")
+  )}</div>`;
+}
+/** 卷宗、工作区共用的数量栏；没取到数量就留空，真正的零才显示「空」。
+ * @param {number} [files] @param {number} [folders] */
+function folderCountNote(files, folders) {
+  if (files === undefined || folders === undefined) return "";
+  return files || folders ? [t`${files} 件`, folders ? t`${folders} 夹` : ""].filter(Boolean).join(" · ") : t("空");
 }
 // 一个夹：里头共几件（连同更深的层）、有几个子夹、最近一件的日子
 function libraryFolderHtml(dir) {
   const inside = (archiveEntries || []).filter(file => file.path.startsWith(`${dir.path}/`)),
     subs = archiveDirs.filter(other => parentDir(other.path) === dir.path).length,
     latest = inside.reduce((last, file) => (file.modifiedAt > last ? file.modifiedAt : last), ""),
-    note = inside.length || subs ? [t`${inside.length} 件`, subs ? t`${subs} 夹` : ""].filter(Boolean).join(" · ") : t("空"),
+    note = folderCountNote(inside.length, subs),
     path = escapeHtml(dir.path),
     renaming = libraryRenaming === dir.path;
-  return `<div class="strip dir" role="button" tabindex="0" data-library-dir="${path}" data-library-item="${path}" draggable="${!renaming}" title="${t`打开 ${escapeHtml(dir.name)}`}"><span>${caseFigure()}</span>${libraryNameCell(dir)}<span class="strip-note">${note}</span><span class="strip-date"><span class="strip-when">${latest ? escapeHtml(formatDay(latest)) : ""}</span><span class="strip-acts"><button type="button" data-library-action="rename">${t(`改名`)}</button><button type="button" class="danger" data-library-action="remove">${t(`删除`)}</button></span></span></div>`;
+  return `<div class="strip dir" role="button" tabindex="0" data-library-dir="${path}" data-library-item="${path}" draggable="${!renaming}" title="${t`打开 ${escapeHtml(dir.name)}`}">${fileStripCells(
+    caseFigure(),
+    libraryNameCell(dir),
+    `<span class="strip-note">${note}</span>`,
+    latest ? formatDay(latest) : "",
+    stripActs("rename", "remove")
+  )}</div>`;
 }
 // 路径：卷宗 › 课程 › 深度学习。点哪一级回哪一级；各级也接得住拖来的条子（挪回上一层）
 function renderLibraryCrumbs(show) {
@@ -144,12 +201,11 @@ function enterLibraryDir(dir) {
 let libraryRepainting = false;
 function renderLibrary() {
   const query = libraryQuery.trim().toLowerCase(),
-    matches = (name, kind) => (libraryKind === "all" || kind === libraryKind) && (!query || String(name).toLowerCase().includes(query)),
-    // 逐层看；一旦查找或按类筛选，就跨各层平铺，名字下注它所在的那一层
-    browsing = !query && libraryKind === "all";
+    // 逐层看；一旦查找，就跨各层平铺，名字下注它所在的那一层
+    browsing = !query;
   const diskItems = browsing
       ? (archiveEntries || []).filter(file => parentDir(file.path) === libraryDir)
-      : (archiveEntries || []).filter(file => matches(file.name, fileKind(file.name).group)),
+      : (archiveEntries || []).filter(file => String(file.name).toLowerCase().includes(query)),
     folders = browsing
       ? archiveDirs.filter(dir => parentDir(dir.path) === libraryDir).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
       : [];
@@ -159,13 +215,10 @@ function renderLibrary() {
   $("#libraryCountText").textContent = total ? t`现存 ${total} 件 · ${formatFileSize(bytes)}` : "";
   $("#libraryLead").innerHTML = `<span title="${escapeHtml(archiveDir())}">${escapeHtml(archiveDir())}</span>${
     archiveScratch?.count
-      ? `<span class="library-scratch">${t`草稿 ${archiveScratch.count} 处 · ${formatFileSize(archiveScratch.bytes)}`}<button type="button" id="libraryCleanScratch" title="${t`清理模型留下的脚本与中间文件（${escapeHtml(bootstrap.work?.scratch || ".草稿")}）`}">${t(`清理`)}</button></span>`
+      ? `<span class="library-scratch">${t`草稿 ${archiveScratch.count} 处 · ${formatFileSize(archiveScratch.bytes)}`}${archiveScratch.truncated ? t("（部分统计）") : ""}<button type="button" id="libraryCleanScratch" title="${t`清理模型留下的脚本与中间文件（${escapeHtml(bootstrap.work?.scratch || ".草稿")}）`}">${t(`清理`)}</button></span>`
       : ""
   }`;
   $("#libraryCleanScratch")?.addEventListener("click", () => void cleanScratch(null));
-  document
-    .querySelectorAll("[data-library-kind]")
-    .forEach(button => button.classList.toggle("active", button.dataset.libraryKind === libraryKind));
   // 只接回正改着的那一件的字：上一件改完失焦、桥接还没回话时它的输入框还在页上，紧接着点了另一件的改名，不能把上一件的新名带过去
   const draft = /** @type {HTMLInputElement|null} */ ($("#libraryGrid .strip-rename")),
     kept = draft?.closest("[data-library-item]")?.getAttribute("data-library-item") === libraryRenaming && {
@@ -220,8 +273,11 @@ async function commitLibraryRename(value) {
   libraryRenaming = "";
   const name = String(value || "").trim();
   if (!path || !name || name === path.split("/").pop()) return renderLibrary();
+  const scope = bootstrap.store,
+    root = archiveDir();
   try {
-    const moved = await bridge("/api/archive/move", { root: archiveDir(), path, name }, AbortSignal.timeout(20000));
+    const moved = await bridge("/api/archive/move", { root, path, name }, AbortSignal.timeout(20000));
+    if (scope !== bootstrap.store || root !== archiveDir()) return;
     rebaseDeliverables(path, moved.path);
   } catch (error) {
     toast(t`改名失败：${String(error.message || error).slice(0, 80)}`);
@@ -232,12 +288,14 @@ function cancelLibraryRename() {
   libraryRenaming = "";
   renderLibrary();
 }
-// 新建夹：落在此刻这一层，建好即就地起名。正在查找或筛选时先收起，不然新夹不在眼前
+// 新建夹：落在此刻这一层，建好即就地起名。正在查找时先收起，不然新夹不在眼前
 async function newArchiveFolder() {
+  const scope = bootstrap.store,
+    root = archiveDir();
   try {
-    const made = await bridge("/api/archive/mkdir", { root: archiveDir(), dir: libraryDir, name: t("新建夹") }, AbortSignal.timeout(8000));
+    const made = await bridge("/api/archive/mkdir", { root, dir: libraryDir, name: t("新建夹") }, AbortSignal.timeout(8000));
+    if (scope !== bootstrap.store || root !== archiveDir()) return;
     libraryQuery = "";
-    libraryKind = "all";
     /** @type {HTMLInputElement} */ ($("#librarySearch")).value = "";
     libraryRenaming = made.path;
     await refreshArchive();
@@ -266,9 +324,12 @@ function rebaseDeliverables(from, to) {
 async function moveArchiveItem(path, dir) {
   if (parentDir(path) === dir || dir === path) return;
   if (dir.startsWith(`${path}/`)) return toast(t("夹不能移入其自身"));
+  const scope = bootstrap.store,
+    root = archiveDir();
   try {
-    const moved = await bridge("/api/archive/move", { root: archiveDir(), path, dir }, AbortSignal.timeout(20000)),
+    const moved = await bridge("/api/archive/move", { root, path, dir }, AbortSignal.timeout(20000)),
       renamed = moved.name !== path.split("/").pop();
+    if (scope !== bootstrap.store || root !== archiveDir()) return;
     rebaseDeliverables(path, moved.path);
     toast(t`已移入「${dir ? dir.split("/").pop() : t("卷宗")}」${renamed ? t`，同名已有，改作 ${moved.name}` : ""}`);
   } catch (error) {
@@ -300,10 +361,10 @@ async function cleanScratch(conversation) {
   }
 }
 async function addLibraryFiles(fileList, dir = libraryDir) {
-  await storeLibraryFiles(Array.from(fileList || []).map(file => ({ file, dir })));
+  await storeLibraryFiles({ items: Array.from(fileList || []).map(file => ({ file, dir })), root: archiveDir(), targetDir: dir });
 }
-/** @param {{ file: File, dir: string }[]} items @param {number} [folders] 一并建了几个夹（只为最后那句报数） */
-async function storeLibraryFiles(items, folders = 0, root = archiveDir()) {
+/** @param {{ items: { file: File, dir: string }[], root?: string, targetDir?: string, folders?: number }} options */
+async function storeLibraryFiles({ items, root = archiveDir(), targetDir = libraryDir, folders = 0 }) {
   let added = 0;
   for (const { file, dir } of items) {
     if (file.size > MAX_FILE_BYTES) {
@@ -318,8 +379,13 @@ async function storeLibraryFiles(items, folders = 0, root = archiveDir()) {
     }
   }
   await refreshArchive();
-  if (folders) toast(t`已收入 ${folders} 个夹、${added} 件`);
-  else if (added) toast(t`已收入 ${added} 件`);
+  // 完成时若已离开原卷宗或原目录，网格看不到这批改动，才报一次数。
+  if (view !== "library" || root !== archiveDir() || targetDir !== libraryDir) {
+    // 只建了夹没收入件（空夹、或者件全没过）时，别缀上「0 件」
+    if (folders && added) toast(t`已收入 ${folders} 个夹、${added} 件`);
+    else if (folders) toast(t`已收入 ${folders} 个夹`);
+    else if (added) toast(t`已收入 ${added} 件`);
+  }
 }
 // ---------- 拖进文件夹 ----------
 // 浏览器交来的 files 里，文件夹只是一个读不出内容的空条目：得在 drop 当下从 items 取出条目（过了这一刻就取不到了），再一层层往下走
@@ -343,10 +409,9 @@ async function folderChildren(entry) {
 const entryFile = entry => new Promise((resolve, reject) => entry.file(resolve, reject));
 // 收进卷宗：夹照原样建（同名的另取名，与文件一样不覆盖），文件落进各自的夹。点开头的（.git、.DS_Store）跳过——卷宗里它们本就是藏着的
 /** @param {FileSystemEntry[]} entries */
-async function addLibraryEntries(entries) {
+async function addLibraryEntries(entries, targetDir = libraryDir) {
   // 一批拖入固定落点；枚举目录、读取文件期间，人可以继续翻卷宗或更换存储位置。
-  const root = archiveDir(),
-    targetDir = libraryDir;
+  const root = archiveDir();
   /** @type {{ file: File, dir: string }[]} */
   const items = [];
   let folders = 0;
@@ -362,10 +427,10 @@ async function addLibraryEntries(entries) {
   } catch (error) {
     toast(t`文件夹未能收入：${String(/** @type {any} */ (error).message || error).slice(0, 80)}`);
   }
-  await storeLibraryFiles(items, folders, root);
+  await storeLibraryFiles({ items, root, targetDir, folders });
 }
-// 附件上的「藏」：原件落进卷宗目录
-async function saveToLibrary(id) {
+// 附件拖到明确的目录：复用收入原件的接口，同名另取名。
+async function saveDraggedAttachment(id, root = archiveDir()) {
   const metadata =
     pendingAttachments.find(file => file.id === id) ||
     store.conversations
@@ -375,32 +440,31 @@ async function saveToLibrary(id) {
   const body = metadata && (await attachmentBody(id));
   if (!body) return toast(t("附件原件已找不到"));
   try {
-    const saved = await putArchiveFile(metadata.name, body);
+    const saved = await putArchiveFile(metadata.name, body, "", root);
+    if (root !== archiveDir()) return toast(t`${saved.name} 已收入「${pathTail(root)}」`);
     void refreshArchive();
-    toast(t`${saved.name} 已收入卷宗`);
+    // 收入的是卷宗根目录：卷宗页正列着根目录时不另说，格子里的新件已经在那儿了
+    if (view !== "library" || libraryDir) toast(t`${saved.name} 已收入卷宗`);
   } catch (error) {
     toast(t`收入失败：${String(error.message || error).slice(0, 80)}`);
   }
 }
-// 删一项：夹连同里头的一并删，确认时说清有多少
+// 删一项：夹连同里头的一并删，可见列表不是完整的磁盘清单。
 async function removeArchiveItem(path) {
-  const dir = archiveDirs.find(item => item.path === path);
+  const root = archiveDir(),
+    scope = bootstrap.store,
+    dir = archiveDirs.find(item => item.path === path);
   let ask = { title: t("删除这件卷宗？"), body: t`将从本机目录删除「${path}」，无法撤销。`, ok: t("删除") };
   if (dir) {
-    const files = (archiveEntries || []).filter(file => file.path.startsWith(`${path}/`)).length,
-      subs = archiveDirs.filter(item => item.path.startsWith(`${path}/`)).length;
     ask = {
       title: t`删除夹「${dir.name}」？`,
-      body:
-        files || subs
-          ? t`连同其中 ${files} 件${subs ? t`、${subs} 夹` : ""}，将从本机目录删除，无法撤销。`
-          : t("将从本机目录删除这个空夹。"),
+      body: t("将从本机目录删除这个夹及其中全部内容（含隐藏项），无法撤销。"),
       ok: t("删除")
     };
   }
-  if (!(await askConfirm(ask))) return;
+  if (!(await askConfirm(ask)) || scope !== bootstrap.store || root !== archiveDir()) return;
   try {
-    await bridge("/api/archive/remove", { root: archiveDir(), path }, AbortSignal.timeout(20000));
+    await bridge("/api/archive/remove", { root, path }, AbortSignal.timeout(20000));
     toast(t("已删除"));
   } catch (error) {
     toast(t`删除失败：${String(error.message || error).slice(0, 80)}`);
@@ -414,31 +478,51 @@ function canPlaceAttachment(size, attachments = pendingAttachments) {
 }
 // 磁盘上的卷宗置于案上：取回原件，按普通附件收进浏览器（图片、可提取的文档照常处理）
 async function placeFromArchive(path) {
+  const key = draftKey(),
+    sourceView = view,
+    root = archiveDir();
   let entry = (archiveEntries || []).find(file => file.path === path);
   if (!entry) {
     await refreshArchive();
     entry = (archiveEntries || []).find(file => file.path === path);
   }
   if (!entry) return toast(t("卷宗里已没有这件"));
-  if (!canPlaceAttachment(entry.size)) return;
-  const key = draftKey();
+  if (!canPlaceAttachment(entry.size, draftKey() === key ? pendingAttachments : draftRecord(key).attachments)) return;
+  await placeLocalFile(joinFile(root, path), key, entry.name, sourceView);
+}
+// 成品、工作文件、卷宗文件都走既有原件读取与附件接入。正文链接先按点击时的规矩找件，读的过程中换页也不换落点。
+/** @typedef {{ raw: string, name: string, anchor: RefAnchor }} DraggedRef */
+/** @param {string | DraggedRef} source */
+async function placeLocalFile(source, key = draftKey(), name = "", sourceView = view) {
+  const targetAttachments = () => (draftKey() === key ? pendingAttachments : draftRecord(key).attachments);
+  if (!canPlaceAttachment(0, targetAttachments())) return;
   try {
-    const response = await fetch(localFileUrl(archiveFile(path)), { signal: AbortSignal.timeout(60000) });
+    const path = typeof source === "string" ? source : (await locateRef(source.raw, source.name, source.anchor))?.file;
+    if (!path) return toast(t`找不到「${typeof source === "string" ? source : source.name}」`);
+    name ||= path.split("/").pop();
+    // 下载入口才给原件；预览可能换壳、只保留部分视频与音轨。
+    const response = await fetch(localFileUrl(path, true), { signal: AbortSignal.timeout(60000) });
     if (!response.ok) throw Error(t("取回失败"));
-    const blob = await response.blob(),
-      file = new File([blob], entry.name, { type: blob.type || "", lastModified: Date.parse(entry.modifiedAt) || Date.now() });
+    const length = Number(response.headers.get("content-length"));
+    if (!canPlaceAttachment(length, targetAttachments())) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
+    const blob = await response.blob();
+    if (!canPlaceAttachment(blob.size, targetAttachments())) return;
+    const file = new File([blob], name, { type: blob.type || "" });
     if (!placeAttachment(key, await ingestFile(file))) return;
+    if (draftKey() !== key || view !== sourceView) return toast(t`已置于原对话的案上：${name}`);
     persistDraft();
-    if (draftKey() !== key) return toast(t`${entry.name} 已置于原对话的案上`);
-    closeLibrary();
-    toast(t`${entry.name} 已置于案上`);
+    if (view === "library") closeLibrary();
+    else renderAttachments();
     setTimeout(() => (currentConversation() ? $("#chatInput") : $("#welcomeInput")).focus(), 0);
   } catch (error) {
     toast(t`置入失败：${String(error.message || error).slice(0, 80)}`);
   }
 }
 
-// 卷宗：收入、新建夹、检索、分类、条上的动作与就地改名；整页拖入文件；正文里指向卷宗文件的链接与答末的成品卡
+// 卷宗：收入、新建夹、检索、条上的动作与就地改名；整页拖入文件；正文里指向卷宗文件的链接与答末的成品卡
 function bindLibraryEvents() {
   $("#fileInput").onchange = handleFiles;
   $("#libraryAdd").onclick = () => $("#libraryFileInput").click();
@@ -451,13 +535,6 @@ function bindLibraryEvents() {
     libraryQuery = e.target.value;
     renderLibrary();
   });
-  document.querySelectorAll("[data-library-kind]").forEach(
-    button =>
-      (button.onclick = () => {
-        libraryKind = button.dataset.libraryKind;
-        renderLibrary();
-      })
-  );
   $("#libraryCrumbs").addEventListener("click", e => {
     const crumb = e.target.closest("[data-library-dir]");
     if (crumb) enterLibraryDir(crumb.dataset.libraryDir);
@@ -480,8 +557,7 @@ function bindLibraryEvents() {
     if (button && row) {
       const path = row.dataset.libraryItem,
         action = button.dataset.libraryAction;
-      if (action === "view") void openFileViewer({ file: archiveFile(path) }, "", button);
-      else if (action === "download") downloadFile(archiveFile(path));
+      if (action === "download") downloadFile(archiveFile(path));
       else if (action === "rename") startLibraryRename(path);
       else if (action === "remove") void removeArchiveItem(path);
       return;
@@ -533,7 +609,7 @@ function bindLibraryEvents() {
     const row = event.target.closest?.("[data-library-item]");
     if (!row) return;
     event.dataTransfer.setData(ARCHIVE_DRAG, row.dataset.libraryItem);
-    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.effectAllowed = row.dataset.libraryDisk === undefined ? "move" : "copyMove";
   });
   library.addEventListener("dragover", event => {
     const target = dropTarget(event);
@@ -557,13 +633,111 @@ function bindLibraryEvents() {
     event.preventDefault();
     void moveArchiveItem(event.dataTransfer.getData(ARCHIVE_DRAG), target.dataset.libraryDir);
   });
+  // 页内拖动只认自己的来源和明确落点，不把浏览器原生图片拖动误认成外部文件。
   let dragHideTimer = null,
+    dragFromPage = false,
+    draggedAttachment = "",
+    draggedArchiveFile = "";
+  /** @type {string | DraggedRef} */
+  let draggedLocalFile = "";
+  /** @type {ReturnType<typeof selectionAnchor>} */
+  let draggedQuote = null;
+  let quoteConversation = "";
+  /** @type {Element|null} */
+  let markedTarget = null;
+  /** @param {DragEvent} event */
+  const closest = (event, selector) => (event.target instanceof Element ? event.target.closest(selector) : null);
+  /** @param {Element|null} target */
+  const markTarget = target => {
+    if (markedTarget === target) return;
+    markedTarget?.classList.remove("drop-over");
+    markedTarget = target;
+    markedTarget?.classList.add("drop-over");
+  };
+  const hideDropVeil = () => {
+    clearTimeout(dragHideTimer);
+    $("#dropVeil").classList.add("hidden");
+    markTarget(null);
+  };
+  const clearFileDrag = () => {
     dragFromPage = false;
-  // 拖的是页面里自己的东西（卷宗里的图、案上的附件、答里的图片）时浏览器也会把它当文件拖入：
-  // 松手就又收一份进卷宗。页内起手的拖动一概不接——卷宗可能绑着用户自己的目录，里面本就允许有重样的文件，不能靠查重来挡
-  window.addEventListener("dragstart", () => (dragFromPage = true));
-  window.addEventListener("dragend", () => (dragFromPage = false));
-  const hasDraggedFiles = event => !dragFromPage && Array.from(event.dataTransfer?.types || []).includes("Files");
+    draggedAttachment = "";
+    draggedArchiveFile = "";
+    draggedLocalFile = "";
+    draggedQuote = null;
+    quoteConversation = "";
+    hideDropVeil();
+  };
+  window.addEventListener("dragstart", event => {
+    dragFromPage = true;
+    const attachment = /** @type {HTMLElement|null} */ (closest(event, ATTACHMENT_CARD)),
+      archive = /** @type {HTMLElement|null} */ (closest(event, "#library [data-library-disk][draggable=true]"));
+    draggedAttachment = attachment?.dataset.dragAttachment || "";
+    draggedArchiveFile = archive?.dataset.libraryDisk || "";
+    if (!event.dataTransfer) return;
+    if (draggedAttachment) {
+      event.dataTransfer.setData(ATTACHMENT_DRAG, draggedAttachment);
+      event.dataTransfer.effectAllowed = "copy";
+      return;
+    }
+    if (draggedArchiveFile) return;
+    const selected = getSelection()?.toString().trim(),
+      picked = selected && event.dataTransfer.getData("text/plain").trim() === selected ? selectionAnchor() : null;
+    if (picked) {
+      draggedQuote = picked;
+      quoteConversation = currentId || "";
+      event.dataTransfer.setData(QUOTE_DRAG, picked.messageId);
+      event.dataTransfer.effectAllowed = "copy";
+      return;
+    }
+    const deliver = /** @type {HTMLElement|null} */ (closest(event, ".deliver-file[data-deliver]:not(.missing)")),
+      image = /** @type {HTMLElement|null} */ (closest(event, "[data-open-file]")),
+      link = /** @type {HTMLElement|null} */ (closest(event, ":is(.markdown, .trail-note, .sub-report) a[data-file]")),
+      change = /** @type {HTMLElement|null} */ (closest(event, "#messages [data-change-path]"));
+    draggedLocalFile = deliver?.dataset.deliver || image?.dataset.openFile || "";
+    // 在来源还在眼前时定落脚处，松手后才查盘；那时可能已打开另一段对话。
+    if (!draggedLocalFile && link) draggedLocalFile = { raw: link.dataset.path, name: link.dataset.file, anchor: refAnchor(link) };
+    if (!draggedLocalFile && change) {
+      // 新的改动记录已经是绝对路径，不再拼一次根；旧的相对路径只在原步骤落脚处明确时解析。
+      const path = slashed(change.dataset.changePath || "");
+      if (/^(?:[a-z]:\/|\/)/i.test(path)) draggedLocalFile = path;
+      else if (path) {
+        const conversation = currentConversation(),
+          messageId = change.closest("[data-message]")?.getAttribute("data-message"),
+          message = conversation && allMessages(conversation).find(m => m.id === messageId),
+          roots = new Set(
+            (message ? allSteps(message) : [])
+              .filter(step => step.status === "done" && step.change?.path === change.dataset.changePath)
+              .map(step => step.root)
+          ),
+          root = roots.size === 1 ? [...roots][0] : "";
+        if (root) draggedLocalFile = joinFile(root, path);
+      }
+    }
+    if (draggedLocalFile) {
+      event.dataTransfer.setData(LOCAL_FILE_DRAG, "1");
+      event.dataTransfer.effectAllowed = "copy";
+    }
+  });
+  window.addEventListener("dragend", clearFileDrag);
+  /** @param {DragEvent} event */
+  const types = event => Array.from(event.dataTransfer?.types || []);
+  /** @param {DragEvent} event */
+  const hasDraggedFiles = event => !dragFromPage && types(event).includes("Files");
+  // 附件找目录，文件找案或对话，正文引文只落当前案；不在这些落点的页内拖动不执行文件操作。
+  /** @param {DragEvent} event */
+  const internalTarget = event => {
+    if (!dragFromPage) return null;
+    if (draggedAttachment && types(event).includes(ATTACHMENT_DRAG))
+      return closest(event, "#openLibrary, #history [data-repo-toggle], #workdirChip.on");
+    if (draggedQuote && quoteConversation === currentId && types(event).includes(QUOTE_DRAG))
+      return closest(event, "#composerArea .composer");
+    if ((draggedArchiveFile && types(event).includes(ARCHIVE_DRAG)) || (draggedLocalFile && types(event).includes(LOCAL_FILE_DRAG)))
+      return closest(event, "#history [data-conversation], #newChat, #composerArea .composer, #welcome .composer");
+    return null;
+  };
+  /** @param {DragEvent} event */
+  const externalTarget = event => closest(event, "#openLibrary, #library [data-library-dir]");
   const showDropVeil = () => {
     clearTimeout(dragHideTimer);
     const toLibrary = view === "library";
@@ -575,31 +749,69 @@ function bindLibraryEvents() {
       : t`图片、文档与代码文件 · 单件 ${limitLabel(MAX_FILE_BYTES)}`;
     $("#dropVeil").classList.remove("hidden");
   };
-  const hideDropVeil = () => {
+  /** @param {DragEvent} event */
+  const indicateDrop = event => {
+    const external = hasDraggedFiles(event),
+      target = external ? externalTarget(event) : internalTarget(event);
+    if (!external && !target) {
+      if (markedTarget) hideDropVeil();
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     clearTimeout(dragHideTimer);
-    $("#dropVeil").classList.add("hidden");
+    markTarget(target);
+    if (target) $("#dropVeil").classList.add("hidden");
+    else showDropVeil();
   };
-  window.addEventListener("dragenter", event => {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    showDropVeil();
-  });
-  window.addEventListener("dragover", event => {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-    showDropVeil();
-  });
+  window.addEventListener("dragenter", indicateDrop);
+  window.addEventListener("dragover", indicateDrop);
   window.addEventListener("dragleave", event => {
-    if (!hasDraggedFiles(event)) return;
+    if (!hasDraggedFiles(event) && !markedTarget) return;
+    clearTimeout(dragHideTimer);
     dragHideTimer = setTimeout(hideDropVeil, 80);
   });
   window.addEventListener("drop", event => {
-    if (!hasDraggedFiles(event)) return;
+    const target = /** @type {HTMLElement|null} */ (internalTarget(event)),
+      attachment = draggedAttachment,
+      path = draggedArchiveFile,
+      local = draggedLocalFile,
+      quote = draggedQuote,
+      external = hasDraggedFiles(event);
+    if (target) {
+      event.preventDefault();
+      clearFileDrag();
+      if (attachment) {
+        const root =
+          target.id === "openLibrary" ? archiveDir() : target.id === "workdirChip" ? welcomeWorkdir() : target.dataset.repoToggle;
+        if (root) void saveDraggedAttachment(attachment, root);
+        return;
+      }
+      if (quote) {
+        const { rect, quoteOnly, ...picked } = quote;
+        getSelection()?.removeAllRanges();
+        $("#quoteTip").classList.add("hidden");
+        placeQuoteOnDesk(picked);
+        return;
+      }
+      if (target.id === "newChat") target.click();
+      else if (target.dataset.conversation && store.conversations.some(c => c.id === target.dataset.conversation))
+        openConversation(target.dataset.conversation);
+      else if (!target.classList.contains("composer")) return;
+      return void (local ? placeLocalFile(local) : placeFromArchive(path));
+    }
+    if (!external) {
+      if (attachment || path || local || quote) event.preventDefault();
+      clearFileDrag();
+      return;
+    }
     event.preventDefault();
-    hideDropVeil();
-    const entries = droppedEntries(event.dataTransfer);
-    if (view === "library") return void (entries.length ? addLibraryEntries(entries) : addLibraryFiles(event.dataTransfer.files));
+    const dest = /** @type {HTMLElement|null} */ (externalTarget(event)),
+      entries = droppedEntries(event.dataTransfer),
+      dir = dest?.id === "openLibrary" ? "" : (dest?.dataset.libraryDir ?? libraryDir);
+    clearFileDrag();
+    if (dest || view === "library")
+      return void (entries.length ? addLibraryEntries(entries, dir) : addLibraryFiles(event.dataTransfer.files, dir));
     // 案上只放文件：拖来的夹不展开（一个夹动辄几百件），请它进卷宗
     const folders = entries.filter(entry => entry.isDirectory);
     if (folders.length) toast(t("文件夹请拖进卷宗：案上只放文件"));
@@ -607,26 +819,41 @@ function bindLibraryEvents() {
     if (files.length) void addFiles(files);
   });
   // 正文里指向本地文件的链接（模型写的「[报告](报告.md)」）：页面上没有那样的路，点了打开预览（预览里可下载），与答末成品条同一个入口。
-  // 答复后又动了手，那段话退进行迹成了 .trail-note，帮手的回报是 .sub-report，同样认
+  // 答复后又动了手，那段话退进行迹成了 .trail-note，帮手的回报是 .sub-report，同样认。
+  // 在预览里点文档内的引用（README 指向另一份）不算从正文点开：留在预览此刻在的那一层，
+  // 工作区里就还在工作区里换一份看，不把浮层整个挪到整页上去。
   document.addEventListener("click", async event => {
     const link = event.target.closest(":is(.markdown, .trail-note, .sub-report) a[data-file]");
     if (!link) return;
     event.preventDefault();
-    const name = link.dataset.file,
+    // 点击那一刻的落点与记号：解析要等文件探查（见 15-refs 的 locateRef），等的工夫里人可能换了一份、
+    // 关了预览、切了面。任何一次新的预览（开、关、换页签）都会推进 viewerRevision，回来先验还是不是
+    // 发起时这一份；换过了就不抢屏，也不报旧提示
+    const host = link.closest("#fileViewer") && viewerHost === "stage" && isShown("#fileViewer") ? "stage" : "page",
+      revision = viewerRevision,
+      name = link.dataset.file,
       target = await locateRef(link.dataset.path, name, refAnchor(link));
+    if (!link.isConnected || revision !== viewerRevision) return;
     if (!target) return toast(t`找不到「${name}」`);
-    void openFileViewer(target, name, link);
+    void openFileViewer(target, name, link, host);
   });
   $("#messages").addEventListener("click", event => {
     const more = event.target.closest(".deliver-more");
     if (more) return toggleDeliverables(more);
-    const button = event.target.closest("[data-deliver-action]");
-    if (!button) return;
-    const row = /** @type {HTMLElement|null} */ (button.closest("[data-deliver]")),
+    // 成品条：点条目即预览（同卷宗点条子、同正文里那个链接），条尾那一枚只管另存；卷宗里已删掉的那件点不得
+    const row = /** @type {HTMLElement|null} */ (event.target.closest(".deliver-file[data-deliver]")),
       file = row?.dataset.deliver;
-    if (!file) return;
+    if (!row || !file) return;
     if (row.classList.contains("missing")) return toast(t("这件已从卷宗移除"));
-    if (button.dataset.deliverAction === "download") downloadFile(file);
-    else void openFileViewer({ file }, "", button);
+    if (event.target.closest("[data-deliver-action]")) return downloadFile(file);
+    void openFileViewer({ file }, "", row);
+  });
+  // 条目是 role="button"：Enter 或空格即预览；那枚下载另有它自己的点击
+  $("#messages").addEventListener("keydown", event => {
+    const row = event.target instanceof HTMLElement && event.target.matches(".deliver-file[role=button]") ? event.target : null,
+      file = row?.dataset.deliver;
+    if (!row || !file || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    void openFileViewer({ file }, "", row);
   });
 }

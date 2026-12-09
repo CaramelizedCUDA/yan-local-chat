@@ -32,7 +32,10 @@ test("到点：落一回等页面来取；两页同时认领只一页拿到", as
     assert.deepEqual([fired[0].to, fired[0].timer.step, fired[0].timer.note], ["c1", "s1", "看一眼"]);
     const [a, b] = await Promise.all([post("/api/timer/take", { ids: [fired[0].id] }), post("/api/timer/take", { ids: [fired[0].id] })]);
     assert.equal(a.fired.length + b.fired.length, 1);
+    assert.equal(fs.readdirSync(path.join(home, "到点")).length, 1, "领到 HTTP 回话还不能删正本");
+    assert.deepEqual((await post("/api/timer/ack", { ids: [fired[0].id] })).acknowledged, [fired[0].id]);
     assert.equal(fs.readdirSync(path.join(home, "到点")).length, 0);
+    assert.deepEqual((await post("/api/timer/ack", { ids: [fired[0].id] })).acknowledged, [fired[0].id], "确认可重试");
   } finally {
     await close();
   }
@@ -62,7 +65,8 @@ test("周期的排到下一回；取消了的不再叫；对话已删的连同�
   const { post, close } = await serve(home);
   try {
     const every = await post("/api/timer/set", { to: "c1", step: "s2", note: "周期", due: soon(), every: 60000 });
-    const gone = await post("/api/timer/set", { to: "c1", step: "s3", note: "取消的", due: soon() });
+    // 这一条要在三次往返之后才被撤掉：与 t1 同一个 150ms，慢机上撤之前就已到点，found 成了 false
+    const gone = await post("/api/timer/set", { to: "c1", step: "s3", note: "取消的", due: Date.now() + 3000 });
     await post("/api/timer/set", { to: "deleted", step: "s4", note: "对话已删", due: soon(), every: 60000 });
     assert.deepEqual([every.id, gone.id], ["t1", "t2"]);
     assert.equal((await post("/api/timer/cancel", { id: "t2" })).found, true);
@@ -129,5 +133,29 @@ test("换了存储位置：读那边的约，不把这边的带过去盖掉", as
     );
   } finally {
     await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("领取后未确认就重启：正本仍可重投，确认后不再留下", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "yan-timer-"));
+  let first = await serve(home);
+  let id;
+  try {
+    await first.post("/api/timer/set", { to: "c1", step: "s1", note: "补叫", due: soon() });
+    await settle();
+    id = (await first.post("/api/timer/wait", {})).fired[0].id;
+    assert.equal((await first.post("/api/timer/take", { ids: [id] })).fired.length, 1);
+  } finally {
+    await first.close();
+  }
+  const second = await serve(home);
+  try {
+    assert.equal((await second.post("/api/timer/wait", {})).fired[0].id, id);
+    assert.equal((await second.post("/api/timer/take", { ids: [id] })).fired.length, 1);
+    assert.deepEqual((await second.post("/api/timer/ack", { ids: [id] })).acknowledged, [id]);
+    assert.equal(fs.readdirSync(path.join(home, "到点")).length, 0);
+  } finally {
+    await second.close();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

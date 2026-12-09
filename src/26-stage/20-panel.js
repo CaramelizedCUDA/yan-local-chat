@@ -8,7 +8,7 @@ function stageShown() {
 }
 // 开着且看得见：没被旁注挤开、言的页面不在后台
 function stageVisible() {
-  return stageShown() && $("#stageView").clientWidth > 0 && !document.hidden;
+  return !work.open && stageShown() && $("#stageView").clientWidth > 0 && $("#stageView").clientHeight > 0 && !document.hidden;
 }
 // 看得见才收画面，看不见即停收、入口那一笔回来；回来再接上
 function stageWake() {
@@ -26,8 +26,12 @@ function openStage() {
   stageSetWidth(stage.width || saved || innerWidth * 0.46);
   showNow($("#stagePanel"));
   stageWake();
+  if (work.open) {
+    if (work.active >= 0) workActivate(work.active);
+    void workRefresh();
+  }
   // 浏览器早开着、看台却没连上的（桥接重启过、浏览器是别处起的）：开时再找一回
-  if (!stage.ws) void stageLocate();
+  void stageLocate();
   clearInterval(stage.poll);
   stage.poll = window.setInterval(() => {
     if (document.hidden) return;
@@ -37,6 +41,8 @@ function openStage() {
 }
 function closeStage() {
   stageSetWide(false);
+  // 游目里开着的预览随游目一起收：留在面板里的那一层下次开游目还会浮出来
+  workCloseViewer();
   hideWithFade($("#stagePanel"));
   clearInterval(stage.poll);
   stageWake();
@@ -72,17 +78,15 @@ function stageActing() {
   for (const id of stage.usedBy) if (!requestJobs.has(id) && !crews.has(id)) stage.usedBy.delete(id);
   return stage.busy > 0 || stage.usedBy.size > 0 || Date.now() - stage.lastAct < 8000;
 }
-// 入口：接了浏览器类的 MCP（或浏览器已开着）、游目收着（或被旁注挤开）时自页顶垂下；未开卷着，开着展开，在用轻摆
+// 入口：有工作目录或浏览器时可进游目；游目收着（或被旁注挤开）时自页顶垂下，在用轻摆
 function stageSync() {
   const pin = $("#stagePin"),
-    acting = stageActing();
-  pin.classList.toggle("hidden", (!stage.ws && !stageServer()) || stageVisible());
+    acting = stageActing(),
+    visible = stageShown() && $("#stagePanel").clientWidth > 0 && !document.hidden;
+  pin.classList.toggle("hidden", visible || (!stage.ws && !stageServer() && !archiveDir() && !currentConversation()?.workdir));
   pin.dataset.state = acting ? "act" : stage.ws ? "open" : "off";
-  // 地址行的「执事」：在用时挂着，指着浮出近几步
-  $("#stageBusy").classList.toggle("hidden", !acting);
-  $("#stageBusy").classList.toggle("busy", stage.busy > 0);
   clearTimeout(stage.actTimer);
-  // 这一答何时收尾这里不知道：在用而没有在途调用时隔一会儿再看一回
+  // 这一答何时收尾这里不知道：在用而没有在途调用时隔一会儿再看一回（立轴轻摆据此收势）
   if (acting && !stage.busy) stage.actTimer = window.setTimeout(stageSync, 1500);
   // 收藏：连上了就挂（收藏此页要它）；没连上时浏览器配置目录里有收藏也挂，点一条可开
   $("#stageMarks").classList.toggle("hidden", !stage.ws && !stage.marks);
@@ -98,14 +102,27 @@ function stageServer() {
   );
 }
 // 那个服务的配置：调试口、配置目录都由桥接从它的参数里读。服务还没连上（刚开页）时，从配置里找像浏览器的那个
+/** @returns {[string, any] | undefined} */
+function stageConfigEntry() {
+  const configs = mcpConfigs(),
+    server = stageServer();
+  return server && configs[server]
+    ? [server, configs[server]]
+    : Object.entries(configs).find(
+        ([, config]) =>
+          !config.disabled &&
+          (config.stage ||
+            /playwright/i.test(String(config.command || "")) ||
+            (config.args || []).some(arg => /playwright|^--(user-data-dir|cdp-endpoint)\b/.test(String(arg))))
+      );
+}
 function stageConfig() {
-  const configs = mcpConfigs();
-  return (
-    configs[stageServer()] ||
-    Object.values(configs).find(
-      config => config.stage || (config.args || []).some(arg => /playwright|^--(config|user-data-dir|cdp-endpoint)\b/.test(String(arg)))
-    )
-  );
+  return stageConfigEntry()?.[1];
+}
+// 配置身份与调试口一起认，不能把旧浏览器当成刚换的服务。
+function stageServiceKey() {
+  const entry = stageConfigEntry();
+  return entry ? JSON.stringify(entry) : "";
 }
 // 问桥接时递的那个服务：游目自己的递几项选择（桥接拼成整条），别的递参数与目录
 function stageService() {
@@ -113,11 +130,18 @@ function stageService() {
   return config?.stage ? { stage: config.stage } : { args: config?.args || [], cwd: config?.cwd || "" };
 }
 // 浏览器没开（或被关了）：替用户调一次那个服务的 browser_navigate，浏览器照它的配置起来，再去连
-async function stageLaunch() {
+function stageLaunch() {
+  if (stage.launching) return stage.launching;
   const server = stageServer();
-  if (!server || stage.launching) return;
-  stage.launching = true;
+  if (!server) return;
+  stage.launching = stageLaunchBrowser(server).finally(() => {
+    stage.launching = null;
+    stageSync();
+  });
   stageRender();
+  return stage.launching;
+}
+async function stageLaunchBrowser(server) {
   try {
     const { result } = await bridge("/api/mcp/call", {
       server,
@@ -137,17 +161,16 @@ async function stageLaunch() {
     if (!stage.ws) toast(t`浏览器已开，但连不上调试口${stage.port ? ` ${stage.port}` : ""}`);
   } catch (error) {
     toast(t`浏览器打开失败：${String(error.message || error).slice(0, 160)}`, 6000);
-  } finally {
-    stage.launching = false;
-    stageSync();
   }
 }
 function stageNewTab() {
+  workLeave();
   if (!stage.ws) return void stageLaunch();
-  // 新开的一页由 targetCreated 报来，看台跟过去；地址栏等着输网址
-  void stageSend("Target.createTarget", { url: "about:blank" })
-    .then(stageEditUrl)
-    .catch(() => {});
+  // 真正的标签仍是空白页；游目在自己的画面上铺一张新页，画好就把光标交给它的搜索线
+  stageNewPageClaimFocus();
+  void stageSend("Target.createTarget", { url: "about:blank" }).catch(() => {
+    stageNewPageClaimFocus(false);
+  });
 }
 // ---------- 收藏 ----------
 // 看台只转网页，浏览器自己的收藏栏看不到。读：桥接读它配置目录里那份（每回现读）；改：借浏览器自己的收藏页——那一页里调得到 chrome.bookmarks，
@@ -257,7 +280,7 @@ function stageMarksHtml() {
   /** @param {StageMark} node @param {boolean} [fixed] */
   const dir = (node, fixed = false) => {
     const closed = shut.has(node.id);
-    return `<div class="stage-mark-dir${closed ? " shut" : ""}"><button type="button" class="stage-mark-fold" data-mark-fold="${escapeHtml(node.id)}" aria-expanded="${!closed}"><i class="stage-mark-chev" aria-hidden="true"></i>${box}<span>${escapeHtml(node.name)}</span><small>${stageMarkFlat(node.children || []).length}</small></button>${fixed ? "" : ops(node)}</div>${closed ? "" : `<div class="stage-mark-group">${list(node.children || [])}</div>`}`;
+    return `<div data-mark-branch="${escapeHtml(node.id)}"><div class="stage-mark-dir${closed ? " shut" : ""}"><button type="button" class="stage-mark-fold" data-mark-fold="${escapeHtml(node.id)}" aria-expanded="${!closed}"><i class="stage-mark-chev" aria-hidden="true"></i>${box}<span>${escapeHtml(node.name)}</span><small>${stageMarkFlat(node.children || []).length}</small></button>${fixed ? "" : ops(node)}</div>${closed ? "" : `<div class="stage-mark-group">${list(node.children || [])}</div>`}</div>`;
   };
   /** @param {StageMark[]} nodes @returns {string} */
   const list = nodes =>
@@ -308,7 +331,11 @@ async function stageMarksClick(pop, target) {
       try {
         localStorage.setItem("yan-stage-marks-shut", JSON.stringify([...shut]));
       } catch {}
-      return stageMarksRefresh(pop);
+      const find = () => pop.querySelector(`[data-mark-branch="${CSS.escape(id)}"]`),
+        focused = document.activeElement === fold;
+      morphHeight(find(), () => stageMarksRefresh(pop), 300, find);
+      if (focused) find()?.querySelector("button")?.focus({ preventScroll: true });
+      return;
     }
     if (hit("data-mark-manage")) {
       closeChipPop();
@@ -418,11 +445,10 @@ function stageOpenMenu(anchor) {
       { id: "downloads", label: t("下载"), note: fresh ? String(fresh) : "", noteClass: "fresh", run: () => stageOpenDownloads(anchor) },
       { id: "favorites", label: t("整理收藏…"), run: () => stageOpenInside("favorites") },
       rule,
-      { id: "open-file", label: t("打开本机文件…"), note: "Ctrl+O", run: () => void stageOpenLocal() },
       {
         id: "copy",
         label: t("复制网址"),
-        run: () => url() && void copyText(stageReadable(url())).then(() => toast(t("网址已复制")))
+        run: () => url() && void copyAndSay(stageReadable(url()), { ok: t("网址已复制") })
       },
       // 交给系统默认的浏览器开（经桥接：言跑在 VS Code 里时 window.open 不管用）：要登自己的账号、或要看外头那扇窗时
       {
@@ -497,9 +523,13 @@ function stageSaveDownloads() {
 }
 /** @param {string} name 浏览器给的文件名 @param {string} path 存到的地方 */
 function stageNoteDownload(name, path) {
-  const item = stage.downloads.find(entry => !entry.path && (entry.name === name || path.endsWith(entry.name)));
+  const candidates = stage.downloads.filter(
+    entry => !entry.path && entry.state !== "canceled" && entry.name === name && Date.now() - entry.at < 60000
+  );
+  const item = candidates.length === 1 ? candidates[0] : null;
   if (item) item.path = path;
-  else stage.downloads.unshift({ guid: uid(), name, url: "", total: 0, got: 0, state: "completed", at: Date.now(), path, by: t("执事") });
+  else stage.downloads.unshift({ guid: uid(), name, url: "", total: 0, got: 0, state: "completed", at: Date.now(), path, by: "执事" });
+  stage.downloads = stage.downloads.slice(0, 30);
   stageSaveDownloads();
 }
 /** @param {HTMLElement} anchor */
@@ -520,7 +550,7 @@ function stageOpenDownloads(anchor) {
               ? t("已取消")
               : "✓",
         size = item.total ? formatFileSize(item.total) : "",
-        meta = [size, item.by || "", stageHost(item.url), stageAgo(item.at)].filter(Boolean).join(" · ");
+        meta = [size, tr(item.by || ""), stageHost(item.url), stageAgo(item.at)].filter(Boolean).join(" · ");
       return `<button type="button" class="stage-dl" data-stage-reveal="${escapeHtml(item.path || "")}" data-stage-name="${escapeHtml(item.name)}" title="${escapeHtml(item.path || item.url)}"><i class="stage-dl-file" style="--fc:${tone(item.name)}"></i><span class="stage-dl-name">${escapeHtml(item.name)}</span><span class="stage-dl-state${item.state === "canceled" ? " off" : ""}">${state}</span><span class="stage-dl-meta">${escapeHtml(meta)}</span></button>`;
     })
     .join("");
@@ -579,10 +609,11 @@ function stageReadable(url) {
 /** @param {{ title: string, url: string } | undefined} tab */
 function stageAddrHtml(tab) {
   if (!tab?.url) return "";
-  const text = stageReadable(tab.url);
+  // 摊出来的那一页（md 排好的那份）写它的原件；看源码时也写那一份文件，别写 view-source:
+  const text = stageReadable(stageDocSource(tab.url));
   let url;
   try {
-    url = new URL(tab.url);
+    url = new URL(stageDocSource(tab.url));
   } catch {
     return `<b>${escapeHtml(text)}</b>`;
   }
@@ -602,10 +633,11 @@ function stageAddrHtml(tab) {
 }
 // 改网址：地址行换成输入框、整串选中（点地址行、Ctrl+L）
 function stageEditUrl() {
+  if (work.open) return;
   const url = /** @type {HTMLInputElement} */ ($("#stageUrl"));
   $("#stageAddr").classList.add("hidden");
   url.classList.remove("hidden");
-  url.value = stageReadable(stage.tabs.get(stage.current)?.url || "");
+  url.value = stageReadable(stageDocSource(stage.tabs.get(stage.current)?.url || ""));
   url.focus();
   url.select();
 }
@@ -623,34 +655,36 @@ function stageEmptyHtml(text, action = "") {
 }
 // 隔一会儿就重画一回；比上次生成的 HTML，不比浏览器重序列化过的 innerHTML。
 // 没变就保留原节点，免得指针下的按钮、已有焦点被换掉。
-/** @type {WeakMap<Element, string>} */
-const stageRenderedHtml = new WeakMap();
-/** @param {Element} node @param {string} html */
+/** @param {Element | null | undefined} node @param {string} html */
 function stageSetHtml(node, html) {
-  if (stageRenderedHtml.get(node) === html) return;
-  node.innerHTML = html;
-  stageRenderedHtml.set(node, html);
+  return setHtmlIfChanged(node, html);
 }
 function stageRender() {
-  if (!stageShown()) return;
+  if (!stageShown()) {
+    stageNewPageSync("");
+    return;
+  }
   // 标签是一行字、丝栏相隔；当前那张底下一笔朱，执事所在的那张题后一粒朱
   const under = brushStroke([1, 2.6, 9, 1.8, 17, 2.4], 2.2, { tone: "zhu", tail: 0 }),
     acting = stageActing();
   const tabs = [...stage.tabs]
     .map(
       ([id, tab]) =>
-        `<div class="stage-tab${id === stage.current ? " on" : ""}" role="tab" aria-selected="${id === stage.current}" data-stage-tab="${escapeHtml(id)}" title="${escapeHtml(tab.title || tab.url)}"><span class="stage-tab-name">${escapeHtml(stageTitle(tab))}</span>${acting && id === stage.front ? `<span class="stage-tab-live" title="${t(`执事在这一页`)}"></span>` : ""}<button type="button" class="stage-tab-x" data-stage-close="${escapeHtml(id)}" title="${t(`关闭此页`)}" aria-label="${t(`关闭此页`)}">×</button>${id === stage.current ? `<svg class="stage-tab-under" viewBox="0 0 18 5" aria-hidden="true">${under}</svg>` : ""}</div>`
+        `<div class="stage-tab${!work.open && id === stage.current ? " on" : ""}" role="tab" aria-selected="${!work.open && id === stage.current}" data-stage-tab="${escapeHtml(id)}" title="${escapeHtml(tab.title || tab.url)}"><span class="stage-tab-name">${escapeHtml(stageTitle(tab))}</span>${acting && id === stage.front ? `<span class="stage-tab-live" title="${t(`执事在这一页`)}"></span>` : ""}<button type="button" class="stage-tab-x" data-stage-close="${escapeHtml(id)}" title="${t(`关闭此页`)}" aria-label="${t(`关闭此页`)}">×</button>${!work.open && id === stage.current ? `<svg class="stage-tab-under" viewBox="0 0 18 5" aria-hidden="true">${under}</svg>` : ""}</div>`
     )
     .join("");
   stageSetHtml($("#stageTabs"), tabs);
   stageRenderMarkBtn();
+  stageRenderDocMode();
   const tab = stage.tabs.get(stage.current),
     addr = $("#stageAddr");
   if (document.activeElement !== $("#stageUrl")) {
     stageSetHtml(addr, stageAddrHtml(tab));
-    const title = tab?.url ? stageReadable(tab.url) : "";
+    const title = tab?.url ? stageReadable(stageDocSource(tab.url)) : "";
     if (addr.getAttribute("title") !== title) addr.title = title;
   }
+  // 两个页面共用栏顶，各自铺满内容区；浏览器连接状态不决定正在看哪一面。
+  $("#stageBrowser").classList.toggle("hidden", work.open);
   const empty = stage.launching
     ? stageEmptyHtml(t("正在打开浏览器…"))
     : !stage.ws
@@ -665,18 +699,21 @@ function stageRender() {
   stageSetHtml(emptyBox, empty);
   emptyBox.classList.toggle("hidden", !empty);
   $("#stageView").classList.toggle("empty", !!empty);
+  stageNewPageSync(!empty && !work.open && tab?.url === "about:blank" ? stage.current : "");
+  // 工作区是同级区域，绘制与网页互不接管
+  workPaint();
 }
 /**
- * 浏览器类的 MCP 调用（playwright 的 browser_*）进行时记一笔它在做什么，入口与地址行都据此报「在用」；调完去找一回浏览器——它多半是这一下起的
+ * 浏览器类的 MCP 调用（playwright 的 browser_*）进行时记一笔：入口的立轴据此轻摆，「放开」等它歇手；调完去找一回浏览器——它多半是这一下起的
  * @param {string} tool
  * @param {Record<string, any>} [args]
  * @param {string} [conversationId] 哪段对话调的：那一答没收尾之前都算在用
+ * @param {string} [server] 浏览器服务
  */
-function stageWatch(tool, args = {}, conversationId = "") {
-  if (!/^browser_/.test(tool)) return () => {};
+function stageWatch(tool, args = {}, conversationId = "", server = stageServer()) {
+  if (!/^browser_/.test(tool) || server !== stageServer()) return () => {};
   stage.busy += 1;
   if (conversationId) stage.usedBy.add(conversationId);
-  stage.trail = [...stage.trail, { text: stageActionText(tool, args), at: Date.now() }].slice(-6);
   stage.lastAct = Date.now();
   stageSync();
   return () => {
@@ -688,40 +725,4 @@ function stageWatch(tool, args = {}, conversationId = "") {
   };
 }
 
-// 执事在浏览器里的一步，写成一句：前往 某站、点击「某处」、键入「某字」……两字动词；参数照 playwright MCP 的写法，认不得的只写工具名
-/** @param {string} tool @param {Record<string, any>} args */
-function stageActionText(tool, args) {
-  const quote = (/** @type {any} */ value) =>
-      `「${String(value ?? "")
-        .replace(/\s+/g, " ")
-        .slice(0, 24)}」`,
-    name = tool.replace(/^browser_/, "");
-  /** @type {Record<string, () => string>} */
-  const say = {
-    navigate: () => t`前往 ${stageHost(args.url) || args.url || ""}`,
-    navigate_back: () => t("返回上页"),
-    navigate_forward: () => t("前进一页"),
-    click: () => `${args.doubleClick ? t("双击") : t("点击")}${quote(args.element)}`,
-    hover: () => t`悬停${quote(args.element)}`,
-    type: () => t`键入${quote(args.text)}`,
-    fill_form: () => t("填写表单"),
-    select_option: () => t`选取${quote([].concat(args.values || []).join("、"))}`,
-    press_key: () => t`按键 ${args.key || ""}`,
-    drag: () => t`拖动${quote(args.startElement)}`,
-    snapshot: () => t("阅读此页"),
-    take_screenshot: () => t("截取画面"),
-    wait_for: () =>
-      args.text ? t`等候${quote(args.text)}` : args.textGone ? t`等候${quote(args.textGone)}消失` : t`等候 ${args.time || ""} 秒`,
-    tabs: () =>
-      ({ new: t("新开一页"), close: t("关闭一页"), select: t("切换标签"), list: t("查看各页") })[String(args.action)] || t("查看各页"),
-    evaluate: () => t("运行脚本"),
-    file_upload: () => t("上传文件"),
-    handle_dialog: () => (args.accept ? t("应允提示") : t("回绝提示")),
-    close: () => t("关闭浏览器"),
-    resize: () => t("调整窗口"),
-    console_messages: () => t("查看控制台"),
-    network_requests: () => t("查看网络请求")
-  };
-  return say[name]?.() || name;
-}
 defineLayer({ name: "stage-wide", rank: 75, open: () => $("#stagePanel").classList.contains("wide"), close: () => stageSetWide(false) });

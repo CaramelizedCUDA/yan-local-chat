@@ -7,10 +7,15 @@
 // relay 是那一项的画法（谁回来了），不给就按帮手画
 /** @type {Map<string, Array<{ report: string, step: Step, profile: Profile|null, relay?: any }>>} */
 const mailbags = new Map();
-// 挂这一项的步骤还在眼前这一条路上吗（按 id 认：别处写过这段，store 里已换了对象，旧闭包仍指向同一步）
-/** @param {Conversation} conversation @param {Step} [step] */
-function stepInPath(conversation, step) {
-  return !step || conversation.messages.some(message => allSteps(message).some(item => item.id === step.id));
+// 挂这一项的步骤还在眼前这一条路上吗（按 id 认：别处写过这段，store 里已换了对象，旧闭包仍指向同一步）。
+// 撤约在途或已撤的定时不往本页送，即使人又切回旧版。
+/** @param {Conversation} conversation @param {string} [stepId] */
+function stepInPath(conversation, stepId, timer = false) {
+  if (!stepId) return !timer;
+  if (timer && timerRetiring(conversation.id, stepId)) return false;
+  return conversation.messages.some(message =>
+    allSteps(message).some(step => step.id === stepId && (!timer || step.timer?.state !== "stopped"))
+  );
 }
 /** @param {Conversation} conversation */
 function mailReport(conversation, item) {
@@ -22,10 +27,18 @@ function mailReport(conversation, item) {
   if (item.step?.scope) return void mailHelper(conversation, item.step.scope, item);
   // 挂它的那一步已不在眼前这一条路上（切了版本、重答把那一答换下）：结果是另一版的，不往这一版里送。
   // 这一段已不在 store 里（删了、目录正重读）时不比——没有「眼前这一条路」可比，照旧寄给手里这份
-  if (live && !stepInPath(live, item.step)) return;
+  if (live && !stepInPath(live, item.step?.id, item.relay?.kind === "timer")) return;
   const job = requestJob(conversation.id);
-  if (job) return void deliverInline(conversation, job, item);
   const bag = mailbags.get(conversation.id);
+  const delivery = item.relay?.delivery;
+  if (
+    delivery &&
+    (timerReportSeen(conversation, delivery, true) ||
+      job?.queue?.some(queued => queued.relay?.delivery === delivery) ||
+      bag?.some(queued => queued.relay?.delivery === delivery))
+  )
+    return;
+  if (job) return void deliverInline(conversation, job, item);
   if (bag) return void bag.push(item);
   mailbags.set(conversation.id, [item]);
   setTimeout(() => {
@@ -47,6 +60,20 @@ function relayLabel(relay) {
     return { seal: t("候"), name: bgEndedText(relay) + (relay.ok || relay.lost ? "" : t` · 退出码 ${relay.exitCode ?? "?"}`), gist: "" };
   if (relay.kind === "mail") return { seal: t("信"), name: relay.title ? t`信「${relay.title}」` : t("来信"), gist: "" };
   return { seal: t("遣"), name: t`帮手「${relay.title}」${relay.ok ? t("回报") : t("未完成")}`, gist: "" };
+}
+// 文本转写（导出、翻旧谈、撮要）里这条回报叫什么：只说它是哪一类，不带任务名——正文在消息里，
+// 页面上另有细线点名。这几条消息的角色都是 user，但说的不是用户的话，转写里不能标成「用户」。
+/** @param {Relay} relay */
+function relayClassText(relay) {
+  if (relay.kind === "timer") return t("候到点");
+  if (relay.kind === "bg") return t("后台回报");
+  return t("帮手回报");
+}
+// 一条消息在一段转写里挂什么头：回报按它各自的身份标，其余照角色
+/** @param {Message} message */
+function transcriptRoleName(message) {
+  if (message.relay?.length) return [...new Set(message.relay.map(relayClassText))].join(" · ");
+  return message.role === "user" ? t("用户") : t("助手");
 }
 // 收信的那一个（主答的消息，或帮手的 sub）在自己的时间线末落一小步「回报」，递上后打勾；回这一步
 /** @param {{ content: string, reasoning?: string, steps?: Step[] }} owner @returns {Step} */
@@ -83,6 +110,9 @@ function deliverInline(conversation, job, item) {
 function mailHelper(conversation, scope, item) {
   const box = (crews.get(conversation.id) || []).find(entry => entry.sub.id === scope);
   if (!box) return;
+  // 同一份回报可能从开页续递与手动续上两条路都来：收件口里排着的按投递号只留一份
+  const delivery = item.relay?.delivery;
+  if (delivery && box.queue.some(queued => queued.relay?.delivery === delivery)) return;
   box.queue.push({ ...item, note: postRelayNote(box.sub, item) });
   box.wake?.();
   refreshSteps(box.host);
@@ -126,7 +156,20 @@ async function wakeWithReports(conversation, items) {
   if (!live) return;
   conversation = live;
   // 等认领时也能切版本：逐份重验来源，共用前文里挂的候仍照常递。
-  items = items.filter(item => stepInPath(conversation, item.step));
+  const seenDeliveries = new Set();
+  items = items.filter(item => {
+    const delivery = item.relay?.delivery;
+    if (!stepInPath(conversation, item.step?.id, item.relay?.kind === "timer")) return false;
+    if (!delivery) return true;
+    if (
+      seenDeliveries.has(delivery) ||
+      timerReportSeen(conversation, delivery, true) ||
+      requestJob(conversation.id)?.queue?.some(queued => queued.relay?.delivery === delivery)
+    )
+      return false;
+    seenDeliveries.add(delivery);
+    return true;
+  });
   if (!items.length) return;
   // 攒着的这一会儿里有人开了一答（用户发了话、上一答收尾时补言另起了一问）：交给它
   const job = requestJob(conversation.id);
@@ -185,7 +228,7 @@ function takeHeldReports(conversation, job) {
   delete conversation.heldReports;
   const onPath = new Set(conversation.messages.flatMap(message => (message.steps || []).map(step => step.id)));
   return held
-    .filter(item => onPath.has(item.relay.step))
+    .filter(item => (item.relay.kind === "timer" ? stepInPath(conversation, item.relay.step, true) : onPath.has(item.relay.step)))
     .map(item => {
       deliverInline(conversation, job, item);
       return job.queue.at(-1);

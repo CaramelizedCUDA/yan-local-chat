@@ -39,6 +39,8 @@ defineTool({
     }
     // 用户可能在请示条上把这一段对话切成了径行：执行前再取一次，不沿用旧档位
     policy = commandPolicyOf(conversation);
+    const revoked = toolAccessDenied(step, ctx);
+    if (revoked) return revoked;
     // 前台的带上 ticket：等满 timeout、或有话要递（见 releaseForeground），桥接就把它转入后台接着跑，回话里带 handedOff
     // 旁注不带：等满 timeout 就作罢，不转后台（后台结束要叫醒的是正文那一答）
     const ticket = background || ctx.lookup ? undefined : `${step.id}-${uid().slice(0, 6)}`;
@@ -49,7 +51,8 @@ defineTool({
         workdir,
         sandbox: sandbox && !escalated,
         permission: policy,
-        reviewed: step.reviewed?.ok === true,
+        // 单纯越界获准只说明模型同意落点，不豁免桥接原来的阻断规则。
+        reviewed: step.reviewed?.ok === true && step.reviewed.kind !== OUTSIDE_WRITE,
         command: step.title,
         // 名册写护栏：会话编号报给桥接按名册真本反查归属（bot 字段顺带带上，旧桥接还认它）；
         // readOnly 只是给桥接的参考——只读不只读桥接按指令文本自判，不凭这面旗标
@@ -121,8 +124,10 @@ defineTool({
     if (/^t\d+$/.test(id)) return checkTimer(step, id, stop, conversation, signal);
     const started = bgStepOf(conversation, id);
     step.title = `${id}${stop ? t(" · 结束") : ""}`;
+    if (!started) throw Error(t`当前对话没有编号为 ${id} 的后台指令`);
+    if (!started.bg?.key) throw Error(t`后台指令 ${id} 缺少身份凭据，不能安全操作`);
     // 带上开它时记下的 key：编号在桥接重启后会重数，只凭编号会读到、停掉同号的另一条（见 server/work/shell.js 的 checkBackground）
-    const data = await bridge("/api/work/check", { id, stop, wait: Number(args.wait) || 0, key: started?.bg?.key || "" }, signal);
+    const data = await bridge("/api/work/check", { id, stop, wait: Number(args.wait) || 0, key: started.bg.key }, signal);
     // 停止确认了才撤监听：请求失败、桥接没收到的话，后台照旧跑着，撤了就再没人叫醒（abort 之后不会重挂）。
     // 还跑着的（杀了还没落下）也别撤：签要等它真结束才收口，现在就撤的话它永远停在「进行中」，
     // 漏壶一直列着，等着它的帮手也一直睡着（见 watchBackground 的 finally）
@@ -183,28 +188,34 @@ function watchBackground(conversation, assistant, step) {
         if (fresh) step.output = trimOutput([step.output, commandOutput(data)].filter(Boolean).join("\n"));
         // 模型亲手按了结束、三秒里进程还没退出的：它此刻才退出，不必再叫醒一回（不然刚起的服务被自己再报一次）
         if (data.stopped) return settleBackground(step, "stopped", data.exitCode, assistant);
-        settleBackground(step, "done", data.exitCode, assistant);
-        if (!fresh) return;
-        mailReport(conversation, {
-          report: prompt("work.bgDone", {
-            id: data.id,
-            command: String(data.command || step.title).slice(0, 200),
-            exitCode: data.exitCode,
-            duration: spanText(data.durationMs),
-            stdout: data.stdout || t("(空)"),
-            stderr: data.stderr || t("(空)")
-          }),
-          step,
-          profile,
-          relay: {
+        // 先把回报连同稳定投递号记在这一步上，再改签、再寄：页面若在「桥接回了」与「回报落盘」之间刷掉，
+        // 开页时凭这一步把话续递出去；寄到之后凭投递号去重，不会因为刷新寄两回。
+        const delivery = `bg:${step.id}`,
+          report = fresh
+            ? prompt("work.bgDone", {
+                id: data.id,
+                command: String(data.command || step.title).slice(0, 200),
+                exitCode: data.exitCode,
+                duration: spanText(data.durationMs),
+                stdout: data.stdout || t("(空)"),
+                stderr: data.stderr || t("(空)")
+              })
+            : "",
+          relay = {
             step: step.id,
             title: data.id,
             ok: data.exitCode === 0,
             kind: "bg",
             exitCode: data.exitCode,
+            delivery,
             ...(step.gist ? { gist: step.gist } : {})
-          }
-        });
+          };
+        if (fresh) step.bg.report = { text: report, relay };
+        settleBackground(step, "done", data.exitCode, assistant);
+        if (!fresh) return;
+        // 回报先落盘（签已经在 settleBackground 里改好），再交给收件口；落盘没赶上也还有这一步可凭
+        saveStore();
+        mailReport(conversation, { report, step, profile, relay });
       },
       error => {
         if (error.name === "AbortError") return;
@@ -234,7 +245,10 @@ function settleBackground(step, state, exitCode, assistant) {
         ? `后台 ${step.bg.id} · 结束得久，结果没能留住`
         : `后台 ${step.bg.id} · 已结束${exitCode !== undefined && exitCode !== null ? ` · 退出码 ${exitCode}` : ""}`;
   const conversation = store.conversations.find(c => c.messages.includes(assistant));
-  if (conversation) markDirty(conversation.id);
+  if (conversation) {
+    markDirty(conversation.id);
+    if (state === "done" || state === "stopped") workQueueRefresh(conversation);
+  }
   saveStoreSoon();
   refreshSteps(assistant);
   renderClepsydra();
@@ -262,26 +276,91 @@ function bgStepOf(conversation, id) {
       .at(-1) || null
   );
 }
+// 开页或接手一段对话时：后台回报已经写在这一步上、却还没送到模型的，续递；已经送到（投递号在对话里）的，
+// 把记号清掉。与定时到点同一条路：先有可恢复的回报，再确认送达，按稳定投递号去重。
+/** @param {Conversation} conversation */
+function settleBackgroundReports(conversation) {
+  let changed = false;
+  for (const message of conversation.messages || [])
+    for (const step of allSteps(message)) {
+      const stored = step.bg?.report;
+      if (!stored) continue;
+      if (timerReportSeen(conversation, stored.relay.delivery, true)) {
+        delete step.bg.report;
+        changed = true;
+      } else {
+        mailReport(conversation, { report: stored.text, step, profile: activeProfile(conversation), relay: stored.relay });
+      }
+    }
+  if (changed) {
+    markDirty(conversation.id);
+    saveStoreSoon();
+  }
+}
 // 开页时：还记着「在等」的后台指令重新等上（桥接没重启过，它们多半还在跑，或已结束等着报）；别处正作答的那几段留给别处。
 // 帮手开的也等上：帮手已随刷新收工，信不再送（见 mailHelper），签照样改成已结束
-function rewatchBackground() {
+// 跟读每三秒走一趟：只给这一趟真正接过手的几段补（传 ids），别每次把全库的步骤翻一遍；开页、换根不给 ids，照旧全查
+function rewatchBackground(ids = null) {
+  const wanted = Array.isArray(ids) ? new Set(ids) : null;
   for (const conversation of store.conversations) {
+    if (wanted && !wanted.has(conversation.id)) continue;
     if (remoteBusy.has(conversation.id)) continue;
     for (const message of conversation.messages)
       for (const step of allSteps(message)) if (step.bg?.state === "running") watchBackground(conversation, message, step);
+    settleBackgroundReports(conversation);
+  }
+}
+// 撤约在途只压住投递，不是已撤的凭据。按步骤认：跟读可以换掉对话对象。
+const retiringTimers = new Map();
+const timerRetirementKey = (to, step) => JSON.stringify([to, step]);
+/** @param {string} to @param {string} [step] */
+function timerRetiring(to, step) {
+  const retirement = step && retiringTimers.get(timerRetirementKey(to, step));
+  return !!retirement && retirement.scope === bootstrap.store;
+}
+/** @param {Conversation} conversation @param {Message} message @param {Step} step */
+async function cancelRetiredTimer(conversation, message, step) {
+  const scope = bootstrap.store,
+    id = step.timer.id,
+    to = conversation.id,
+    key = timerRetirementKey(to, step.id);
+  if (timerRetiring(to, step.id)) return;
+  const retirement = { scope },
+    target = timerCancelTarget(to, step.id, step.timer);
+  retiringTimers.set(key, retirement);
+  try {
+    // 同一步的约即使回执丢过，按步骤再撤也安全；短号在同段对话里也可能被重用。
+    for (const wait of [0, 350, 1000]) {
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+      if (bootstrap.store !== scope) return;
+      try {
+        const result = await storeBridge("/api/timer/cancel", target, AbortSignal.timeout(5000));
+        if (bootstrap.store !== scope) return;
+        if (typeof result?.found !== "boolean") continue;
+        // found:false 也表示这一步已无活约（例如上一趟写成、回话没到）。
+        // 对话可能已删或让别页换了对象，别把旧副本写回去。版本换下后仍保留的，才记回那一答。
+        if (store.conversations.includes(conversation) && !remoteBusy.has(to) && everyMessage(conversation).includes(message)) {
+          markDirty(to);
+          settleTimer(step, "stopped", message);
+        }
+        return;
+      } catch {}
+    }
+    if (bootstrap.store === scope) toast(t`未能确认旧版定时 ${id} 已撤回，可能仍在排程`, 8000);
+  } finally {
+    if (retiringTimers.get(key) === retirement) retiringTimers.delete(key);
   }
 }
 // 候随它所属的那几答收口——重答改问、切版本、删对话都经这里，不各写一份：挂它的那一步没了，到时也无处可报，
 // 后台指令连进程收掉（不然成了占着端口的孤儿，新的一版再起同一个服务就撞上），约好的时刻取消。按「止」不经这里（见 haltConversation）
 /** @param {Conversation} conversation @param {Message[]} messages */
-/** @param {Conversation} conversation @param {Message[]} messages @returns {number} 收掉了几条（后台与定时合计） */
+/** @param {Conversation} conversation @param {Message[]} messages @returns {number} 发起停止的条数（后台与定时合计） */
 function releaseBackground(conversation, messages) {
   let released = 0;
   for (const message of messages)
     for (const step of allSteps(message)) {
       if (step.timer?.state === "waiting") {
-        settleTimer(step, "stopped", message);
-        void storeBridge("/api/timer/cancel", { id: step.timer.id, to: conversation.id }).catch(() => {});
+        void cancelRetiredTimer(conversation, message, step);
         released += 1;
       }
       if (step.bg?.state !== "running") continue;
@@ -319,7 +398,7 @@ function roamAllowed() {
 
 // 「问而后行」里的本机规则：明确只读才免确认。系统检查纳入白名单；只允许一组纯展示管道，脚本块、远程会话与重定向仍去请示
 const READ_ONLY_COMMAND =
-    /^(?:git\s+(?:status|log|diff|show|rev-parse|ls-files|remote\s+-v)\b|git\s+branch(?:\s+(?:-a|-r|-v|-vv|--list))*\s*$|(?:ls|dir|tree|pwd|cat|type|head|tail|wc|grep|findstr|which|where|whoami|hostname|uname|uptime|free|df|du|ps|lscpu|lsmem|lsblk|lspci|lsusb|mount|id|groups|sw_vers|vm_stat)\b|Get-(?:ChildItem|Content|Location|Command|Item|ItemProperty|Date|ComputerInfo|CimInstance|WmiObject|Process|Service|NetAdapter|NetIPConfiguration|NetIPAddress|NetRoute|NetTCPConnection|NetUDPEndpoint|DnsClientServerAddress|Volume|Disk|Partition|PhysicalDisk|StorageReliabilityCounter|MpComputerStatus|HotFix|WinEvent|EventLog|ScheduledTask|LocalUser|LocalGroup|Acl|Package)\b|Select-String\b|(?:systeminfo|tasklist|driverquery|netstat)\b|ipconfig(?:\.exe)?(?:\s+\/(?:all|displaydns))?\s*$|sc(?:\.exe)?\s+query\b|wmic(?:\.exe)?\b[^\n]*\bget\b|wsl(?:\.exe)?\s+(?:--status|--version|-l\b|--list\b)|docker\s+(?:version|info|ps|images)\b|(?:node|npm|npx|python|python3|pip|dotnet|java|go|cargo|rustc|ruby|php|git)\s+(?:-v|-V|--version|version)\s*$)/i,
+    /^(?:git\s+(?:status|log|diff|show|rev-parse|ls-files|remote\s+-v)\b|git\s+branch(?:\s+(?:-a|-r|-v|-vv|--list))*\s*$|(?:ls|dir|tree|pwd|cat|type|head|tail|wc|grep|findstr|which|where|whoami|hostname|uname|uptime|free|df|du|ps|lscpu|lsmem|lsblk|lspci|lsusb|id|groups|sw_vers|vm_stat)\b|Get-(?:ChildItem|Content|Location|Command|Item|ItemProperty|Date|ComputerInfo|CimInstance|WmiObject|Process|Service|NetAdapter|NetIPConfiguration|NetIPAddress|NetRoute|NetTCPConnection|NetUDPEndpoint|DnsClientServerAddress|Volume|Disk|Partition|PhysicalDisk|StorageReliabilityCounter|MpComputerStatus|HotFix|WinEvent|EventLog|ScheduledTask|LocalUser|LocalGroup|Acl|Package)\b|Select-String\b|(?:systeminfo|tasklist|driverquery|netstat)\b|mount\s*$|ipconfig(?:\.exe)?(?:\s+\/(?:all|displaydns))?\s*$|sc(?:\.exe)?\s+query\b|wmic(?:\.exe)?\b[^\n]*\bget\b|wsl(?:\.exe)?\s+(?:--status|--version|-l\b|--list\b)|docker\s+(?:version|info|ps|images)\b|(?:node|npm|npx|python|python3|pip|dotnet|java|go|cargo|rustc|ruby|php|git)\s+(?:-v|-V|--version|version)\s*$)/i,
   READ_ONLY_PIPE =
     /^(?:Select-Object|Select-String|Where-Object|Sort-Object|Format-Table|Format-List|Out-String|ConvertTo-Json|Measure-Object|Group-Object|findstr|grep|head|tail|wc)\b/i;
 function isReadOnlyCommand(command) {
@@ -327,12 +406,22 @@ function isReadOnlyCommand(command) {
   // 断句的字符都不算只读。回车与换行一样要挡：PowerShell 把单独一个 CR 也当换行
   // （`a\rb` 是两条语句），漏了它，一条删改指令就能藏在「只读」的名头下跑——问而后行里免确认，
   // 旁注里更是只认这个判据（旁注不请示、不转后台）。
-  if (/[;&<>`\r\n{}]|\$\(|\|\|/.test(text) || /-(?:ComputerName|CimSession|Session|Credential)\b/i.test(text)) return false;
+  if (/[;&<>`\r\n{}()]|\|\|/.test(text) || /-(?:ComputerName|CimSession|Session|Credential)\b/i.test(text)) return false;
   // git log / diff 带 --output 会写文件，--ext-diff 会跑外部程序：都不算只读
-  if (/--output\b|--ext-diff\b/i.test(text)) return false;
+  if (/--output\b|--ext-diff\b|--textconv\b/i.test(text)) return false;
   // 读着不放的（Get-Content -Wait、tail -f）会一直挂到超时：照样请示
   if (/\s-Wait\b|\btail\s+(?:-\w*f|--follow)/i.test(text)) return false;
   const parts = text.split("|").map(part => part.trim());
+  // diff/show 与带补丁的 log 可能运行仓库配置的外部程序。只认可明确关闭两者的简单写法。
+  const gitPatch =
+    /^git\s+(?:diff|show)\b/i.test(parts[0]) ||
+    (/^git\s+log\b/i.test(parts[0]) &&
+      /(?:\s-[A-Za-z]*[pcu]\b|\s--(?:patch|cc|combined-all-paths|stat|numstat|shortstat|dirstat|raw)\b)/i.test(parts[0]));
+  if (gitPatch) {
+    const options = parts[0].split(/\s+--(?:\s|$)/, 1)[0];
+    if (/["'\\]/.test(options)) return false;
+    if (!/(?:^|\s)--no-textconv(?:\s|$)/i.test(options) || !/(?:^|\s)--no-ext-diff(?:\s|$)/i.test(options)) return false;
+  }
   return !!parts[0] && READ_ONLY_COMMAND.test(parts[0]) && parts.slice(1).every(part => READ_ONLY_PIPE.test(part));
 }
 // 沙箱会拦下的指令：请示时写明原因（去掉「沙箱拒绝：」的前缀），批了这一条就出沙箱跑

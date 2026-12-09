@@ -190,7 +190,7 @@ function helperTrail(runs) {
         }
         const digest = TOOLS.get(step.name)?.digest;
         lines.push(
-          `· ${typeof digest === "function" ? digest(step) : `${step.name} ${String(step.title || "").slice(0, 200)} → ${step.status === "skipped" ? t("用户跳过") : stepText(step.result) || step.status}`}`
+          `· ${typeof digest === "function" ? digest(step) : `${step.name} ${String(step.title || "").slice(0, 200)} → ${stepText(step.result) || (step.status === "skipped" ? t("用户跳过") : step.status)}`}`
         );
         if (step.output) lines.push(clipForModel(String(step.output).trim(), 1200, { tail: true }).replace(/^/gm, "  "));
       }
@@ -330,6 +330,28 @@ function retireHeldRuns(conversation, step) {
 function heldHelpers(conversation) {
   return helperRuns(conversation).filter(step => step.status === "interrupted");
 }
+// 续上原趟时，把此前没寄出的后台回报交给它的收件口。回报正文与投递号记在**内层那一步**上（见 20-command.js 的
+// watchBackground：run_command 的 step 在帮手的 sub.steps 里，不在外层 delegate 的 step 上）；当时帮手已随刷新不在内存里，
+// mailHelper 找不到收件口，这封信就搁在副本里（见 70-mail.js）。同一名帮手的几趟里都可能有（续派过又断），一并找。
+// 只认还没送达的（按投递号，已递过的、在收件口里排着的都不再寄），也不替用户把帮手叫起来——
+// 续派是用户自己点的，开页看到副本不会自动续。
+/** @param {Conversation} conversation @param {{queue: any[], sub: SubAgent, host: Message}} box @param {Step} step */
+function resumeBackgroundReport(conversation, box, step) {
+  const key = helperKey(step),
+    runs = key ? helperRuns(conversation).filter(run => helperKey(run) === key) : [step],
+    seen = new Set();
+  for (const run of runs)
+    for (const inner of run.sub?.steps || []) {
+      const stored = inner.bg?.report,
+        delivery = stored?.relay?.delivery;
+      if (!stored?.relay || !delivery || seen.has(delivery)) continue;
+      seen.add(delivery);
+      if (box.queue.some(item => item.relay?.delivery === delivery) || timerReportSeen(conversation, delivery, true)) continue;
+      const item = { report: stored.text, step: inner, relay: stored.relay };
+      box.queue.push({ ...item, note: postRelayNote(box.sub, item) });
+      refreshSteps(box.host);
+    }
+}
 // 续上断着的帮手（不传 steps 即这段对话里断着的全部）：照主答续写的办法接着做，用的还是原来那张签。
 // 主模型歇着也续得上——帮手本就挂在这段对话名下独自跑，做完的回报照常叫醒主模型
 /** @param {Conversation} conversation @param {Step[]} [steps] */
@@ -401,7 +423,7 @@ function helperHistory(conversation, past) {
 function subChangedPaths(step) {
   return [...new Set((step.sub?.steps || []).filter(s => s.change && s.status === "done").map(s => s.change.path))];
 }
-// 一趟差遣：帮手用同一个模型、同一套工具（不再差遣、不请示用户）另起一段对话跑自己的工具轮次（上限见设置），
+// 一趟差遣：帮手用同一个模型、同一套工具（不再差遣、不请示用户）另起一段对话跑自己的工具轮次（不设上限），
 // 步骤都画在派它的那一答的差遣卡片里（指令照样问而后行），做完把最后一轮的回报连同改动摘要交回
 /**
  * @param {Step} step
@@ -473,12 +495,7 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
   // 帮手自己的收件口与中止器，与主答的 job 同形，轮次循环照收：主模型经 helper 递来的话等它说到落点再递（同补言）。
   // 叫停（halted 为假）只停它一个、已做的照未完成回报；用户按停止（halted）则不回报
   const box = {
-    controller: new AbortController(),
-    queue: [],
-    round: null,
-    reading: false,
-    roundStart: 0,
-    steerTimer: 0,
+    ...createRoundInbox(),
     halted: false,
     // 睡着等后台时由 sleepUntilMail 挂上：来信（mailHelper、传话）或等的指令了结（settleBackground）即叫醒
     /** @type {(() => void)|null} */
@@ -496,6 +513,8 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
   ctx.signal?.addEventListener("abort", stopStarting, { once: true });
   if (ctx.signal?.aborted) stopStarting();
   crews.set(conversation.id, [...(crews.get(conversation.id) || []), box]);
+  // 续上的原趟：此前没寄出的后台回报补寄到它的收件口（刷新前那趟开的指令结束得比收件口早，见 resumeBackgroundReport）
+  if (resume) resumeBackgroundReport(conversation, box, step);
   const tally = newTally(),
     started = performance.now();
   // 回报从这回新说的算起：续上的一趟还没开轮就停了，断前的旧话不当作它最后说的
@@ -533,6 +552,8 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
       sub.content = paragraphBreak(sub.content);
     }
     overrides.head = history.length;
+    // 续上时补寄的回报在开工前就递进这一趟的首轮：模型一开口就带着它，不必先空说一轮再在回合边界收到
+    if (resume && box.queue.length) await deliverSupplements(box, history, undefined, assistant, { target: sub });
     ctx.signal?.removeEventListener("abort", stopStarting);
     for (;;) {
       // 与主答同一个轮次循环；步骤记在帮手身上、画在派它的那一答的差遣卡里
@@ -544,7 +565,6 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
         inbox: box,
         overrides,
         tally,
-        roundLimit: subRoundLimit(),
         scope: sub.id
       });
       // 末轮已接收完、仍在逐字显示时停止，读流可能照常返回；寄进展、记完成前仍须认中止。

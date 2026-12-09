@@ -58,13 +58,49 @@ check(
   (await evalJs(`document.querySelector(".message.assistant .deliver-bar .deliver-name")?.textContent`)) === "报表.csv"
 );
 check(
-  "deliverable row shows type, size and the two actions with 下载 last",
+  "deliverable row shows type, size and one download brush key; the row itself is pressable",
   await evalJs(
-    `(f => f.querySelector(".fi").dataset.figure === "table" && /B$/.test(f.querySelector("small").textContent) && [...f.querySelectorAll(".deliver-btn")].map(b => b.textContent).join(",") === "预览,下载")(document.querySelector(".message.assistant .deliver-file"))`
+    `(f => f.querySelector(".fi").dataset.figure === "table" && /B$/.test(f.querySelector("small").textContent) && f.getAttribute("role") === "button" && f.querySelectorAll(".deliver-btn").length === 1 && f.querySelector('.deliver-btn[data-deliver-action="download"] .brush').childElementCount > 0 && f.querySelector(".deliver-btn").getAttribute("aria-label") === "另存到本机")(document.querySelector(".message.assistant .deliver-file"))`
   )
 );
-// 「预览」：不必下载，就地预览
-await evalJs(`document.querySelector('.message.assistant .deliver-bar [data-deliver-action="view"]').click(); true`);
+// 成品拖到案上走普通附件入口，不发送；划选拖入走现有引用入口。
+await evalJs(
+  `(() => { const from = document.querySelector(".deliver-file"), to = document.querySelector("#chatInput"), dt = new DataTransfer();
+    for (const [type, target] of [["dragstart", from], ["dragover", to], ["drop", to], ["dragend", from]]) target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt })); })(); true`
+);
+await waitFor(`!!document.querySelector("#attachments .attachment-card[data-name='报表.csv']")`, 8000);
+const onlyOriginalQuestion = await evalJs(`document.querySelectorAll("#messages .message.user").length === 1`);
+const noSaveMark = await evalJs(`!document.querySelector("[data-save-attachment]")`);
+check(
+  "dragging an output attaches it without a second question or save mark",
+  onlyOriginalQuestion && noSaveMark && existsSync(`${ARCHIVE}/报表.csv`)
+);
+await evalJs(`document.querySelector("#attachments [data-remove-attachment]").click(); true`);
+// 改动记录使用绝对路径：不能把落脚处再拼一遍。
+await evalJs(
+  `(() => { const summary = document.querySelector("#messages .change-summary"); if (summary?.getAttribute("aria-expanded") === "false") summary.click();
+    const from = document.querySelector("#messages [data-change-path]"), to = document.querySelector("#chatInput"), dt = new DataTransfer();
+    for (const [type, target] of [["dragstart", from], ["dragover", to], ["drop", to], ["dragend", from]]) target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt })); })(); true`
+);
+await waitFor(`!!document.querySelector("#attachments .attachment-card[data-name='报表.csv']")`, 8000);
+check("dragging a changed file attaches the original absolute path", existsSync(`${ARCHIVE}/报表.csv`));
+await evalJs(`document.querySelector("#attachments [data-remove-attachment]").click(); true`);
+const quoted = await evalJs(
+  `(() => { const from = document.querySelector(".message.assistant .assistant-block > .markdown"), to = document.querySelector("#chatInput"),
+    range = document.createRange(), selected = getSelection(), dt = new DataTransfer();
+    range.selectNodeContents(from); selected.removeAllRanges(); selected.addRange(range);
+    const text = selected.toString().trim().slice(0, 1200); dt.setData("text/plain", selected.toString());
+    for (const [type, target] of [["dragstart", from], ["dragover", to], ["drop", to], ["dragend", from]]) target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    return text; })()`
+);
+check(
+  "dragging a selected answer sets a quote instead of inserting text",
+  (await evalJs(`document.querySelector("#composerQuote .composer-quote-text").textContent`)) === quoted &&
+    (await evalJs(`document.querySelector("#chatInput").value`)) === ""
+);
+await evalJs(`document.querySelector("#composerQuoteClose").click(); true`);
+// 点条目即预览：不必下载，就地预览
+await evalJs(`document.querySelector(".message.assistant .deliver-file").click(); true`);
 await waitFor(`!!document.querySelector("#fileViewerStage .file-viewer-table td")`, 8000);
 check(
   "preview opens the csv as a table without downloading",
@@ -117,7 +153,7 @@ check(
   "a deliverable in the hidden drafts folder is not marked as moved out, nor claimed to be in Files",
   (await evalJs(
     `(b => b.querySelectorAll(".deliver-gone").length + "|" + b.querySelectorAll(".deliver-btn").length + "|" + b.querySelector(".deliver-head").textContent)(document.querySelector(".message.assistant .deliver-bar"))`
-  )) === "0|2|成成品 1 件"
+  )) === "0|1|成成品 1 件"
 );
 await evalJs(`(m => { m.deliverables = m._kept; delete m._kept; })(__yanState().conversations[0].messages[1]); true`);
 await reopenDeliver();
@@ -345,18 +381,36 @@ check(
   )
 );
 check("sidebar count reflects the disk", (await evalJs(`document.querySelector("#libraryCount").textContent`)) === "2");
+// 清草稿须等最后一次存盘与租约都已松手，不能只看答复已显示完成。
+await waitFor(
+  `fetch("/api/chats/lease", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ owner: "archive-test-probe", ids: [] }) }).then(r => r.json()).then(r => Array.isArray(r.busy) && !r.busy.length)`,
+  30000
+);
 await evalJs(`document.querySelector("#libraryCleanScratch").click(); true`);
 await waitFor(`!document.querySelector("#confirmModal").classList.contains("hidden")`);
 await evalJs(`document.querySelector("#confirmOk").click(); true`);
 await waitFor(`!document.querySelector("#libraryCleanScratch")`);
 check("clean removes the scratch directories", !existsSync(`${ARCHIVE}/.草稿`) || readdirSync(`${ARCHIVE}/.草稿`).length === 0);
-// 卷宗的一条留 预览 / 下载 / 改名 / 删除；置于案上走输入框的「＋」→ 卷宗 选件
+// 卷宗的一条：条尾留下载 / 改名 / 删除三枚笔意小画，名字在 title 与 aria-label 里；预览不另设一枚——点条子即是预览
 check(
-  "library row offers preview / download / rename / delete",
-  (await evalJs(
-    `[...document.querySelectorAll('#libraryGrid [data-library-disk="报表.csv"] [data-library-action]')].map(b => b.textContent).join()`
-  )) === "预览,下载,改名,删除"
+  "library row offers download / rename / delete, each an icon",
+  await evalJs(`(() => {
+    const row = document.querySelector('#libraryGrid [data-library-disk="报表.csv"]');
+    const acts = [...row.querySelectorAll('[data-library-action]')];
+    return acts.map(button => button.dataset.libraryAction).join() === "download,rename,remove"
+      && acts.every(button => button.querySelector("svg") && !button.textContent.trim() && button.title === button.getAttribute("aria-label"))
+      && !row.querySelector('[data-library-action="view"]');
+  })()`)
 );
+check(
+  "clicking a row opens the preview without a preview button",
+  await evalJs(`(() => {
+    document.querySelector('#libraryGrid [data-library-disk="报表.csv"]').click();
+    return true;
+  })()`)
+);
+await waitFor(`!document.querySelector("#fileViewer").classList.contains("hidden")`, 8000);
+await evalJs(`document.querySelector("#fileViewerClose").click(); true`);
 await evalJs(`document.querySelector("#newChat").click(); true`);
 await waitFor(`!document.querySelector("#welcome").classList.contains("hidden")`);
 await evalJs(`document.querySelector("#welcome .attach-trigger").click(); true`);
@@ -395,7 +449,7 @@ check(
   JSON.stringify(drag)
 );
 
-// ---- 卷宗多级：逐层看，夹与件同格；查找与按类筛选跨层平铺；拖入落进当前层；卡片拖到夹上即挪进去
+// ---- 卷宗多级：逐层看，夹与件同格；查找跨层平铺；拖入落进当前层；卡片拖到夹上即挪进去
 mkdirSync(`${ARCHIVE}/课程/深度学习`, { recursive: true });
 mkdirSync(`${ARCHIVE}/课程/空夹`, { recursive: true });
 writeFileSync(`${ARCHIVE}/课程/讲义.txt`, "讲义");
@@ -497,10 +551,8 @@ await evalJs(dropFolder);
 await waitFor(`!!document.querySelector('#libraryGrid [data-library-dir="课程/场景示例 (2)"]')`, 8000).catch(() => {});
 check("dropping it again makes a second folder instead of merging", existsSync(`${ARCHIVE}/课程/场景示例 (2)/图/a.txt`));
 await evalJs(`document.querySelector('#libraryGrid [data-library-dir="课程/场景示例"]').click(); true`);
-await waitFor(`!!document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/读我.md"] [data-library-action="view"]')`, 8000);
-await evalJs(
-  `document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/读我.md"] [data-library-action="view"]').click(); true`
-);
+await waitFor(`!!document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/读我.md"]')`, 8000);
+await evalJs(`document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/读我.md"]').click(); true`);
 await waitFor(`document.querySelectorAll("#fileViewerStage .markdown img").length === 3`, 8000).catch(() => {});
 await waitFor(`[...document.querySelectorAll("#fileViewerStage .markdown img")].every(img => img.complete)`, 8000).catch(() => {});
 check(
@@ -511,9 +563,7 @@ check(
   await evalJs(`[...document.querySelectorAll("#fileViewerStage .markdown img")].map(img => img.src + " " + img.naturalWidth).join(" | ")`)
 );
 await evalJs(`document.querySelector("#fileViewerClose").click(); true`);
-await evalJs(
-  `document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/挪过.md"] [data-library-action="view"]').click(); true`
-);
+await evalJs(`document.querySelector('#libraryGrid [data-library-disk="课程/场景示例/挪过.md"]').click(); true`);
 await waitFor(`document.querySelector("#fileViewerStage .markdown img")?.naturalWidth === 1`, 8000).catch(() => {});
 check(
   "an image whose relative path went stale after a move is found by name near the document",
@@ -569,15 +619,15 @@ check(
   )
 );
 await evalJs(
-  `(() => { const s = document.querySelector("#librarySearch"); s.value = ""; s.dispatchEvent(new Event("input")); document.querySelector('[data-library-kind="audio"]').click(); })(); true`
+  `(() => { const s = document.querySelector("#librarySearch"); s.value = ".mp3"; s.dispatchEvent(new Event("input")); })(); true`
 );
 check(
-  "the 音 filter picks out audio, drawn as audio",
+  "searching by extension picks out audio, drawn as audio",
   (await evalJs(
     `[...document.querySelectorAll("#libraryGrid .strip")].map(c => c.querySelector("strong").textContent + c.querySelector(".fi").dataset.figure).join()`
   )) === "一声.mp3audio"
 );
-await evalJs(`document.querySelector('[data-library-kind="all"]').click(); true`);
+await evalJs(`(() => { const s = document.querySelector("#librarySearch"); s.value = ""; s.dispatchEvent(new Event("input")); })(); true`);
 await evalJs(`document.querySelector('#libraryCrumbs [data-library-dir=""]').click(); true`);
 await waitFor(`!!document.querySelector('#libraryGrid [data-library-disk="成品.txt"]')`);
 await dragCard("成品.txt", "课程");
@@ -663,8 +713,49 @@ check(
 );
 await evalJs(`document.querySelector('#libraryGrid [data-library-dir="课程"] [data-library-action="remove"]').click(); true`);
 await waitFor(`!document.querySelector("#confirmModal").classList.contains("hidden")`);
-check("deleting a folder says what goes with it", /连同其中/.test(await evalJs(`document.querySelector("#confirmModal").textContent`)));
+check(
+  "deleting a folder says what goes with it",
+  /全部内容（含隐藏项）/.test(await evalJs(`document.querySelector("#confirmModal").textContent`))
+);
 await evalJs(`document.querySelector("#confirmOk").click(); true`);
 await waitFor(`!document.querySelector('#libraryGrid [data-library-dir="课程"]')`, 8000);
 check("the folder and everything in it is gone from disk", !existsSync(`${ARCHIVE}/课程`));
+// 页内附件、卷宗与侧栏：用实际来源发起拖动；复制不移除原件。
+const dragBetween = (source, target) =>
+  evalJs(
+    `(() => { const dt = new DataTransfer(), fire = (type, node) => node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt })),
+      from = document.querySelector(${JSON.stringify(source)}), to = document.querySelector(${JSON.stringify(target)});
+      fire("dragstart", from); fire("dragover", to); const lit = to.classList.contains("drop-over"); fire("drop", to); fire("dragend", from); return lit; })()`
+  );
+check("a Files row can be copied to a new draft", await dragBetween('#libraryGrid [data-library-disk="讲义一.txt"]', "#newChat"));
+await waitFor(`!!document.querySelector("#welcomeAttachments .attachment-card[data-name='讲义一.txt']")`, 8000);
+check("copying keeps the archive original", existsSync(`${ARCHIVE}/讲义一.txt`));
+await evalJs(
+  `(() => { const dt = new DataTransfer(); dt.items.add(new File(["drag"], "拖拽附件.txt", { type: "text/plain" })); window.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })); })(); true`
+);
+await waitFor(`!!document.querySelector("#welcomeAttachments .attachment-card[data-name='拖拽附件.txt']")`, 8000);
+check(
+  "an attachment lights up the Files entry when dragged onto it",
+  await dragBetween('#welcomeAttachments .attachment-card[data-name="拖拽附件.txt"]', "#openLibrary")
+);
+await evalJs(`document.querySelector("#openLibrary").click(); true`);
+await waitFor(`!!document.querySelector('#libraryGrid [data-library-disk="拖拽附件.txt"]')`, 8000);
+check("dragging the attachment saves its original bytes", readFileSync(`${ARCHIVE}/拖拽附件.txt`, "utf8") === "drag");
+await evalJs(`document.querySelector("#newChat").click(); document.querySelector("#workdirChip").click(); true`);
+await waitFor(`!!document.querySelector("#workdirInput")`);
+await evalJs(
+  `(i => { i.value = ${JSON.stringify(WORK)}; i.dispatchEvent(new Event("input", { bubbles: true })); i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })(document.querySelector("#workdirInput")); true`
+);
+await waitFor(`document.querySelector("#workdirChip").classList.contains("on")`);
+await waitFor(`!!document.querySelector("#welcomeAttachments .attachment-card[data-name='拖拽附件.txt']")`);
+writeFileSync(`${WORK}/拖拽附件.txt`, "keep");
+check(
+  "a bound work directory accepts an attachment",
+  await dragBetween('#welcomeAttachments .attachment-card[data-name="拖拽附件.txt"]', "#workdirChip")
+);
+await waitFor(`document.body.textContent.includes("拖拽附件 (2).txt")`, 8000);
+check(
+  "copy to a work directory uses original bytes and does not overwrite",
+  readFileSync(`${WORK}/拖拽附件.txt`, "utf8") === "keep" && readFileSync(`${WORK}/拖拽附件 (2).txt`, "utf8") === "drag"
+);
 close();

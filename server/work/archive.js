@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const createLocks = require("./locks.js");
 const { sendJson, jsonRoute, errorText, uniqueStamp, sendFile, openWithSystem, receiveUpload } = require("../http.js");
+const { reveal } = require("../platform.js");
 const {
   SCRATCH_DIR,
   WORK_SKIP,
@@ -17,9 +18,9 @@ const {
   assertNoEscapingLink
 } = require("./paths.js");
 
-module.exports = function createArchive({ archiveHome, playable, lockFile = createLocks().lockFile }) {
+module.exports = function createArchive({ archiveHome, playable, lockFile = createLocks().lockFile, scratchBusy = () => false }) {
   const failed = error => errorText(error, 300);
-  // ---- 卷宗目录：页面上的卷宗即这一目录的视图。列出可见文件与子目录（跳过隐藏项、链接和 WORK_SKIP，受文件条目上限约束），收入 / 取出 / 挪动 / 移出都限定在目录内 ----
+  // ---- 卷宗目录：页面上的卷宗即这一目录的视图。列出可见文件与子目录（跳过隐藏项、链接，受文件与目录合计条目上限约束），收入 / 取出 / 挪动 / 移出都限定在目录内 ----
   const ARCHIVE_LIST_LIMIT = 3000,
     ARCHIVE_FILE_LIMIT = 256 * 1024 * 1024;
   // 卷宗根：请求里带 root 就用它（须是完整限定的绝对路径，与工作目录同一套规矩），否则默认位置。
@@ -39,17 +40,39 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
     if (!rel) throw Error("请给出文件路径");
     return resolveInside(root, rel);
   }
-  // 子目录也要列：空的夹同样是一层，页面上要能看见、能把文件拖进去
-  async function walkArchive(root, dir, out, dirs) {
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  // 卷宗是资料库，构建产物也可收藏；工作区另按代码目录的规则筛选。
+  /** @param {import("node:fs").Dirent} entry */
+  const archiveVisible = entry => !entry.name.startsWith(".") && !entry.isSymbolicLink();
+  // 工作区只数子夹的直属项，不读文件内容、不继续下钻；读不到的数量留空，不冒充空夹。
+  async function folderFacts(full, visible = archiveVisible) {
+    const stat = await fs.promises.lstat(full).catch(() => null);
+    if (!stat?.isDirectory()) return {};
+    const modifiedAt = stat.mtime.toISOString(),
+      entries = await fs.promises.readdir(full, { withFileTypes: true }).catch(() => null);
+    if (!entries) return { modifiedAt };
+    let files = 0,
+      folders = 0;
     for (const entry of entries) {
-      if (out.length >= ARCHIVE_LIST_LIMIT) return;
-      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
+      if (!visible(entry)) continue;
+      if (entry.isDirectory()) folders++;
+      else files++;
+    }
+    return { modifiedAt, files, folders };
+  }
+  // 子目录也要列：空的夹同样是一层，页面上要能看见、能把文件拖进去
+  async function walkArchive(root, dir, out, dirs, shallow = false, visible = archiveVisible) {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(error => {
+      // 工作区正站在这一层：读不了不能画成空夹。卷宗全树仍可略过读不到的层。
+      if (shallow) throw Error(describeFsError(error, dir));
+      return [];
+    });
+    for (const entry of entries) {
+      if (out.length + dirs.length >= ARCHIVE_LIST_LIMIT) return;
+      if (!visible(entry)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (WORK_SKIP.has(entry.name)) continue;
         dirs.push({ path: relPath(root, full), name: entry.name });
-        await walkArchive(root, full, out, dirs);
+        if (!shallow) await walkArchive(root, full, out, dirs, false, visible);
         continue;
       }
       const stat = await fs.promises.stat(full).catch(() => null);
@@ -59,16 +82,22 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
   }
   // 草稿占了多少：目录数与字节数，卷宗页上给用户一个数
   async function measureScratch(root) {
-    const base = path.join(root, SCRATCH_DIR),
-      dirs = await fs.promises.readdir(base, { withFileTypes: true }).catch(() => []);
+    const base = path.join(root, SCRATCH_DIR);
+    const limit = 5000;
     let bytes = 0,
-      files = 0;
-    const walk = async dir => {
+      files = 0,
+      count = 0,
+      visited = 0;
+    const walk = async (dir, top = false) => {
       for (const entry of await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])) {
-        if (entry.isSymbolicLink() || files > 5000) continue;
+        if (visited >= limit) return;
+        if (entry.isSymbolicLink()) continue;
+        visited += 1;
         const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) await walk(full);
-        else {
+        if (entry.isDirectory()) {
+          if (top) count += 1;
+          if (visited < limit) await walk(full);
+        } else {
           files += 1;
           bytes += await fs.promises
             .stat(full)
@@ -77,32 +106,145 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
         }
       }
     };
-    await walk(base);
-    return { count: dirs.filter(d => d.isDirectory()).length, files, bytes };
+    await walk(base, true);
+    return { count, files, bytes, truncated: visited >= limit };
   }
   const handleArchiveList = jsonRoute(async body => {
     const root = await archiveRoot(body.root);
     const out = [],
       dirs = [];
-    await walkArchive(root, root, out, dirs);
+    // depth: 1 只列这一层（游目的工作区：看一处代码目录不必为看一层把整棵树都走一遍）。
+    // 路径仍相对根，这一层的就是名字本身
+    const shallow = Number(body.depth) === 1;
+    // 工作区看代码目录：项目点文件照列，仍略过言的运行数据与忽略目录。
+    // .yan 照列（2026-12-02 用户提）：隔着它才看得见目录记忆与图，想读的时候不必另开一条路；里面只有几份小文本，不拖慢列表
+    const workspace = shallow && body.workspace === true,
+      /** @type {(entry: import("node:fs").Dirent) => boolean} */
+      visible = workspace
+        ? entry => !entry.isSymbolicLink() && entry.name !== SCRATCH_DIR && !(entry.isDirectory() && WORK_SKIP.has(entry.name))
+        : archiveVisible;
+    await walkArchive(root, root, out, dirs, shallow, visible);
+    if (shallow) {
+      dirs.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+      // 不逐夹发请求，也不无界并行：只在这一趟列目录里，小批读一次子夹的目录项。
+      // 数量只是附注：不给慢盘上的子目录拖住整份列表。超预算留空，不冒充空夹。
+      const deadline = Date.now() + 1500;
+      for (let i = 0; i < Math.min(dirs.length, 256) && Date.now() < deadline; i += 16) {
+        const batch = dirs.slice(i, i + 16);
+        let timer;
+        try {
+          const facts = await Promise.race([
+            Promise.all(batch.map(dir => folderFacts(path.join(root, dir.path), visible))),
+            /** @type {Promise<null>} */ (
+              new Promise(resolve => {
+                timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+              })
+            )
+          ]);
+          if (!facts) break;
+          batch.forEach((dir, j) => Object.assign(dir, facts[j]));
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
     out.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
     return {
       archive: root,
       entries: out,
       dirs,
-      truncated: out.length >= ARCHIVE_LIST_LIMIT,
+      truncated: out.length + dirs.length >= ARCHIVE_LIST_LIMIT,
       // 只在明确不需要草稿统计时省去这一趟，响应也不带 scratch
       ...(body.scratch === false ? {} : { scratch: await measureScratch(root) })
     };
   }, failed);
+  // 问这一处是什么（目录 / 文件 / 没有），不列不读；单件与工作区改动面共用判据。
+  async function statArchivePath(raw) {
+    const target = resolveFile(raw);
+    try {
+      const stat = await fs.promises.stat(target);
+      return {
+        kind: stat.isDirectory() ? "dir" : "file",
+        path: target,
+        name: path.basename(target),
+        size: stat.size,
+        modifiedAt: stat.mtime.toISOString()
+      };
+    } catch (error) {
+      // 没有权限等错误不是文件已被删除；只有路径不存在才报 missing。
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return { kind: "missing", path: target };
+      throw error;
+    }
+  }
+  const handleArchiveStat = jsonRoute(async body => {
+    const { paths } = body;
+    if (paths === undefined) return statArchivePath(body.path);
+    if (!Array.isArray(paths) || paths.length > 16) throw Error("每批文件路径须为数组，至多 16 件");
+    // 按传入次序回报。留一点时间给过桥：到点只把仍未回的留空，不赔上别件已有的结果。
+    const entries = paths.map(() => null);
+    let timer;
+    try {
+      await Promise.race([
+        Promise.all(
+          paths.map(async (item, i) => {
+            entries[i] = await statArchivePath(item).catch(error => ({ kind: "unreadable", error: failed(error) }));
+          })
+        ),
+        new Promise(resolve => {
+          timer = setTimeout(resolve, 7000);
+        })
+      ]);
+      return { entries: entries.slice() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }, failed);
   // 清草稿：给了 id 只清那段对话的，否则整个 .草稿 目录
   const handleArchiveClean = jsonRoute(async body => {
     const root = await archiveRoot(body.root),
-      id = String(body.id || "").replace(/[^A-Za-z0-9_-]/g, "");
+      id = body.id === undefined ? "" : body.id;
+    if (typeof id !== "string" || (id !== "" && !/^[A-Za-z0-9_-]+$/.test(id))) throw Error("无效的草稿编号");
     const target = id ? path.join(root, SCRATCH_DIR, id) : path.join(root, SCRATCH_DIR);
-    await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 2 }).catch(error => {
-      throw Error(describeFsError(error, SCRATCH_DIR));
+    // 根或草稿目录尚不存在时仍是无害的清理；不应为了检查而建目录。
+    const scratch = path.join(root, SCRATCH_DIR);
+    // 整体清理不是删对话：长活可能还在用中间文件，复用租约及后台指令的运行状态。
+    if (!id && scratchBusy()) throw Error("有对话或后台指令正在运行，暂不能清理全部草稿");
+    const stat = await fs.promises.lstat(scratch).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
     });
+    if (stat) {
+      // 草稿根不得借链接指向别处（即使仍在卷宗内，也不能当作草稿递归删）。
+      if (stat.isSymbolicLink()) throw Error("草稿目录不能是链接");
+      await assertNoEscapingLink(root, target);
+    }
+    if (!id) {
+      // 摘下之前再核一次忙态：检查到这里之间让出过事件循环的话，新开工的对话可能刚建起草稿根。
+      if (stat && scratchBusy()) throw Error("有对话或后台指令正在运行，暂不能清理全部草稿");
+      if (stat) {
+        // 检查与摘下目录之间不让出事件循环。新开工可建立新的草稿根，递归删除只碰摘下的旧目录。
+        const detached = path.join(root, `.yan-scratch-${uniqueStamp()}.tmp`);
+        try {
+          fs.renameSync(target, detached);
+        } catch (error) {
+          throw Error(describeFsError(error, SCRATCH_DIR));
+        }
+        await fs.promises.rm(detached, { recursive: true, force: true, maxRetries: 2 }).catch(error => {
+          throw Error(describeFsError(error, detached));
+        });
+      }
+      // 清掉先前半途失败留下的临时卸下目录，免得越攒越多且界面不可见。
+      // 放在摘下旧草稿之后：这一段可能读一阵、退避重试，夹在忙态检查与 rename 之间会放大误删新草稿的窗口。
+      const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries)
+        if (/^\.yan-scratch-.*\.tmp$/.test(entry.name) && entry.isDirectory()) {
+          const orphan = path.join(root, entry.name);
+          await fs.promises.rm(orphan, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+        }
+    } else if (stat)
+      await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 2 }).catch(error => {
+        throw Error(describeFsError(error, SCRATCH_DIR));
+      });
     return { cleaned: id || SCRATCH_DIR };
   }, failed);
   // 落在卷宗里的哪一层：dir 为空即根；给了就须在目录之内，不经链接出界
@@ -193,13 +335,13 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
     if (!stat) throw Error(`卷宗里没有这一项：${raw}`);
     return { target, stat };
   }
-  // 名字只取一段：斜杠与 Windows 不认的字符去掉；首尾的点与空格也去掉（点起头的卷宗页不列，建了也看不见）
-  function cleanName(raw) {
+  // 名字只取一段：斜杠与 Windows 不认的字符去掉；卷宗默认去掉首尾的点与空格（点起头的卷宗页不列），工作区改名/建夹许留开头的点（如 .gitignore）
+  function cleanName(raw, allowDot = false) {
     const name = String(raw || "")
       .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "")
       .trim()
-      .replace(/^[. ]+|[. ]+$/g, "");
-    if (!name) throw Error("名字无效");
+      .replace(allowDot ? /^[ ]+|[ ]+$/g : /^[. ]+|[. ]+$/g, "");
+    if (!name || name === "." || name === "..") throw Error("名字无效");
     return name;
   }
   // 挪与改名是一回事：path 挪进 dir 那一层（缺省即原层），name 给了就换名。文件与夹一样挪。
@@ -210,7 +352,7 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
     const dir = body.dir === undefined ? path.dirname(from) : await archiveDirOf(root, body.dir);
     if (stat.isDirectory() && pathIsInside(from, dir)) throw Error("夹不能挪进它自己里头");
     const renaming = body.name !== undefined,
-      name = renaming ? cleanName(body.name) : path.basename(from);
+      name = renaming ? cleanName(body.name, body.workspace === true) : path.basename(from);
     const wanted = path.join(dir, name);
     if (wanted === from) return describeItem(root, from);
     // 只在 Windows 走仅改大小写的特例；其他平台仍走一般同名检查。
@@ -238,25 +380,28 @@ module.exports = function createArchive({ archiveHome, playable, lockFile = crea
     });
     return { removed: relPath(root, target) };
   }, failed);
-  // 新建夹：落在 dir 那一层；同名已有就给所选名字加序号
+  // 新建夹：落在 dir 那一层；同名已有就给所选名字加序号（exact 时遇同名直接报错）
   const handleArchiveMkdir = jsonRoute(async body => {
     const root = await archiveRoot(body.root, { create: true }),
-      target = await placeFree(await archiveDirOf(root, body.dir), cleanName(body.name || "新建夹"), to => fs.promises.mkdir(to)).catch(
-        error => {
-          throw Error(describeFsError(error, String(body.name || "")));
-        }
-      );
+      name = cleanName(body.name || "新建夹", body.workspace === true),
+      exact = body.exact === true,
+      target = await placeFree(await archiveDirOf(root, body.dir), name, to => fs.promises.mkdir(to), exact).catch(error => {
+        if (exact && error.code === "EEXIST") throw Error(`这一层已有「${name}」`);
+        throw Error(describeFsError(error, String(body.name || "")));
+      });
     return describeItem(root, target);
   }, failed);
-  // 以本机程序打开：预览认不得的、或只看得到结构的，交给系统的默认程序看原样
+  // 以本机程序打开（或在文件管理器中显出）：预览认不得的、或只看得到结构的，交给系统的默认程序看原样
   const handleArchiveOpen = jsonRoute(async body => {
     const file = resolveFile(body.file);
     if (!(await fs.promises.stat(file).catch(() => null))) throw Error(`没有这一件：${file}`);
-    openWithSystem(file);
+    if (body.reveal) reveal(file);
+    else openWithSystem(file);
     return { opened: file };
   }, failed);
   return {
     "POST /api/archive/list": handleArchiveList,
+    "POST /api/archive/stat": handleArchiveStat,
     "POST /api/archive/open": handleArchiveOpen,
     "POST /api/archive/put": handleArchivePut,
     "POST /api/archive/move": handleArchiveMove,

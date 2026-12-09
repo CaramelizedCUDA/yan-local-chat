@@ -11,8 +11,10 @@
  * @property {number} size
  * @property {number} [modifiedAt]
  * @property {boolean} [extracted] 文档已在本机抽出正文
+ * @property {boolean} [modelImage] 原图需要在送给模型时适配格式或尺寸
  * @property {number} [tokens] 入库时估的字数（文本或抽出的正文）
- * @property {string} [data] 原件：文本本身，或 data: URL
+ * @property {string} [data] 模型可读正文，或原件的 data: URL
+ * @property {string} [rawData] 非 UTF-8 文本的原字节（data: URL，整份读取、暂存及备份时带）
  * @property {string} [extractedText]
  * @property {string} [extractionError]
  * @property {string} [savedAt] 收入浏览器内卷宗的时间
@@ -80,8 +82,8 @@
  * @property {string[] | boolean} [granted] 批过了哪几条守的关口（旧存盘是 true）：这件工具自己不再另问，审查也知道那几条守这一步已照过
  * @property {{ ok: boolean, why: string, kind?: string }} [reviewed] 审而后行里交专司的审查模型判过：准了照做（指令带 reviewed 交桥接），驳了即不做；kind 是外发的种类（git-push、mcp:服务:工具…），同类再做时审查据此从严（见 03-review.js 的 reviewCase）
  * @property {boolean} [background] 后台指令
- * @property {{ id: string, key?: string, state: "running"|"done"|"stopped"|"lost"|"evicted", started?: number }} [bg] 后台指令的编号和状态：running 时页面在等；started 是起跑时刻，供书眉的漏计时。尚未报过、未主动停止且仍有结果的指令结束后才递回报；lost 是桥接已失去这条指令，evicted 是结果未能留住（见 15-tools/20-command.js 的 watchBackground）
- * @property {{ id: string, due: number, every?: number, state: "waiting"|"done"|"stopped", created?: number }} [timer] 等时刻的候（set_timer）：桥接那头的编号、几时叫（every：此后隔多久再叫）；waiting 时书眉的漏列着它
+ * @property {{ id: string, key?: string, state: "running"|"done"|"stopped"|"lost"|"evicted", started?: number, report?: { text: string, relay: any } }} [bg] 后台指令的编号和状态：running 时页面在等；started 是起跑时刻，供书眉的漏计时。report 是结束回报的可恢复副本（连投递号），先落盘再寄，刷新后续递。尚未报过、未主动停止且仍有结果的指令结束后才递回报；lost 是桥接已失去这条指令，evicted 是结果未能留住（见 15-tools/20-command.js 的 watchBackground）
+ * @property {{ id: string, due: number, every?: number, state: "waiting"|"done"|"stopped"|"missing", created?: number }} [timer] 等时刻的候（set_timer）：桥接那头的编号、几时叫（every：此后隔多久再叫）；waiting 时书眉的漏列着它；missing 是备份带回来、桥接那头没有的约（未恢复）
  * @property {{ old: string, new: string } | { hunks: DiffHunk[], old: string }} [diff] 覆盖写：旧格式是前后两段；新格式只存旧侧的行与各块两侧的行号，新侧按号从这一步的参数里取（见 22-changes.js 的 hunksText）
  * @property {string} [written] write_file 写下的内容：早先的步骤记整份（过长只留开头），现在不另存——整份就在这一步的参数里
  * @property {string} [previous] write_file 覆盖掉的原文：早先的步骤才记（过长只留开头），现在换成 diff 的旧侧摘录
@@ -90,6 +92,8 @@
  * @property {number} [rat] 调用发起时思绪的长度
  * @property {string} [scope] 帮手的步骤记它所属的帮手 id
  * @property {string} [sig] 读、写、改之后这件文件的指纹（再写再改时比对，见 seenSig）
+ * @property {{ start: number, end: number, total: number }} [readRange] 未截断的读取范围（同指纹拼成全文）
+ * @property {boolean} [completeFile] 精确编辑前已看过全文且改时无漂移
  * @property {string} [drifted] 改时发现读后已被谁改过：这一处照原文改了，别处没看过，整份覆盖前须重读
  * @property {string} [root] 读、写、改文件时落在哪个目录（换了目录，先前读过的不算数）
  * @property {Attachment[]} [attachments] 补言（user_note）随带的附件
@@ -115,7 +119,7 @@
  * @property {{ steps?: number, from?: number, to?: number, head?: boolean }} [fold] 撮要：并了几步、撮前撮后各几字；head 是压的这一问之前的前文（笔记在 note）
  */
 /**
- * 回来的是谁（细线、行迹里的「回报」一步、导出都照它画，见 relayLabel）：帮手（不带 kind）、后台指令结束（bg）、时刻到（timer）、信箱来信（mail）
+ * 回来的是谁（细线、行迹里的「回报」一步照它画，见 relayLabel；导出、翻旧谈与撮要只分类别，见 relayClassText）：帮手（不带 kind）、后台指令结束（bg）、时刻到（timer）、信箱来信（mail）
  * @typedef {Object} Relay
  * @property {string} [step] 点它回到哪一步（帮手那一趟、挂候的那一步）；信箱来信不挂在哪一步上，没有
  * @property {string} title 帮手名、后台编号、候的那句话、寄信人的名
@@ -125,12 +129,13 @@
  * @property {string} [gist] 后台指令起时那句白话
  * @property {boolean} [lost] 后台指令随桥接重启而止（旧记录：现已不为它叫醒）
  * @property {number} [late] 时刻到时迟了多久（桥接那时没开）
+ * @property {string} [delivery] 候的本次投递号，周期的每一次不同，用于落盘确认与重投去重
  */
 /**
  * @typedef {Object} Message
  * @property {string} id
  * @property {"user"|"assistant"|"context"} role context 是上下文分隔：带 summary 的是压缩，不带的是旧版硬切
- * @property {Relay[]} [relay] 帮手的回报（或候到了：后台指令结束、时刻到）另起的一问：谁回来了（内容是回报原文，只送给模型）
+ * @property {Relay[]} [relay] 帮手的回报（或候到了：后台指令结束、时刻到）另起的一问：谁回来了。内容（content）是回报原文，送给模型，导出、翻旧谈与撮要也照录
  * @property {string} content
  * @property {string} timestamp
  * @property {ReplyStatus} [status]
@@ -153,6 +158,7 @@
  * @property {Deliverable[]} [deliverables] 这一答交给人看的成品（答复里链到的本机文件，见 replyDeliverables）
  * @property {boolean} [toolsOpen]
  * @property {boolean} [toolsTouched]
+ * @property {boolean} [firstThoughtOpen] 首段思绪的手动开合（进了行迹仍是同一段）
  * @property {boolean} [reasoningOpen]
  * @property {boolean} [reasoningTouched]
  * @property {string} [summary] 压缩分隔上的摘要
@@ -160,7 +166,7 @@
  * @property {boolean} [compacting]
  * @property {{ key: string, files?: { id: string, size: number }[], reasoningOnly?: boolean }} [cold] 收了尾，思绪与帮手的经过另存在对话目录的 行迹/ 里；files 是挪走的附件，reasoningOnly 表明无步骤、只另存了思绪
  * @property {{ root: string, at: string, files: number }} [checkpoint] 这一答头一回动手改文件前记下的目录（见 14-chat-engine/80-checkpoint.js）
- * @property {{ at: string, restored: number, removed: number }[]} [rewound] 人把目录退回到这一答开工前的几回
+ * @property {{ at: string, restored: number, removed: number, failed?: number }[]} [rewound] 人把目录退回到这一答开工前的几回
  * @property {string} [mailId] 信箱来信的编号：同一封不重复入册（见 70-mail.js 的磁盘信箱）
  * @property {string} [mailKind] 来信的类：progress 是进展留影——只作影子入册，断线恢复时不当正经输入（见 70-mail.js）
  * @property {string[]} [mailIds] 几封信并成一问时记全编号（见 10-send.js 收尾的补言并问）
@@ -234,6 +240,7 @@
  * @property {"light"|"dark"|"system"} theme
  * @property {"zh"|"en"} [language] 界面语言；没选过的随浏览器
  * @property {"on"|"off"|"system"} inkMotion
+ * @property {boolean} compactTrail 默认收起思绪与各步骤输出，不改变整段行迹的开合
  * @property {"sans"|"serif"|"mixed"|"kai"|"fangsong"} font
  * @property {string} accent
  * @property {string} activeProfileId 默认模型：新对话起手用它；只在设置里「设为默认」时改，打开旧对话、在菜单里换模型都不动它
@@ -256,9 +263,6 @@
  * @property {{ enabled?: boolean, browser?: "msedge"|"chrome"|"chromium" }} [stage] 游目自己的浏览器（设置 → 游目）：开没开、用哪个；家当都在存储根/游目
  * @property {boolean} [stageFit] 游目「适应页面」：执事定死的视口等它歇手后放开（默认开）
  * @property {"bing"|"baidu"|"google"} [stageSearch] 游目地址栏里输的不像网址时交给哪家搜（默认必应）
- * @property {boolean} archiveRead
- * @property {number} toolRounds
- * @property {number} subRounds
  * @property {"chat"|"library"|"groups"} [lastView] 上次停在哪一页，刷新后回到原处
  * @property {string} [lastConversationId]
  * @property {{ packs: string[], pip: string, npm: string }} env 沙箱环境：选了哪几组工具、另装的包（下载源不让人选，桥接准备时自己比，见 server/mirror.js）
@@ -287,21 +291,8 @@ function prompt(path, vars = {}) {
 function fillTemplate(text, vars = {}) {
   return (Array.isArray(text) ? text.join("\n") : String(text)).replace(/\{\{(\w+)\}\}/g, (_, key) => String(vars[key] ?? "")).trim();
 }
-const APP_VERSION = "1.4.4"; // 与 package.json 同步；以桥接返回的为准
+const APP_VERSION = "1.4.18"; // 与 package.json 同步；以桥接返回的为准
 const FOLLOW_THRESHOLD = 80;
-// 一次回答里最多几轮工具调用（帮手另计），超过后收回工具、请模型直接收尾；按轮计，同一轮并发的几次调用只算一轮。
-// 默认值在这里，实际值在「设置 → 工具」里可改，留空（记作 0）即不限
-const DEFAULT_TOOL_ROUNDS = 80,
-  DEFAULT_SUB_ROUNDS = 40;
-function roundLimit(key, fallback) {
-  const raw = store?.settings?.[key];
-  if (raw === 0) return Infinity;
-  const value = Math.floor(Number(raw));
-  return value >= 1 ? value : fallback;
-}
-const roundLimitText = limit => (Number.isFinite(limit) ? String(limit) : "");
-const toolRoundLimit = () => roundLimit("toolRounds", DEFAULT_TOOL_ROUNDS),
-  subRoundLimit = () => roundLimit("subRounds", DEFAULT_SUB_ROUNDS);
 const $ = selector => document.querySelector(selector);
 const uid = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const now = () => new Date().toISOString();
@@ -311,8 +302,11 @@ let view = "chat";
 let editingMessageId = null;
 // 改问时去掉的附件（id）：保存后新问不带它们，旧版本里原样留着
 let editingDropped = new Set();
-let renamingId = null,
-  renamingDirty = false,
+// 侧栏里正在改名的那一段：对话是 chat:对话 id，「集」组是 group:组 id，目录组是目录（同 collapsedRepos 的键）
+/** @type {string|null} */
+let renamingKey = null,
+  // 改过字没有：没改过时重画照新标题填，别拿旧框里的字把刚拟好的题盖回去
+  renamingTyped = false,
   renderingHistory = false;
 let historyQuery = "";
 /** @type {Attachment[]} 案上待发的附件 */

@@ -12,13 +12,13 @@ const { OUTBOUND_MARK, readLimitedBytes, ERROR_BODY_LIMIT } = require("../web.js
 const fs = require("node:fs");
 const path = require("node:path");
 
-const STDERR_KEEP = 4000;
+const STDERR_KEEP = 4000,
+  CONTROL_POST_MS = 5000;
 // 出站请求一律带上「这是言自己转出去的」标记，桥接见到它就 403（见 server.js）。
 // MCP 服务是外来的：它能把回应 307 到 127.0.0.1 的受信接口，Node 的 fetch 默认会跟着跳、
 // 保留方法与正文，而这样发过去的请求没有 Origin、没有 Sec-Fetch-Site，桥接自己分不出来——
 // 标记是唯一挡得住的一道（模型上游经 server/model/upstream.js，带的是同一个）。
 const OUTBOUND = { [OUTBOUND_MARK]: "1" };
-
 class StdioTransport {
   constructor({ command, args = [], cwd, env = {} }, toolEnv = base => base) {
     this.toolEnv = toolEnv;
@@ -83,6 +83,14 @@ class StdioTransport {
       buffer = buffer.slice(start);
     });
     this.child.stderr.on("data", chunk => this.note(chunk));
+    const inputLost = error => {
+      if (broken) return;
+      broken = true;
+      this.onclose(error);
+      killTree(this.child, "SIGTERM");
+    };
+    this.child.stdin.on("error", inputLost);
+    this.child.stdin.once("close", () => inputLost(Error("MCP 标准输入已关闭")));
     return new Promise((resolve, reject) => {
       this.child.once("spawn", resolve);
       this.child.once("error", error => {
@@ -101,7 +109,15 @@ class StdioTransport {
     return lines ? `\n${lines}` : "";
   }
   async send(message) {
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    const input = this.child?.stdin;
+    if (!input || input.destroyed || input.writableEnded) throw Error("MCP 标准输入已关闭");
+    const line = `${JSON.stringify(message)}\n`;
+    if (input.writableLength && input.writableLength + Buffer.byteLength(line) > MESSAGE_LIMIT) {
+      throw Error("MCP 标准输入待发送消息过多");
+    }
+    await new Promise((resolve, reject) => {
+      input.write(line, error => (error ? reject(error) : resolve(undefined)));
+    });
   }
   close() {
     const child = this.child;
@@ -239,11 +255,18 @@ class HttpTransport {
   async send(message) {
     const abort = new AbortController();
     this.aborts.add(abort);
+    // 通知与服务端请求的回复不在客户端 pending 里：传输自己限时（初始化已有握手时限）。
+    const timer =
+      !message.method || (message.id === undefined && message.method !== "notifications/initialized")
+        ? setTimeout(() => abort.abort(), CONTROL_POST_MS)
+        : null;
+    timer?.unref?.();
     const release = () => {
+      if (timer) clearTimeout(timer);
       this.aborts.delete(abort);
       if (message.id !== undefined && this.reads.get(message.id) === abort) this.reads.delete(message.id);
     };
-    if (message.id !== undefined) this.reads.set(message.id, abort);
+    if (message.method && message.id !== undefined) this.reads.set(message.id, abort);
     // 回复走事件流时 send 先返回、流还在读：这次请求的掐断开关要留到流读完，close() 才掐得到它
     let streaming = false;
     try {
@@ -264,7 +287,7 @@ class HttpTransport {
       }
       if (!response.ok) throw Object.assign(await httpError(response), { status: response.status });
       // 202 就是「收下了」：有正文也不用
-      if (response.status === 202) {
+      if (response.status === 202 || message.method === "notifications/cancelled") {
         await response.body?.cancel().catch(() => {});
         return;
       }
@@ -278,7 +301,7 @@ class HttpTransport {
         })
           .catch(error => {
             // 自己 close() 掐的不算；流半路断了，告诉等这条回复的那一问，别让它干等到超时（已经回过的，上层认不出这个 id，自然不理）
-            if (!abort.signal.aborted && message.id !== undefined)
+            if (!abort.signal.aborted && message.method && message.id !== undefined)
               this.onmessage({ jsonrpc: "2.0", id: message.id, error: { message: `事件流中断：${error?.message || error}` } });
           })
           .finally(release);
@@ -307,7 +330,14 @@ class HttpTransport {
   close() {
     for (const abort of this.aborts) abort.abort();
     this.reads.clear();
-    if (this.session) void fetch(this.url, { method: "DELETE", headers: this.headersFor(), redirect: "error" }).catch(() => {});
+    if (!this.session) return;
+    const headers = this.headersFor();
+    // 关闭可能由配置变更、断线清理和进程退出重复触发；同一会话只发一次 DELETE。
+    this.session = "";
+    // 远端不回音也不能为已废弃的会话永久保留连接；回执的正文不使用，立即取消。
+    void fetch(this.url, { method: "DELETE", headers, redirect: "error", signal: AbortSignal.timeout(CONTROL_POST_MS) })
+      .then(response => response.body?.cancel())
+      .catch(() => {});
   }
 }
 
@@ -320,18 +350,27 @@ class SseTransport {
     this.onmessage = () => {};
     /** @type {(error: Error) => void} */
     this.onclose = () => {};
-    this.abort = new AbortController();
+    this.connectionAbort = new AbortController();
+    this.posts = new Set();
+    this.reads = new Map();
   }
   async start() {
     const response = await fetch(this.url, {
       headers: { Accept: "text/event-stream", ...this.headers, ...OUTBOUND },
-      signal: this.abort.signal,
+      signal: this.connectionAbort.signal,
       redirect: "error"
     });
     if (!response.ok) throw await httpError(response);
     // 第一条 endpoint 事件告诉往哪里投递，此后的 message 事件都是回来的消息
     await new Promise((resolve, reject) => {
-      readEvents(response, (event, data) => {
+      const disconnected = error => {
+        reject(error); // 若还没收到 endpoint，握手也应立即失败。
+        if (this.connectionAbort.signal.aborted) return;
+        // GET 一断，这条会话的投递都不再等：无编号的通知不在上层 pending 里。
+        this.close(error);
+        this.onclose(error);
+      };
+      void readEvents(response, (event, data) => {
         if (event === "endpoint") {
           // 远端 MCP 不得借 endpoint 通知将用户的自定义头（凭据）送到另一来源。
           const endpoint = new URL(data, this.url);
@@ -339,27 +378,46 @@ class SseTransport {
           this.endpoint = endpoint.href;
           resolve();
         } else if (event === "message") this.onmessage(JSON.parse(data));
-      })
-        .then(() => this.onclose(Error("事件流已断开")))
-        .catch(error => {
-          reject(error);
-          this.onclose(error);
-        });
+      }).then(() => disconnected(Error("事件流已断开")), disconnected);
     });
   }
   async send(message) {
-    const response = await fetch(this.endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...this.headers, ...OUTBOUND },
-      body: JSON.stringify(message),
-      redirect: "error"
-    });
-    if (!response.ok) throw await httpError(response);
-    // 旧式 SSE 的投递回执不采用正文（通行是 202 空体）：有也不读，当场取消
-    await response.body?.cancel().catch(() => {});
+    this.connectionAbort.signal.throwIfAborted();
+    const abort = new AbortController();
+    this.posts.add(abort);
+    const timer =
+      !message.method || (message.id === undefined && message.method !== "notifications/initialized")
+        ? setTimeout(() => abort.abort(), CONTROL_POST_MS)
+        : null;
+    timer?.unref?.();
+    if (message.method && message.id !== undefined) this.reads.set(message.id, abort);
+    try {
+      const response = await fetch(this.endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...this.headers, ...OUTBOUND },
+        body: JSON.stringify(message),
+        signal: abort.signal,
+        redirect: "error"
+      });
+      if (!response.ok) throw await httpError(response);
+      // 旧式 SSE 的投递回执不采用正文（通行是 202 空体）：有也不读，当场取消
+      await response.body?.cancel().catch(() => {});
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.posts.delete(abort);
+      if (this.reads.get(message.id) === abort) this.reads.delete(message.id);
+    }
   }
-  close() {
-    this.abort.abort();
+  abort(id) {
+    this.reads.get(id)?.abort();
+  }
+  /** @param {Error} [error] */
+  close(error) {
+    if (this.connectionAbort.signal.aborted) return;
+    this.connectionAbort.abort(error);
+    for (const abort of this.posts) abort.abort(error);
+    this.posts.clear();
+    this.reads.clear();
   }
 }
 

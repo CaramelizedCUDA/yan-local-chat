@@ -33,6 +33,8 @@ let calls = 0,
   reviewAsks = [],
   // 生图接口收到的每一问（GET /image-asks 取走并清空）
   imageAsks = [],
+  workRefreshWaiters = new Set(),
+  helperScrollStreams = new Map(),
   flaky503 = 0,
   titleFailed = false,
   slowTitleFailed = false;
@@ -197,6 +199,21 @@ http
       res.writeHead(200, { "Content-Type": "text/plain" });
       return res.end(String(calls));
     }
+    if (req.url.startsWith("/helper-scroll-grow?")) {
+      const params = new URL(req.url, "http://127.0.0.1").searchParams,
+        stream = helperScrollStreams.get(params.get("helper"));
+      if (!stream) return res.writeHead(409).end();
+      return res.end(stream(Number(params.get("lines"))));
+    }
+    if (req.url.endsWith("/work-refresh-release") && req.method === "GET") {
+      if (!workRefreshWaiters.size) {
+        res.writeHead(409);
+        return res.end();
+      }
+      for (const release of workRefreshWaiters) release();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: true }));
+    }
     let body = "";
     req.on("data", c => (body += c));
     req.on("end", () => {
@@ -223,7 +240,11 @@ http
         const text = String(lastUser),
           quick = text.endsWith("只答一个字：准，或疑。");
         reviewAsks.push({ quick, tool: text.match(/［将要做的］\n(\w+)/)?.[1] || "" });
-        const answer = /Set-Alias|\balias\s+\w+=/.test(text) ? "准" : quick ? "疑" : "驳，用户没让把这串参数发出去";
+        const answer = /Set-Alias|\balias\s+\w+=|REVIEW-OUTSIDE-(?:ok|folder)/.test(text)
+          ? "准"
+          : quick
+            ? "疑"
+            : "驳，用户没让把这串参数发出去";
         return sse(res, [delta({ content: answer }), delta({}, { usage: { total_tokens: 3 } })]);
       }
       // IMAGE-FOUR：一轮画四幅（并行），正文前两幅同段换行、后两幅另起一段，再接一句话
@@ -285,6 +306,31 @@ http
             delta({}, { usage: { total_tokens: 5 } })
           ]);
         }
+      }
+      // REVIEW-OUTSIDE：目录外只读、拷入、经指令与文件工具往外写，各走一遍
+      if (typeof lastUser === "string" && /REVIEW-OUTSIDE-\w+/.test(lastUser)) {
+        const [, mode, root] = /REVIEW-OUTSIDE-(\w+) ([^\r\n]+)/.exec(lastUser);
+        const win = process.platform === "win32",
+          outside = name => `'${path.join(root, name).replaceAll("'", win ? "''" : "'\\''")}'`,
+          input = outside("input.txt"),
+          dest = outside(`${mode}-cmd.txt`),
+          calls = [
+            ["run_command", { command: win ? `Get-Content -LiteralPath ${input}` : `cat ${input}` }],
+            ["run_command", { command: win ? `Copy-Item -LiteralPath ${input} copy-${mode}.txt` : `cp ${input} copy-${mode}.txt` }],
+            ["run_command", { command: win ? `Set-Content -LiteralPath ${dest} ok` : `echo ok > ${dest}` }],
+            ["write_file", { path: path.join(root, `${mode}-file.txt`), content: "outside" }],
+            ["download_file", { url: "http://127.0.0.1:8798/calls", path: path.join(root, `${mode}-download.txt`) }]
+          ];
+        if (toolResults.length < calls.length) {
+          const index = toolResults.length,
+            [name, args] = calls[index];
+          return sse(res, [
+            delta({
+              tool_calls: [{ index: 0, id: `call_outside_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } }]
+            })
+          ]);
+        }
+        return sse(res, [delta({ content: "目录外操作测试结束。" })]);
       }
       // REVIEW-HARD：审查也不放行的一条（藏字），收尾把结果报回去
       if (typeof lastUser === "string" && lastUser.includes("REVIEW-HARD")) {
@@ -771,6 +817,38 @@ http
           delta({}, { usage: { total_tokens: 5 } })
         ]);
       }
+      // HELPERSCROLL：正文先写一截，再按用例的节拍续写。让 CDP 滚轮逐次与生产代码的 350ms 绘制相遇。
+      const scrollHelper = /^HELPER-SCROLL-([AB])$/.exec(String(lastUser))?.[1];
+      if (scrollHelper) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const write = content => res.write(`data: ${JSON.stringify(delta({ content }))}\n\n`);
+        write(scrollHelper === "A" ? "甲起笔。\n\n" + "这段写在帮手的纸上。\n\n".repeat(55) : "乙起笔。\n\n");
+        let serial = 0;
+        const grow = lines => {
+          const marker = `续写${scrollHelper}-${++serial}。`;
+          write(`\n\n${"这段是新写的。\n\n".repeat(lines)}${marker}\n\n`);
+          return marker;
+        };
+        helperScrollStreams.set(scrollHelper, grow);
+        res.once("close", () => {
+          if (helperScrollStreams.get(scrollHelper) === grow) helperScrollStreams.delete(scrollHelper);
+        });
+        return;
+      }
+      if (firstUser.includes("HELPERSCROLL")) {
+        if (firstTurn && !toolResults.length)
+          return sse(res, [
+            delta({
+              tool_calls: ["A", "B"].map((key, i) => ({
+                index: i,
+                id: `call_helper_scroll_${key}`,
+                type: "function",
+                function: { name: "delegate", arguments: JSON.stringify({ title: i ? "乙" : "甲", task: `HELPER-SCROLL-${key}` }) }
+              }))
+            })
+          ]);
+        return sse(res, [delta({ content: "等回报。" })]);
+      }
       // SLOWLONG：更慢的帮手，约 12 秒说完再回报（给呼吸、切换对话这类要在帮手做着时看的用例）
       if (typeof lastUser === "string" && lastUser.includes("SLOWLONG"))
         return sse(
@@ -884,6 +962,29 @@ http
           ]);
         return sse(res, [
           delta({ content: `约好了。｜${String(toolResults.at(-1)?.content || "").slice(0, 80)}` }),
+          delta({}, { usage: { total_tokens: 5 } })
+        ]);
+      }
+      // TIMERDROP / TIMERHANG：设约的回执被页面丢掉（桥接已经记下这一约）：这一步该失败，桥接那头也得跟着撤，别留下撤不掉的孤约。
+      // 两词的分别见 test/timer-set-fail.mjs：补的那句撤约送得回去 / 桥接收下却一直不回话
+      const timerDrop = firstUser.match(/TIMERDROP|TIMERHANG/)?.[0];
+      if (timerDrop) {
+        if (firstTurn && !toolResults.length)
+          return sse(res, [
+            delta({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_td0",
+                  type: "function",
+                  function: { name: "set_timer", arguments: JSON.stringify({ after: 600, every: 60, note: "丢掉回执" }) }
+                }
+              ]
+            }),
+            delta({}, { usage: { total_tokens: 5 } })
+          ]);
+        return sse(res, [
+          delta({ content: `${timerDrop} 没约上｜${String(toolResults.at(-1)?.content || "").slice(0, 120)}` }),
           delta({}, { usage: { total_tokens: 5 } })
         ]);
       }
@@ -2030,6 +2131,33 @@ http
           delta({}, { usage: { total_tokens: 5 } })
         ]);
       }
+      if (msgs.findLast(m => m.role === "user" && typeof m.content === "string")?.content.includes("THOUGHTHANDOFF")) {
+        const n = toolResults.length,
+          call = delta({
+            tool_calls: [
+              {
+                index: 0,
+                id: `thought_${n}`,
+                type: "function",
+                function: n === 0 ? { name: "mcp__cam__snap", arguments: '{"n":1}' } : { name: "run_js", arguments: '{"code":"return 1"}' }
+              }
+            ]
+          });
+        // 首轮留出手动展开的窗口；次轮先接着想，再开口分出另一组。
+        if (n === 0) return sse(res, [delta({ reasoning_content: "先想一想。" }), delta({ reasoning_content: "还没想完。" }), call], 800);
+        if (n === 1)
+          return sse(
+            res,
+            [
+              delta({ reasoning_content: "接着原来的思路。" }),
+              delta({ content: "现在说话。" }),
+              delta({ reasoning_content: "另一段思绪。" }),
+              call
+            ],
+            950
+          );
+        return sse(res, [delta({ reasoning_content: "末轮另外想。" }), delta({ content: "想完了。" })], 450);
+      }
       // LONGTHINK：一长串思绪慢慢写（思绪框装不下、自己会滚），随后一句很短的正文就收尾
       if (typeof lastUser === "string" && lastUser.includes("LONGTHINK"))
         return sse(
@@ -2052,6 +2180,27 @@ http
         if (n === 1) return sse(res, call("write_file", { path: "src/c.js", content: "草稿\n草稿\n" }));
         if (n === 2) return sse(res, call("write_file", { path: "src/c.js", content: "定稿一\n定稿二\n定稿三\n" }));
         return sse(res, [delta({ content: "写好了。" }), delta({}, { usage: { total_tokens: 5 } })]);
+      }
+      if (typeof lastUser === "string" && lastUser.includes("WORK_DIFF_REFRESH")) {
+        const n = toolResults.length,
+          call = (name, args) => [
+            delta({
+              tool_calls: [{ index: 0, id: `call_wr_${n}`, type: "function", function: { name, arguments: JSON.stringify(args) } }]
+            }),
+            delta({}, { usage: { total_tokens: 5 } })
+          ];
+        if (n === 0) return sse(res, call("read_file", { path: "b.md" }));
+        if (n === 1) return sse(res, call("write_file", { path: "b.md", content: "# B1\n" }));
+        if (n === 2) {
+          const sendNext = () => {
+            workRefreshWaiters.delete(sendNext);
+            sse(res, call("edit_file", { path: "b.md", old: "# B1", new: "# B2" }));
+          };
+          workRefreshWaiters.add(sendNext);
+          res.once("close", () => workRefreshWaiters.delete(sendNext));
+          return;
+        }
+        return sse(res, [delta({ content: "WORK_DIFF_REFRESH done" }), delta({}, { usage: { total_tokens: 5 } })]);
       }
       if (typeof lastUser === "string" && lastUser.includes("EDIT")) {
         const n = toolResults.length,
@@ -2096,10 +2245,10 @@ http
           return say(
             `OFF|body:${sys.includes("你跨对话的记忆") ? "yes" : "no"}|memtools:${names.filter(x => ["remember", "recall", "forget"].includes(x)).length}|talks:${names.filter(x => ["search_conversations", "read_conversation"].includes(x)).length}`
           );
-        if (n === 0) return sse(res, call("remember", { category: "偏好", text: "用户偏好中文交流\n用户偏好 PowerShell" }));
-        if (n === 1) return sse(res, call("remember", { category: "杂记", text: "临时一条" }));
+        if (n === 0) return sse(res, call("remember", { category: "偏好", text: "【交流】用户偏好中文交流\n用户偏好 PowerShell" }));
+        if (n === 1) return sse(res, call("remember", { category: "杂记", text: "【临时】临时一条" }));
         if (n === 2) return sse(res, call("remember", { category: "杂记", text: "" }));
-        if (n === 3) return sse(res, call("remember", { category: "工作", text: "用户在做言的记忆模块" }));
+        if (n === 3) return sse(res, call("remember", { category: "工作", text: "【项目】用户在做言的记忆模块" }));
         if (n === 4) return sse(res, call("search_conversations", { query: "术语" }));
         if (n === 5) {
           const id = result(4).match(/\[([0-9a-f-]{20,})\]/)?.[1];
@@ -2111,9 +2260,9 @@ http
           [
             "MEM",
             `body:${flag(sys.includes("你跨对话的记忆") && sys.includes("「偏好」\n用户偏好中文交流") && !sys.includes("[m"))}`,
-            `forget:${flag(names.includes("forget") || names.includes("recall"))}`,
-            `rewrote:${flag(result(0) === "已写入「偏好」\n用户偏好中文交流\n用户偏好 PowerShell")}`,
-            `added:${flag(result(1) === "已写入「杂记」\n临时一条")}`,
+            `forget:${flag(names.includes("forget"))}`,
+            `rewrote:${flag(result(0) === "已写入「偏好」\n【交流】用户偏好中文交流\n用户偏好 PowerShell")}`,
+            `added:${flag(result(1) === "已写入「杂记」\n【临时】临时一条")}`,
             `dropped:${flag(result(2) === "已删去「杂记」")}`,
             `search:${flag(result(4).includes("「旧谈一则」共 2 条"))}`,
             `read:${flag(result(5).includes("OLDSECRET"))}`,
@@ -2241,9 +2390,12 @@ http
         ]);
       }
       if (typeof lastUser === "string" && lastUser.includes("LOOP")) {
-        // 无限工具调用：每轮都再要一次 list_files
+        // 这一问自行做完十二轮，再正常收尾。
+        const lastUserIndex = msgs.findLastIndex(m => m.role === "user"),
+          turnToolResults = msgs.slice(lastUserIndex + 1).filter(m => m.role === "tool");
+        if (turnToolResults.length >= 12) return sse(res, [delta({ content: "十二轮完成" }), delta({}, { usage: { total_tokens: 5 } })]);
         return sse(res, [
-          delta({ content: `第 ${toolResults.length + 1} 轮。` }),
+          delta({ content: `第 ${turnToolResults.length + 1} 轮。` }),
           delta({ tool_calls: [{ index: 0, id: `call_${calls}`, type: "function", function: { name: "list_files", arguments: "{}" } }] }),
           delta({}, { usage: { total_tokens: 5 } })
         ]);
@@ -2347,7 +2499,7 @@ http
       const result = String(toolResults.at(-1).content);
       return sse(res, [
         delta({ content: `指令结果：${result.includes("你好，世界") ? "成功" : result.includes("没有同意") ? "被跳过" : "其他"}` }),
-        delta({ content: `｜工具数 ${payload.tools ? payload.tools.length : 0}${payload.tool_choice === "none" ? "｜禁调" : ""}` }),
+        delta({ content: `｜工具数 ${payload.tools ? payload.tools.length : 0}` }),
         delta({}, { usage: { total_tokens: 30 } })
       ]);
     });

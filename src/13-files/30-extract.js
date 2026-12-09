@@ -30,6 +30,16 @@ function decodeTextBytes(bytes) {
 // 扩展名不在表里、浏览器也没报类型的（.vue、.kt、Dockerfile、.env……）：看开头 64KB，解得通、且不像二进制的当文字。
 // 只判「没有 NUL」不够：不少二进制本来就没有 NUL，GB18030 又几乎什么字节都解得出来——解出来的字还得干净。
 // 控制字符（\t \n \r \f 与 ESC 除外）与替换字符过 2% 的算二进制；ESC 留着，带色码的日志也算文字
+// 解出来的字像不像文字：控制字符（\t \n \r \f 与 ESC 除外）与替换字符过 2% 的算二进制。
+// ESC 留着，带色码的日志也算文字；预览那边「扩展名认不出」也照这一处判（见 20-viewer 的 looksLikeText）
+function textLooksBinary(text) {
+  let bad = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0xfffd || (code < 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12 && code !== 27)) bad += 1;
+  }
+  return bad > text.length * 0.02;
+}
 async function sniffText(file) {
   const head = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
   if (head.includes(0)) return false;
@@ -40,13 +50,7 @@ async function sniffText(file) {
       text = new TextDecoder(label, { fatal: true }).decode(head, { stream: file.size > head.length });
       break;
     } catch {}
-  if (text === null) return false;
-  let bad = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 0xfffd || (code < 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12 && code !== 27)) bad += 1;
-  }
-  return bad <= text.length * 0.02;
+  return text !== null && !textLooksBinary(text);
 }
 function bytesFromDataUrl(value) {
   const encoded = String(value).slice(String(value).indexOf(",") + 1),
@@ -55,21 +59,53 @@ function bytesFromDataUrl(value) {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
-function trimExtractedText(value) {
+function trimExtractedText(value, truncated = false) {
   const text = String(value || "")
     .replace(/\0/g, "")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{4,}/g, "\n\n\n")
     .trim();
-  return text.length > MAX_EXTRACTED_CHARS
+  return text.length > MAX_EXTRACTED_CHARS || truncated
     ? t`${text.slice(0, MAX_EXTRACTED_CHARS)}\n\n[文档内容过长，已在本机截取前 ${MAX_EXTRACTED_CHARS} 个字符]`
     : text;
+}
+// 页眉与分页：抽取器写下、预览与 read_document 读回，只此一处。PDF 的页眉单独一行「第 n 页」，
+// 幻灯片写成「## 第 n 页 · 题」；英文界面里是 Page n（见 i18n/en.js 的「第 {0} 页」）
+/** @param {number} page @param {{ heading?: boolean, title?: string }} [options] */
+function pageHeading(page, { heading = false, title = "" } = {}) {
+  return `${heading ? "## " : ""}${t`第 ${page} 页`}${title ? ` · ${title}` : ""}`;
+}
+/**
+ * 幻灯片只认 `##` 页眉（可带标题），PDF 只认裸页码行，其余文档沿用裸中文页码。
+ * 页眉之前的零散文字（少见）接在第一页前，不丢。
+ * @param {string} text
+ * @param {"slide" | "pdf" | "plain"} style
+ * @returns {{ page: number, title: string, text: string }[]}
+ */
+function splitPages(text, style) {
+  const pages = [],
+    before = [],
+    slide = style === "slide";
+  let current = null;
+  // 带着行尾切分，识别 LF / CRLF 的同时保留原文换行。
+  for (const line of String(text ?? "").split(/(?<=\n)/)) {
+    const head = line.match(/^(## )?(?:第 (\d+) 页|Page (\d+))(?: · (.*))?\r?\n?$/);
+    if (head && Boolean(head[1]) === slide && (slide || head[4] === undefined) && (style !== "plain" || head[2])) {
+      current = { page: Number(head[2] || head[3]), title: head[4] || "", lines: [line] };
+      pages.push(current);
+    } else if (current) current.lines.push(line);
+    else if (line.trim()) before.push(line);
+  }
+  return pages.map(({ page, title, lines }, i) => ({ page, title, text: (i ? "" : before.join("")) + lines.join("") }));
 }
 // data：置入的原件（Blob）、原件的字节（预览器现抽时用），或 data: URL（网页交回的 PDF）；不抽的类型不读
 /** @param {string} name @param {Blob|string|Uint8Array} data */
 async function extractDocumentText(name, data) {
   const extract = fileKind(name).extract;
-  if (extract === "pdf") return trimExtractedText(await extractPdfText(data));
+  if (extract === "pdf") {
+    const pdf = await extractPdfDocument(data);
+    return trimExtractedText(pdf.text, pdf.truncated);
+  }
   if (extract === "zip") return trimExtractedText(await extractZipDocumentText(fileExtension(name), await bytesOf(data)));
   if (extract === "ipynb") return trimExtractedText(ipynbMarkdown(decodeTextBytes(await bytesOf(data))));
   return "";
@@ -79,43 +115,60 @@ async function bytesOf(data) {
   return data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data instanceof Uint8Array ? data : bytesFromDataUrl(data);
 }
 /** @param {Blob|string|Uint8Array} data */
-async function extractPdfText(data) {
-  // 库没载入就抽不了：说一声，别当成「这份 PDF 没内容」悄悄过去（见 00-ingest.js 的 extractionError）
+async function openPdfText(data) {
   if (!(await ensureLib("pdf"))) throw Error(t("PDF 抽取库未能载入，原件照发"));
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.js";
   const loading = window.pdfjsLib.getDocument({
-      data: await bytesOf(data),
-      cMapUrl: "./vendor/cmaps/",
-      cMapPacked: true,
-      standardFontDataUrl: "./vendor/standard_fonts/"
-    }),
-    document = await loading.promise,
+    data: await bytesOf(data),
+    cMapUrl: "./vendor/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "./vendor/standard_fonts/"
+  });
+  return loading.promise;
+}
+async function pdfPageText(document, pageNumber) {
+  const page = await document.getPage(pageNumber),
+    content = await page.getTextContent();
+  let line = "",
+    output = [];
+  for (const item of content.items || []) {
+    if (item.str) line += (line ? " " : "") + item.str;
+    if (item.hasEOL && line) {
+      output.push(line);
+      line = "";
+    }
+  }
+  if (line) output.push(line);
+  return output.join("\n");
+}
+/** @param {Blob|string|Uint8Array} data @returns {Promise<{ text: string, truncated: boolean }>} */
+async function extractPdfDocument(data) {
+  const document = await openPdfText(data),
     pages = [];
-  let chars = 0;
+  let chars = 0,
+    length = 0,
+    truncated = false;
   try {
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
-      const page = await document.getPage(pageNumber),
-        content = await page.getTextContent();
-      let line = "",
-        output = [];
-      for (const item of content.items || []) {
-        if (item.str) line += `${line ? " " : ""}${item.str}`;
-        if (item.hasEOL && line) {
-          output.push(line);
-          line = "";
-        }
+      const text = await pdfPageText(document, pageNumber),
+        heading = pageHeading(pageNumber) + "\n" + text;
+      chars += text.replace(/\s/g, "").length;
+      pages.push(heading);
+      length += heading.length + (pages.length > 1 ? 2 : 0);
+      if (length >= MAX_EXTRACTED_CHARS) {
+        truncated = pageNumber < document.numPages;
+        break;
       }
-      if (line) output.push(line);
-      chars += output.join("").replace(/\s/g, "").length;
-      pages.push(t`第 ${pageNumber} 页\n${output.join("\n")}`);
-      if (pages.join("\n\n").length >= MAX_EXTRACTED_CHARS) break;
     }
   } finally {
     await document.destroy();
   }
-  // 扫描版（每页只是一张图）抽出来只剩一串「第 N 页」：不当抽到了文字，原件照发给模型自己看
   if (chars < pages.length * 10) throw Error(t("PDF 没有文字层（多半是扫描件），原件照发"));
-  return pages.join("\n\n");
+  return { text: pages.join("\n\n"), truncated };
+}
+/** @param {Blob|string|Uint8Array} data @returns {Promise<string>} */
+async function extractPdfText(data) {
+  return (await extractPdfDocument(data)).text;
 }
 // 取包里选中的几份：默认解成文字，raw 给原字节（图）；optional 的条目解不开时留给调用方降级
 async function unzipSelected(bytes, wanted, { raw = false, optional = false } = {}) {
@@ -135,6 +188,8 @@ async function unzipSelected(bytes, wanted, { raw = false, optional = false } = 
     entries = new Map(),
     // 要的那几份里太大、没解开的：抽正文的那条路据此照实说，别悄悄抽出半份
     tooLarge = [];
+  const entryLimit = 8 * 1024 * 1024,
+    totalLimit = 16 * 1024 * 1024;
   let cursor = centralOffset,
     extractedBytes = 0;
   for (let index = 0; index < count; index++) {
@@ -148,7 +203,8 @@ async function unzipSelected(bytes, wanted, { raw = false, optional = false } = 
       localOffset = view.getUint32(cursor + 42, true),
       name = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength));
     if (wanted(name)) {
-      if (uncompressedSize > 8 * 1024 * 1024 || extractedBytes + uncompressedSize > 16 * 1024 * 1024) tooLarge.push(name);
+      const budget = Math.min(entryLimit, totalLimit - extractedBytes);
+      if (uncompressedSize > budget) tooLarge.push(name);
       else
         try {
           const localNameLength = view.getUint16(localOffset + 26, true),
@@ -159,9 +215,37 @@ async function unzipSelected(bytes, wanted, { raw = false, optional = false } = 
           if (method === 0) output = compressed;
           else if (method === 8) {
             const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-            output = new Uint8Array(await new Response(stream).arrayBuffer());
+            const reader = stream.getReader(),
+              chunks = [];
+            let length = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                length += value.length;
+                if (length > budget) {
+                  await reader.cancel();
+                  break;
+                }
+                chunks.push(value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            if (length > budget) {
+              tooLarge.push(name);
+              cursor += 46 + nameLength + extraLength + commentLength;
+              continue;
+            }
+            output = new Uint8Array(length);
+            let offset = 0;
+            for (const chunk of chunks) {
+              output.set(chunk, offset);
+              offset += chunk.length;
+            }
           }
-          if (output) {
+          if (output && output.length > budget) tooLarge.push(name);
+          else if (output) {
             entries.set(name, raw ? output : decoder.decode(output));
             extractedBytes += output.length;
           }
@@ -184,8 +268,9 @@ function parseXml(value) {
 // 只还原结构与图，不还原版式（字体、配色、图的位置大小、合并单元格）；要看原样，预览里「以本机程序打开」
 const MD_TABLE_ROWS = 500,
   MD_TABLE_COLS = 40;
-const xmlKids = (node, name) => [...node.children].filter(child => child.localName === name);
-const xmlDeep = (node, name) => [...node.getElementsByTagNameNS("*", name)];
+// 遍历 XML 的两件小工具：只在 children 里找、或整棵子树里找（取不到就回空数组，版式/母版里常有缺的节点）
+const xmlKids = (node, name) => (node && node.children ? [...node.children].filter(child => child.localName === name) : []);
+const xmlDeep = (node, name) => (node && node.getElementsByTagNameNS ? [...node.getElementsByTagNameNS("*", name)] : []);
 const mdCell = text =>
   String(text || "")
     .replace(/\s+/g, " ")
@@ -322,9 +407,53 @@ function docxNumbering(stylesXml, numberingXml) {
   }
   return { styleNum, levels };
 }
+// DOCX 的文字片段以原始段落、run 顺序作标识，不以抽取后的 Markdown、可编辑项的序号或显示文字定位。
+// 预览与编辑共用这份结构；复杂 run 仍可抽取，但不开放写回。标识只在同一份原件快照内有效。
+function docxSourceModel(doc) {
+  const ns = doc.documentElement.namespaceURI,
+    model = new Map();
+  let fieldDepth = 0;
+  for (const [i, paragraph] of xmlDeep(doc, "p").entries()) {
+    const runs = xmlDeep(paragraph, "r").map((node, j) => ({
+      node,
+      source: `${i}:${j}`,
+      editable: /** @type {Element|null} */ (null),
+      ordinal: 0
+    }));
+    model.set(paragraph, runs);
+    let blocked = paragraph.namespaceURI !== ns;
+    for (let parent = paragraph.parentElement; parent; parent = parent.parentElement)
+      if (["p", "ins", "del", "sdt", "fldSimple", "moveFrom", "moveTo"].includes(parent.localName)) blocked = true;
+    if (blocked) continue;
+    const markers = xmlDeep(paragraph, "fldChar");
+    if (markers.length || fieldDepth || xmlDeep(paragraph, "instrText").length) {
+      for (const marker of markers) {
+        const kind = marker.getAttributeNS(ns, "fldCharType");
+        if (kind === "begin") fieldDepth++;
+        else if (kind === "end") fieldDepth = Math.max(0, fieldDepth - 1);
+      }
+      continue;
+    }
+    let ordinal = 0;
+    for (const run of runs) {
+      if (
+        run.node.parentElement !== paragraph ||
+        run.node.namespaceURI !== ns ||
+        ![...run.node.children].every(child => child.namespaceURI === ns && ["rPr", "t"].includes(child.localName))
+      )
+        continue;
+      run.ordinal = ++ordinal;
+      const nodes = xmlKids(run.node, "t");
+      if (nodes.length === 1 && !nodes[0].children.length && !/[\u0000-\u001f]/.test(nodes[0].textContent)) run.editable = nodes[0];
+    }
+  }
+  return model;
+}
 // docx：正文按块走（段落、表格，内容控件等容器往里钻）；标题认样式名（styles.xml 里的 heading n / Title，中文版 Word 的样式 id 是数字）
-function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml) {
-  const styleNames = new Map(),
+function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml, sourceMark = null) {
+  const doc = parseXml(documentXml),
+    source = docxSourceModel(doc),
+    styleNames = new Map(),
     images = zipRels(relsXml, "word"),
     lists = docxNumbering(stylesXml, numberingXml),
     // 各号列表自己的计数：Markdown 的有序列表靠数字开头，序号得自己数（渲染器会重排，但读原文的人与模型看的是这个）
@@ -379,9 +508,14 @@ function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml) {
       numId = ownId !== undefined ? ownId : inherited?.numId,
       depth = ownLevel !== undefined ? Number(ownLevel) || 0 : (inherited?.ilvl ?? 0),
       mark = numId && numId !== "0" ? listMark(numId, depth) : "";
-    const segments = xmlDeep(p, "r").map(run => {
-      const rp = xmlKids(run, "rPr")[0];
-      return { text: runText(run), bold: !level && flag(rp && xmlKids(rp, "b")[0]), italic: flag(rp && xmlKids(rp, "i")[0]) };
+    const segments = (source.get(p) || []).map(({ node: run, source: id }) => {
+      const rp = xmlKids(run, "rPr")[0],
+        text = runText(run);
+      return {
+        text: sourceMark ? sourceMark("word/document.xml", id, text) : text,
+        bold: !level && flag(rp && xmlKids(rp, "b")[0]),
+        italic: flag(rp && xmlKids(rp, "i")[0])
+      };
     });
     // 段首的记号转义施在原字上（施在拼好的「**…**」上会把加粗本身转掉）
     const first = segments.find(seg => seg.text.trim());
@@ -401,7 +535,11 @@ function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml) {
   };
   const cellText = cell =>
     xmlDeep(cell, "p")
-      .map(p => xmlDeep(p, "r").map(runText).join(""))
+      .map(p =>
+        (source.get(p) || [])
+          .map(({ node, source: id }) => (sourceMark ? sourceMark("word/document.xml", id, runText(node)) : runText(node)))
+          .join("")
+      )
       .join(" ");
   const out = [];
   const walk = node => {
@@ -411,7 +549,7 @@ function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml) {
       else if (child.localName !== "sectPr") walk(child);
     }
   };
-  const body = xmlDeep(parseXml(documentXml), "body")[0];
+  const body = xmlDeep(doc, "body")[0];
   if (body) walk(body);
   // 列表项之间不空行，别的块之间空一行
   return out
@@ -421,166 +559,6 @@ function docxMarkdown(documentXml, stylesXml, relsXml, numberingXml) {
         text + (i ? (/^\s*(?:- |\d+\. )/.test(block) && /^\s*(?:- |\d+\. )/.test(all[i - 1]) ? "\n" : "\n\n") : "") + block,
       ""
     );
-}
-// DrawingML 的软换行和单元格里各自独立的段落都不是相邻的字。
-const pptxParagraph = p =>
-  [...p.children]
-    .map(part =>
-      part.localName === "br"
-        ? "\n"
-        : xmlKids(part, "t")
-            .map(t => t.textContent)
-            .join("")
-    )
-    .join("")
-    .trim();
-// 备注只取 body 占位符；页码与缩略图不算。一份坏备注不该拖掉所有幻灯片正文。
-function pptxNotes(notesXml) {
-  if (notesXml === undefined) return [];
-  try {
-    return xmlDeep(parseXml(notesXml), "sp")
-      .filter(shape => /^body$/i.test(xmlDeep(shape, "ph")[0]?.getAttribute("type") || ""))
-      .flatMap(shape => xmlDeep(shape, "p"))
-      .map(pptxParagraph)
-      .filter(Boolean);
-  } catch {
-    return null;
-  }
-}
-// 非阿拉伯式自动编号不能直接写成 Markdown 的 a. / iv.：marked 不认它们是列表。
-// 遇到这些编号时，仅把那一组要点写成安全的 HTML ol/ul；数字列表仍沿用原来的 Markdown 路。
-// ol 的 type/start 由浏览器负责显示 c.、IV. 等标记，不丢层级，也不自己拼一串容易出错的罗马数字。
-function pptxSpecialLists(lines) {
-  const roots = [],
-    parents = [];
-  for (const line of lines) {
-    let depth = Math.max(0, Math.min(line.depth, parents.length));
-    if (depth && !parents[depth - 1]) depth = 0;
-    const item = { ...line, children: [] };
-    if (depth) parents[depth - 1].children.push(item);
-    else roots.push(item);
-    parents.length = depth;
-    parents[depth] = item;
-  }
-  const typeOf = line => {
-    if (!line.ordered) return "ul";
-    const code = String(line.numberType || "");
-    if (/^alphaLc/.test(code)) return "a";
-    if (/^alphaUc/.test(code)) return "A";
-    if (/^romanLc/.test(code)) return "i";
-    if (/^romanUc/.test(code)) return "I";
-    return "1";
-  };
-  const render = items => {
-    let out = "",
-      group = [],
-      current = "";
-    const flush = () => {
-      if (!group.length) return;
-      const ordered = current !== "ul",
-        start = group[0].startAt || 1;
-      out += `<${ordered ? "ol" : "ul"}${ordered ? ` type="${current}" start="${start}"` : ""}>${group
-        .map(item => `<li>${escapeHtml(item.text)}${render(item.children)}</li>`)
-        .join("")}</${ordered ? "ol" : "ul"}>`;
-      group = [];
-    };
-    for (const item of items) {
-      if (item.plain) {
-        flush();
-        out += `<p>${escapeHtml(item.text)}</p>${render(item.children)}`;
-        continue;
-      }
-      const type = typeOf(item);
-      if (group.length && (type !== current || (item.startSpecified && item.startAt !== 1))) flush();
-      current = type;
-      group.push(item);
-    }
-    flush();
-    return out;
-  };
-  return render(roots);
-}
-// pptx：一页一节「## 第 n 页 · 标题」，其余文字按层级列成要点，页上的表格照表格、图片照图片，讲话者备注缀在节末
-function pptxMarkdown(slides) {
-  return slides
-    .map(({ xml, rels, notes }, index) => {
-      const doc = parseXml(xml),
-        images = zipRels(rels, "ppt/slides");
-      let title = "";
-      const points = [],
-        tables = [];
-      for (const shape of xmlDeep(doc, "sp")) {
-        const kind = xmlDeep(shape, "ph")[0]?.getAttribute("type") || "",
-          paragraphs = xmlDeep(shape, "p");
-        const lines = paragraphs
-          .map(p => {
-            const pPr = xmlKids(p, "pPr")[0],
-              auto = pPr ? xmlKids(pPr, "buAutoNum")[0] : null;
-            return {
-              text: pptxParagraph(p),
-              depth: Number(pPr?.getAttribute("lvl")) || 0,
-              // 页码与层级之外，PowerPoint 把「这一条是否自动编号」也写在 pPr 里：buAutoNum 是有序、buNone 是不要记号
-              ordered: !!auto,
-              numberType: auto?.getAttribute("type") || "",
-              // startAt 是「这一步从第几号起」（接着上一页往下数的流程常见），不写就是 1
-              startAt: Number(auto?.getAttribute("startAt")) || 1,
-              startSpecified: auto?.hasAttribute("startAt") || false,
-              plain: !!pPr && !!xmlKids(pPr, "buNone")[0]
-            };
-          })
-          .filter(line => line.text);
-        if (/title/i.test(kind) && !title) title = lines.map(line => line.text.replace(/\n/g, " ")).join(" ");
-        else if (lines.some(line => /^(?:alpha|roman)(?:Lc|Uc)/.test(line.numberType))) {
-          points.push(pptxSpecialLists(lines));
-        } else {
-          // 自动编号的序号由 PowerPoint 运行时数，XML 里不存，得自己按层级数
-          const counts = new Map(),
-            seen = [],
-            group = [],
-            flush = () => {
-              if (group.length) points.push(group.splice(0).join("\n"));
-            };
-          for (const line of lines) {
-            if (line.plain) {
-              flush();
-              points.push(line.text.split("\n").map(mdLine).join("\\\n"));
-              continue;
-            }
-            let mark = "- ";
-            if (line.ordered) {
-              // 这一层还没有数过就从 startAt 起（不然接着上一页的第 5 步会重又从 1 开始）
-              const n = (counts.get(line.depth) || line.startAt - 1) + 1;
-              counts.set(line.depth, n);
-              for (const key of [...counts.keys()]) if (key > line.depth) counts.delete(key);
-              mark = `${n}. `;
-            }
-            // 与 docx 同一处道理：子项缩进到父项记号之后那一列
-            const indent = seen.slice(0, line.depth).reduce((spaces, width) => spaces + Math.max(2, width), 0);
-            seen[line.depth] = mark.length;
-            group.push(`${" ".repeat(indent)}${mark}${mdLine(line.text.replace(/\n/g, " "))}`);
-          }
-          flush();
-        }
-      }
-      for (const table of xmlDeep(doc, "tbl"))
-        tables.push(mdTable(xmlKids(table, "tr").map(tr => xmlKids(tr, "tc").map(tc => xmlDeep(tc, "p").map(pptxParagraph).join(" ")))));
-      const pictures = xmlDeep(doc, "pic").map(pic => ooxmlImage(pic, images));
-      const said = pptxNotes(notes);
-      return [
-        t`## 第 ${index + 1} 页${title ? ` · ${title}` : ""}`,
-        points.join("\n\n"),
-        ...tables,
-        ...pictures,
-        said === null
-          ? t("（这一页的备注未能读出）")
-          : said.length
-            ? `**${t("备注")}**\n\n${said.map(line => `> ${line.split("\n").map(mdLine).join("\\\n> ")}`).join("\n>\n")}`
-            : ""
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-    })
-    .join("\n\n");
 }
 // xlsx：一张表一节「## 表名」；单元格按引用（C5）落到它自己的列上，空格子不挤掉后面的列
 function xlsxColumn(ref) {
@@ -720,9 +698,10 @@ function xlsxNumber(raw, numFmtId, code, date1904) {
   if (date || clock) return xlsxTimeText(number, bare, date1904, elapsed, date);
   return bare ? raw : xlsxGeneral(raw);
 }
-function xlsxMarkdown(entries) {
+const xlsxSheetPart = name => /^xl\/worksheets\/[^/]+\.xml$/.test(name);
+function xlsxMarkdown(entries, mark = null) {
   const oversized = new Set(entries.tooLarge || []),
-    skippedSheets = new Set([...oversized].filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))),
+    skippedSheets = new Set([...oversized].filter(xlsxSheetPart)),
     omit = name => t`（文档内部一份太大，未能列出：${name}）`;
   // 缺共享字符串或工作簿索引，内容可能整体读错。缺单张表，则留住其它表并标明缺页。
   const missing = [...oversized].find(name => /^xl\/(sharedStrings|workbook)\.xml$|^xl\/_rels\/workbook\.xml\.rels$/.test(name));
@@ -753,13 +732,15 @@ function xlsxMarkdown(entries) {
     : [];
   if (!sheets.length)
     sheets = [...entries.keys(), ...skippedSheets]
-      .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
+      .filter(xlsxSheetPart)
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
       .map((file, i) => ({ name: t`工作表 ${i + 1}`, file }));
   return sheets
     .map(({ name, file }, i) => {
       if (skippedSheets.has(file)) return `## ${name}\n\n${omit(file)}`;
-      const rows = xmlDeep(parseXml(entries.get(file)), "row").map(row => {
+      const doc = parseXml(entries.get(file)),
+        ids = new Map(xmlDeep(doc, "c").map((cell, index) => [cell, String(index)]));
+      const rows = xmlDeep(doc, "row").map(row => {
         const cells = [];
         let next = 0;
         for (const cell of xmlKids(row, "c")) {
@@ -771,7 +752,7 @@ function xlsxMarkdown(entries) {
             formula = xmlKids(cell, "f")[0]?.textContent || "";
           next = at + 1;
           if (at >= MD_TABLE_COLS) continue;
-          cells[at] =
+          const shown =
             type === "s"
               ? (shared[Number(value)] ?? "")
               : type === "inlineStr"
@@ -790,6 +771,14 @@ function xlsxMarkdown(entries) {
                       type === "str" || type === "e"
                       ? value
                       : xlsxNumber(value, format, styles.codes.get(format), date1904);
+          cells[at] = mark
+            ? mark(
+                file,
+                ids.get(cell),
+                shown,
+                !type || type === "n" ? raw => xlsxNumber(raw, format, styles.codes.get(format), date1904) : null
+              )
+            : shown;
         }
         return Array.from(cells, cell => cell ?? "");
       });
@@ -813,17 +802,27 @@ function xlsxMarkdown(entries) {
     .join("\n\n");
 }
 // ODF（odt / ods / odp）：content.xml 里标题、段落、列表、表格、演示页各归其位
-function odfMarkdown(contentXml) {
-  const out = [];
+function odfSourceMap(doc) {
+  const ids = new Map();
+  for (const name of ["p", "h", "table-cell"]) xmlDeep(doc, name).forEach((node, i) => ids.set(node, name + ":" + i));
+  return ids;
+}
+function odfMarkdown(contentXml, mark = null, sheet = false) {
+  const doc = parseXml(contentXml),
+    ids = odfSourceMap(doc),
+    out = [];
   let pages = 0;
   // 每一层用过的记号宽度：子项要缩进到父项记号之后那一列（同 docx、pptx）
   const seen = [];
-  const text = node => node.textContent.replace(/\s+/g, " ").trim();
+  const text = node => {
+    const value = node.textContent.replace(/\s+/g, " ").trim();
+    return mark && !sheet ? mark("content.xml", ids.get(node), value) : value;
+  };
   const repeat = (node, name) => Math.min(50, Number(node.getAttribute(name)) || 1);
   // 列表的编号也挂在样式上（text:list 的 text:style-name → office:automatic-styles 里的 text:list-style）：
   // list-level-style-number 是有序、list-level-style-bullet 是项目符号，按 text:level 分层
   const listStyles = new Map();
-  for (const style of xmlDeep(parseXml(contentXml), "list-style")) {
+  for (const style of xmlDeep(doc, "list-style")) {
     const byLevel = new Map();
     for (const level of style.children) {
       const at = Number(level.getAttribute("text:level")) || 1;
@@ -844,7 +843,8 @@ function odfMarkdown(contentXml) {
       const name = child.localName;
       if (name === "h") out.push(`${"#".repeat(Math.min(6, Number(child.getAttribute("text:outline-level")) || 1))} ${text(child)}`);
       else if (name === "p") {
-        text(child) && out.push(mdLine(text(child)));
+        const line = text(child);
+        if (line) out.push(mdLine(line));
         out.push(...xmlDeep(child, "frame").map(picture));
       } else if (name === "frame" && xmlKids(child, "image").length) out.push(picture(child));
       else if (name === "list") {
@@ -873,9 +873,13 @@ function odfMarkdown(contentXml) {
       } else if (name === "table") {
         const rows = [];
         for (const row of xmlDeep(child, "table-row")) {
-          const cells = xmlKids(row, "table-cell").flatMap(cell =>
-            Array(repeat(cell, "table:number-columns-repeated")).fill(xmlKids(cell, "p").map(text).join(" "))
-          );
+          const cells = [...row.children]
+            .filter(cell => ["table-cell", "covered-table-cell"].includes(cell.localName))
+            .flatMap(cell => {
+              const value = xmlKids(cell, "p").map(text).join(" "),
+                count = repeat(cell, "table:number-columns-repeated");
+              return Array(count).fill(mark && sheet && count === 1 ? mark("content.xml", ids.get(cell), value) : value);
+            });
           if (cells.some(Boolean)) for (let i = 0; i < repeat(row, "table:number-rows-repeated"); i++) rows.push(cells);
         }
         const table = mdTable(rows);
@@ -887,14 +891,14 @@ function odfMarkdown(contentXml) {
           );
       } else if (name === "page") {
         pages += 1;
-        out.push(
-          t`## 第 ${pages} 页${child.getAttribute("draw:name") && !/^page\d+$/i.test(child.getAttribute("draw:name")) ? ` · ${child.getAttribute("draw:name")}` : ""}`
-        );
+        const pageName = child.getAttribute("draw:name"),
+          pageTitle = pageName && !/^page\d+$/i.test(pageName) ? pageName : "";
+        out.push(pageHeading(pages, { heading: true, title: pageTitle }));
         walk(child, depth, inheritedListStyle);
       } else walk(child, depth, inheritedListStyle);
     }
   };
-  const body = xmlDeep(parseXml(contentXml), "body")[0];
+  const body = xmlDeep(doc, "body")[0];
   if (body) walk(body);
   return out.filter(Boolean).join("\n\n");
 }
@@ -957,7 +961,7 @@ async function unzipDocument(bytes, wanted) {
   if (entries.tooLarge?.length) throw Error(t`文档内部有一份太大（${entries.tooLarge[0]}），本机没能抽出正文`);
   return entries;
 }
-async function extractZipDocumentText(extension, bytes) {
+async function extractZipDocumentText(extension, bytes, mark = null) {
   if (extension === "docx") {
     const entries = await unzipDocument(bytes, name =>
         /^word\/(document|styles|numbering|footnotes|endnotes)\.xml$|^word\/_rels\/document\.xml\.rels$/.test(name)
@@ -974,53 +978,21 @@ async function extractZipDocumentText(extension, bytes) {
         )
         .flat()
         .filter(Boolean);
-    return `${entries.has("word/document.xml") ? docxMarkdown(entries.get("word/document.xml"), entries.get("word/styles.xml"), entries.get("word/_rels/document.xml.rels"), entries.get("word/numbering.xml")) : ""}${notes.length ? `\n\n---\n\n${notes.join("\n\n")}` : ""}`;
+    return `${entries.has("word/document.xml") ? docxMarkdown(entries.get("word/document.xml"), entries.get("word/styles.xml"), entries.get("word/_rels/document.xml.rels"), entries.get("word/numbering.xml"), mark) : ""}${notes.length ? `\n\n---\n\n${notes.join("\n\n")}` : ""}`;
   }
-  if (extension === "pptx") {
-    const index = await unzipDocument(bytes, name => name === "ppt/presentation.xml" || name === "ppt/_rels/presentation.xml.rels"),
-      manifest = index.get("ppt/presentation.xml"),
-      targets = zipRels(index.get("ppt/_rels/presentation.xml.rels"), "ppt", "slide"),
-      // 包内文件名不是页序。按 presentation.xml 的关系走，没清单的残缺件才沿用编号顺序。
-      order = manifest
-        ? xmlDeep(parseXml(manifest), "sldIdLst")
-            .flatMap(list => xmlKids(list, "sldId"))
-            .map(id =>
-              targets.get(
-                id.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id") ||
-                  id.getAttributeNS("http://purl.oclc.org/ooxml/officeDocument/relationships", "id")
-              )
-            )
-            .filter(Boolean)
-        : null,
-      wanted = order ? new Set(order.flatMap(name => [name, relsOf(name)])) : null,
-      entries = await unzipDocument(bytes, name =>
-        wanted ? wanted.has(name) : /^ppt\/slides\/(_rels\/)?slide\d+\.xml(\.rels)?$/.test(name)
-      ),
-      slides =
-        order ||
-        [...entries.keys()]
-          .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-      parts = slides
-        .filter(name => entries.has(name))
-        .map(name => {
-          const rels = entries.get(relsOf(name)),
-            // 重排后备注仍跟着本页；备注编号与幻灯片编号无关。
-            note = zipRels(rels, "ppt/slides", "notesSlide").values().next().value;
-          return { xml: entries.get(name), rels, note };
-        }),
-      notes = new Set(parts.map(part => part.note).filter(Boolean)),
-      noteEntries = notes.size ? await unzipSelected(bytes, name => notes.has(name), { optional: true }) : new Map();
-    return pptxMarkdown(parts.map(({ xml, rels, note }) => ({ xml, rels, notes: note ? (noteEntries.get(note) ?? "") : undefined })));
-  }
+  if (extension === "pptx") return (await extractPptxSlides(bytes)).pages.join("\n\n");
   if (extension === "xlsx")
     return xlsxMarkdown(
-      await unzipSelected(bytes, name =>
-        /^xl\/(sharedStrings|styles|workbook)\.xml$|^xl\/_rels\/workbook\.xml\.rels$|^xl\/(worksheets|drawings)\/(_rels\/)?(sheet|drawing)\d+\.xml(\.rels)?$/.test(
-          name
-        )
-      )
+      await unzipSelected(
+        bytes,
+        name =>
+          xlsxSheetPart(name) ||
+          /^xl\/(sharedStrings|styles|workbook)\.xml$|^xl\/_rels\/workbook\.xml\.rels$|^xl\/(worksheets\/_rels\/[^/]+\.xml\.rels|drawings\/(_rels\/)?drawing\d+\.xml(\.rels)?)$/.test(
+            name
+          )
+      ),
+      mark
     );
   const entries = await unzipDocument(bytes, name => name === "content.xml");
-  return entries.get("content.xml") ? odfMarkdown(entries.get("content.xml")) : "";
+  return entries.get("content.xml") ? odfMarkdown(entries.get("content.xml"), mark, extension === "ods") : "";
 }

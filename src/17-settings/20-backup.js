@@ -1,16 +1,27 @@
 // 言 · 备份：导出与导入
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
 async function exportData(includeFiles) {
+  const scope = bootstrap.store,
+    sameRoot = () => bootstrap.store === scope;
   // 备份不带密钥：模型与专司（审查、生图）的 API Key，MCP 配置里的环境变量与请求头（令牌多在这两处）；可选带上附件原件
-  // 另存出去的行迹（见 01-store/35-cold.js）先一段段接回来；备份是整份的，不带 cold 记号——换一台机器导入，那边没有这些另存的文件
-  for (const c of store.conversations) await warmConversation(c);
-  const unwarmed = store.conversations.reduce((sum, c) => sum + everyMessage(c).filter(m => m.cold && !warmMessages.has(m)).length, 0),
-    whole = (/** @type {string} */ key, /** @type {any} */ value) => (key === "cold" ? undefined : value);
-  if (unwarmed) toast(t`有 ${unwarmed} 答另存的行迹没能取回，备份里缺它们的思绪与帮手经过`);
+  // 另存出去的行迹（见 01-store/35-cold.js）接在副本上：备份是整份的，不带 cold 记号——换一台机器导入，
+  // 那边没有这些另存的文件。接在副本上、不接回 store，导出就不会把整库冷行迹变成这一页此后一直占着的内存。
+  const conversations = [];
+  let unwarmed = 0;
+  for (const c of store.conversations) {
+    const { copy, messages } = trailCopies(c),
+      // 与 warmTrails 同一口径：手上已接回的不算缺（收尾那一刻 coldify 就把内容留在原对象上了）
+      wanting = messages.filter(m => m.cold?.key && !warmMessages.has(m)).length;
+    if (wanting) unwarmed += wanting - (await warmTrails(copy, messages));
+    if (!sameRoot()) return toast(t("存储位置已变化，请刷新页面后重试"));
+    conversations.push(copy);
+  }
+  const whole = (/** @type {string} */ key, /** @type {any} */ value) => (key === "cold" ? undefined : value);
   const mcpServers = Object.fromEntries(Object.entries(store.settings.mcpServers).map(([name, { env, headers, ...rest }]) => [name, rest]));
   /** @type {Store & { exportedAt: string, attachments?: Attachment[] }} */
   const safeStore = {
     ...store,
+    conversations,
     settings: {
       ...store.settings,
       mcpServers,
@@ -28,11 +39,17 @@ async function exportData(includeFiles) {
     // 拼成一个大字符串会超出浏览器的字符串上限、点了没反应——一件一件接进 Blob，内存里只过一件
     toast(t("正在收拢附件原件…"));
     blob = new Blob([`${JSON.stringify(safeStore, whole).slice(0, -1)},"attachments":[`], { type: "application/json" });
-    for (const id of attachmentKeepIds()) {
+    // 清单和缺件名与写入备份的引用同取一份副本。cold 记号不入备份；已取回的附件随行迹步骤计入。
+    const names = new Map();
+    for (const refs of [conversationAttachments(safeStore.conversations, { includeCold: false }), draftAttachments(safeStore.drafts)])
+      for (const file of refs) if (file?.id && !names.get(file.id)) names.set(file.id, ("name" in file && file.name) || "");
+    for (const [id, name] of names) {
+      if (!sameRoot()) return toast(t("存储位置已变化，请刷新页面后重试"));
       const record = await getAttachment(id).catch(() => null);
+      if (!sameRoot()) return toast(t("存储位置已变化，请刷新页面后重试"));
       if (!record) {
         // 取不到的原件照样略过，但要照实说：不能让人以为备份是完整的（与冷行迹取不回来时的提示同一个原则）
-        missing.push(attachmentNameOf(id));
+        missing.push(name || id);
         continue;
       }
       blob = new Blob([blob, files ? "," : "", JSON.stringify(record)], { type: "application/json" });
@@ -41,20 +58,15 @@ async function exportData(includeFiles) {
     }
     blob = new Blob([blob, "]}"], { type: "application/json" });
   } else blob = new Blob([JSON.stringify(safeStore, whole, 2)], { type: "application/json" });
-  downloadHref(URL.createObjectURL(blob), t`言-备份-${new Date().toISOString().slice(0, 10)}.json`, true);
-  toast(
-    includeFiles
-      ? t`备份已导出（含 ${files} 件附件原件${missing.length ? t`，${missing.length} 件未能取到：${missing.slice(0, 3).join("、")}${missing.length > 3 ? "…" : ""}` : ""}）；不含 API Key`
-      : t("备份已导出；不含 API Key"),
-    missing.length ? 8000 : undefined
-  );
-}
-// 附件 id 对应的名字：导出时点出哪几件没带上
-/** @param {string} id */
-function attachmentNameOf(id) {
-  for (const message of store.conversations.flatMap(everyMessage))
-    for (const attachment of message.attachments || []) if (attachment.id === id) return attachment.name || id;
-  return id;
+  if (!sameRoot()) return toast(t("存储位置已变化，请刷新页面后重试"));
+  downloadHref(URL.createObjectURL(blob), t`言-备份-${localISO().slice(0, 10)}.json`, true);
+  // 成功的提示与「缺了哪些」并成一条：提示位只有一个，先后弹会把缺的那条盖掉——人只看见
+  // 「备份已导出」，就以为备份是完整的。缺件时延长显示。
+  const parts = [includeFiles ? t`备份已导出（含 ${files} 件附件原件）；不含 API Key` : t("备份已导出；不含 API Key")];
+  if (missing.length)
+    parts.push(t`${missing.length} 件附件原件未能取到：${missing.slice(0, 3).join("、")}${missing.length > 3 ? "…" : ""}`);
+  if (unwarmed) parts.push(t`${unwarmed} 答另存的行迹没能取回，备份里缺它们的思绪与帮手经过`);
+  toast(parts.join(t("；")), parts.length > 1 ? 8000 : undefined);
 }
 // 大备份里附件数组的读法：从 `,"attachments":[` 之后逐字节走，花括号配平了才解码并交出一件。
 // 走到末尾还要核对确实收了口：数组的 `]`、顶层的 `}` 都在，其后只有空白。复制、下载断在中途的备份不能当完整的，
@@ -69,7 +81,9 @@ function attachmentReader(bytes, from) {
       escaped = false,
       start = -1,
       closed = false,
-      after = bytes.length;
+      after = bytes.length,
+      next = "first";
+    const malformed = () => Error(t("备份文件格式不正确"));
     for (let i = from; i < bytes.length; i++) {
       const b = bytes[i];
       if (inString) {
@@ -78,15 +92,27 @@ function attachmentReader(bytes, from) {
         else if (b === 34) inString = false;
         continue;
       }
+      if (depth === 0) {
+        if (blank(b)) continue;
+        if (b === 93 && next !== "object") {
+          closed = true;
+          after = i + 1;
+          break;
+        }
+        if (b === 44 && next === "comma") {
+          next = "object";
+          continue;
+        }
+        if (b !== 123 || next === "comma") throw malformed();
+        start = i;
+        depth = 1;
+        continue;
+      }
       if (b === 34) inString = true;
-      else if (b === 123) {
-        if (depth++ === 0) start = i;
-      } else if (b === 125) {
-        if (--depth === 0) yield JSON.parse(decoder.decode(bytes.subarray(start, i + 1)));
-      } else if (b === 93 && depth === 0) {
-        closed = true;
-        after = i + 1;
-        break;
+      else if (b === 123) depth += 1;
+      else if (b === 125 && --depth === 0) {
+        yield JSON.parse(decoder.decode(bytes.subarray(start, i + 1)));
+        next = "comma";
       }
     }
     let i = after;
@@ -152,13 +178,23 @@ async function importData(file) {
   const conversations = [];
   let added = 0,
     drafts = 0,
-    deleting = 0;
+    deleting = 0,
+    lostTimers = 0;
   for (const c of incoming.conversations)
     if (c?.id && !known.has(c.id) && Array.isArray(c.messages)) {
       if (chatDeletePending(c.id)) {
         deleting += 1;
         continue;
       }
+      // 备份不带约（约.json 只在桥接的存储目录里）：这几答挂着的定时没有跟着回来，也不能照编号重设——
+      // 重设会改掉原定的时刻，还可能跟本机另一段对话里同号的约混作一条。标成未恢复，开页核对就不会把它错认成叫过了。
+      for (const message of everyMessage(c))
+        for (const step of message.steps || [])
+          if (step.timer?.state === "waiting") {
+            step.timer.state = "missing";
+            step.result = `${step.timer.id} · 未恢复`;
+            lostTimers += 1;
+          }
       store.conversations.push(c);
       markDirty(c.id);
       conversations.push(c.id);
@@ -267,6 +303,7 @@ async function importData(file) {
   if (removed) parts.push(t`${removed} 段对话已不在本页，未能确认保存`);
   if (lostMemories) parts.push(t`${lostMemories} 类记忆与存储目录里的版本冲突，未并入`);
   if (deleting) parts.push(t`${deleting} 段对话尚在等删除确认，未导入`);
+  if (lostTimers) parts.push(t`${lostTimers} 条定时未随备份恢复（备份不带桥接里的约）`);
   if (failed) parts.push(t`${failed} 件附件原件未能恢复：${attachmentError}`);
   if (unreadable) parts.push(t`未能读完备份：${unreadable}；已读到的部分按上述结果保存`);
   if (!backup.data.attachments && conversations.length) parts.push(t("备份不含附件原件，缺失的旧附件会显示为不可用"));

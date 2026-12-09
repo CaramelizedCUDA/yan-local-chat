@@ -3,17 +3,32 @@
 // 新对话照上回选的。不选即言的本色。设置 → 预设里一张卡一个，就地改、改了即存
 /** @type {string|null} 正在改的那张卡 */
 let presetEditing = null;
+/** @type {string|null} 待发对话亲手选的预设；null 才沿用组或上回，空串即本色 */
+let pendingPresetId = null;
+/** @type {Preset['policy']} 已选用的待发权限；空即随初始预设或设置 */
+let pendingPresetPolicy = "";
 
 /** @param {Conversation|null} conversation @returns {Preset|null} */
 function presetOf(conversation) {
   // 还没发出的新对话：从组首「＋」来且组带了预设的，用组的
-  const id = conversation ? conversation.presetId || "" : pendingGroup()?.presetId || store.settings.presetId;
+  let id = conversation?.presetId || "";
+  if (!conversation) id = pendingPresetId ?? (pendingGroup()?.presetId || store.settings.presetId);
   return (id && store.settings.presets.find(preset => preset.id === id)) || null;
+}
+function pendingCommandPolicy() {
+  return normalizeCommandPolicy(pendingPresetPolicy || presetOf(null)?.policy || store.settings.commandPolicyDefault);
 }
 // 选一个预设：记在这段对话上，新对话也照它；带了模型的换过去，带了权限的换上
 function selectPreset(id) {
   const preset = store.settings.presets.find(item => item.id === id) || null,
-    c = currentConversation();
+    c = currentConversation(),
+    previous = activeProfile(c);
+  if (!c) {
+    pendingPresetPolicy = preset?.policy || pendingCommandPolicy();
+    pendingPresetId = preset?.id || "";
+    // 未指定模型就沿用选择前的模型，不因组预设退居其次而换档。
+    if (previous) pendingProfileId = previous.id;
+  }
   store.settings.presetId = preset?.id || "";
   if (c) {
     c.presetId = preset?.id || "";
@@ -46,13 +61,14 @@ function presetsSettingsHtml() {
 /** @param {Preset} preset */
 function presetCardHtml(preset) {
   const profile = profiles().find(p => p.id === preset.profileId),
+    active = presetOf(currentConversation())?.id === preset.id,
     groups = preset.tools ? preset.tools.map(id => TOOL_GROUPS[id]).filter(Boolean) : null,
     parts = [
       groups ? (groups.length ? t`工具：${groups.join("、")}` : t("不带工具")) : t("工具全给"),
-      preset.mcp ? (preset.mcp.length ? `MCP：${preset.mcp.join("、")}` : t("不接 MCP")) : ""
+      preset.mcp ? (preset.mcp.length ? `MCP：${preset.mcp.join("、")}` : t("不接 MCP")) : t("MCP 全给")
     ].filter(Boolean);
   const first = preset.prompt.trim().split("\n")[0] || t("（未写提示词）");
-  return `<div class="card" data-preset-card="${escapeHtml(preset.id)}"><div class="card-head"><span class="card-name">${escapeHtml(preset.name)}</span>${profile ? `<span class="card-tag">${escapeHtml(profile.name)}</span>` : ""}${preset.policy ? `<span class="card-tag">${policyName(preset.policy)}</span>` : ""}<span class="card-state"></span><span class="card-actions"><button type="button" class="outline-btn" data-preset-action="edit">${t(`编辑`)}</button><button type="button" class="outline-btn" data-preset-action="use">${t(`选用`)}</button></span></div><div class="card-note" title="${escapeHtml(preset.prompt)}">${escapeHtml(first.slice(0, 120))}</div><div class="card-sub">${escapeHtml(parts.join(" · "))}</div></div>`;
+  return `<div class="card" data-preset-card="${escapeHtml(preset.id)}"><div class="card-head"><span class="card-name">${escapeHtml(preset.name)}</span>${profile ? `<span class="card-tag">${escapeHtml(profile.name)}</span>` : ""}${preset.policy ? `<span class="card-tag">${policyName(preset.policy)}</span>` : ""}<span class="card-state${active ? " ok" : ""}">${active ? t("已选用") : ""}</span><span class="card-actions"><button type="button" class="outline-btn" data-preset-action="edit">${t(`编辑`)}</button><button type="button" class="outline-btn" data-preset-action="copy">${t("复制")}</button><button type="button" class="outline-btn" data-preset-action="use">${t(`选用`)}</button></span></div><div class="card-note" title="${escapeHtml(preset.prompt)}">${escapeHtml(first.slice(0, 120))}</div><div class="card-sub">${escapeHtml(parts.join(" · "))}</div></div>`;
 }
 /** @param {Preset} preset */
 function presetFormHtml(preset) {
@@ -70,19 +86,24 @@ function presetFormHtml(preset) {
     ["review", t("审而后行")],
     ["auto", t("径行")]
   ];
-  return `<div class="card editing" data-preset-card="${escapeHtml(preset.id)}"><div class="profile-grid"><label class="profile-full">${t(`名称`)}<input class="field wide" data-preset-field="name" value="${escapeHtml(preset.name)}" maxlength="24"></label><label class="profile-full">${t(`提示词`)}<textarea class="field wide field-area preset-prompt" data-preset-field="prompt" placeholder="${t(`所任何职、所司何事、答以何种风格；列于系统提示之首`)}" spellcheck="false">${escapeHtml(preset.prompt)}</textarea></label><label>${t(`模型`)}<select class="field wide select" data-preset-field="profileId"><option value="">${t(`沿用当前模型`)}</option>${profiles()
+  return `<div class="card editing" data-preset-card="${escapeHtml(preset.id)}"><div class="profile-grid"><label class="profile-full">${t(`名称`)}<input class="field wide" data-preset-field="name" value="${escapeHtml(preset.name)}" maxlength="24"></label><label class="profile-full">${t(`提示词`)}<textarea class="field wide field-area preset-prompt" data-preset-field="prompt" placeholder="${t(`所任何职、所司何事、答以何种风格；列于系统提示之首`)}" spellcheck="false">${escapeHtml(preset.prompt)}</textarea></label><div class="profile-cell" title="${t("模型与指令权限在选用时应用，不追改旧对话")}">${t(`模型`)}<select class="field wide select" data-preset-field="profileId" aria-label="${t(`模型`)}"><option value="">${t(`沿用当前模型`)}</option>${profiles()
     .map(p => `<option value="${escapeHtml(p.id)}"${p.id === preset.profileId ? " selected" : ""}>${escapeHtml(p.name)}</option>`)
     .join(
       ""
-    )}</select></label><label>${t(`指令权限`)}<div class="segmented">${policies.map(([value, label]) => `<button type="button" data-preset-policy="${value}" class="${preset.policy === value ? "active" : ""}">${label}</button>`).join("")}</div></label><div class="profile-full"><span class="preset-label">${t(`工具`)}</span>${checks("tool", Object.entries(TOOL_GROUPS), preset.tools)}</div>${
+    )}</select></div><div class="profile-cell" role="group" aria-label="${t(`指令权限`)}" title="${t("模型与指令权限在选用时应用，不追改旧对话")}">${t(`指令权限`)}<div class="segmented">${policies.map(([value, label]) => `<button type="button" data-preset-policy="${value}" class="${preset.policy === value ? "active" : ""}">${label}</button>`).join("")}</div></div><div class="profile-full"><span class="preset-label" title="${t("全勾选也包含日后新增的项目")}">${t(`工具`)}</span>${checks("tool", Object.entries(TOOL_GROUPS), preset.tools)}</div>${
     servers.length
-      ? `<div class="profile-full"><span class="preset-label">${t(`MCP 服务`)}</span>${checks(
+      ? `<div class="profile-full"><span class="preset-label" title="${t("全勾选也包含日后新增的项目")}">${t(`MCP 服务`)}</span>${checks(
           "mcp",
           servers.map(name => [name, name]),
           preset.mcp
         )}</div>`
       : ""
   }</div><div class="card-form-foot"><button type="button" class="outline-btn" data-preset-action="done">${t(`完成`)}</button><button type="button" class="outline-btn" data-preset-action="use">${t(`选用`)}</button><button type="button" class="danger-btn" data-preset-action="delete">${t(`删除`)}</button></div></div>`;
+}
+// 复制配置而不复制身份，白名单各自独立；新卡接着走已有编辑入口。
+/** @param {Preset} preset */
+function duplicatePreset(preset) {
+  return normalizePreset({ ...preset, id: uid(), name: `${preset.name.slice(0, 24 - t("复制").length - 3)} · ${t("复制")}` });
 }
 function policyName(policy) {
   return { ask: t("问而后行"), review: t("审而后行"), auto: t("径行") }[policy] || "";
@@ -134,15 +155,19 @@ function bindPresetEvents() {
     }
     const action = button.dataset.presetAction;
     if (action === "edit") presetEditing = preset.id;
-    if (action === "done") presetEditing = null;
-    if (action === "use") {
-      selectPreset(preset.id);
-      toast(t`已选用「${preset.name}」`);
+    if (action === "copy") {
+      const copy = duplicatePreset(preset);
+      store.settings.presets.push(copy);
+      presetEditing = copy.id;
+      saveStore();
     }
+    if (action === "done") presetEditing = null;
+    if (action === "use") selectPreset(preset.id);
     if (action === "delete") {
       if (!(await askConfirm({ title: t`删除预设「${preset.name}」？`, body: t("选用它的对话将回到本色。"), ok: t("删除") }))) return;
       store.settings.presets = store.settings.presets.filter(item => item !== preset);
       if (store.settings.presetId === preset.id) store.settings.presetId = "";
+      for (const group of store.settings.groups) if (group.presetId === preset.id) group.presetId = "";
       for (const c of store.conversations)
         if (c.presetId === preset.id) {
           c.presetId = "";

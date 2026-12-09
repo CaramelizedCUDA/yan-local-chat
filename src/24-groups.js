@@ -4,8 +4,6 @@
 // 组能带的两样都只管新起的对话：预设（提示词、工具、模型、权限一并换上）与默认目录（绑上即为行）。
 // 组里的对话置顶，只在组内排到最前，不跳出组去。
 // 「工」组是同一套画法的另一头：它由对话的 workdir 派生，不另存实体，组首「⋯」只有改名（只改侧栏显示，不动真实目录）与删除（整组对话一并移除）
-/** @type {string|null} 侧栏里正在改名的那一段：键同 collapsedRepos——「集」组是 group:组 id，目录组是目录 */
-let renamingSection = null;
 /** @type {string|null} 分组页上点开的那一组；空即列表 */
 let groupPageId = null;
 
@@ -21,9 +19,7 @@ function pendingGroup() {
   return groupsList().find(group => group.id === store.settings.pendingGroupId) || null;
 }
 function groupMembers(id) {
-  return store.conversations
-    .filter(c => c.groupId === id)
-    .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+  return store.conversations.filter(c => c.groupId === id).sort(compareHistoryMembers);
 }
 function createGroup(name = t("新分组")) {
   const group = { id: uid(), name, createdAt: now(), presetId: "", workdir: "" };
@@ -41,32 +37,50 @@ function moveToGroup(c, groupId) {
 }
 // 在此组另起一段：新对话归进这一组；组带了预设的就用组的预设（预设带模型的连模型一起，见 activeProfile）
 function newChatInGroup(id) {
+  // 从组里新起：组自带的默认目录说了算，别让上一处留下的待绑目录盖住它（与「翻页」两样都清同一口径）
+  delete store.settings.pendingWorkdir;
   store.settings.pendingGroupId = id;
   saveStore();
   newChat();
 }
 function startGroupRename(id) {
-  startSectionRename(`group:${id}`);
+  startSideRename(`group:${id}`);
 }
-/** @param {string} key 侧栏里那一段的键：group:组 id，或目录 */
-function startSectionRename(key) {
-  // 对话条目的改名与这里同时只留一处（见 06-mode-welcome/30-history.js 的 startRename）
-  renamingId = null;
-  renamingDirty = false;
-  renamingSection = key;
+/** @param {string} key chat:对话 id、group:组 id，或目录 */
+function startSideRename(key) {
+  renamingKey = key;
+  renamingTyped = false;
   renderHistory();
-  const input = /** @type {HTMLInputElement|null} */ ($("#history .group-rename"));
+  const input = /** @type {HTMLInputElement|null} */ ($("#history .history-rename"));
   input?.focus();
   input?.select();
 }
+function cancelSideRename() {
+  renamingKey = null;
+  renamingTyped = false;
+  renderHistory();
+}
+/** @param {HTMLInputElement} input */
+function commitSideRename(input) {
+  const key = renamingKey,
+    value = input.value;
+  renamingKey = null;
+  renamingTyped = false;
+  // 先比原值，再交给各路归一化：没改就不写；直接设置 value 也算改，不靠 input 事件判定。
+  if (!key || value === input.defaultValue) return renderHistory();
+  if (key.startsWith("chat:")) renameConversation(key.slice(5), value);
+  else if (key.startsWith("group:")) renameGroup(key.slice(6), value);
+  else renameWorkdir(key, value);
+  renderHistory();
+}
 function renameGroup(id, value) {
   const group = groupsList().find(item => item.id === id),
-    name = String(value || "")
+    raw = String(value || "")
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 40);
-  if (!group || !name || name === group.name) return;
-  group.name = name;
+      .trim();
+  // 先比后截：与人眼下看到的一样就算没改，别拿四十字上限把它截短
+  if (!group || !raw || raw === group.name) return;
+  group.name = raw.slice(0, 40);
   saveStore();
   renderWelcome();
 }
@@ -82,27 +96,15 @@ function workdirTitle(dir) {
 /** @param {string} dir @param {string} value 空、或与目录末段同名，即回到用目录名 */
 function renameWorkdir(dir, value) {
   const base = workdirBase(dir),
-    name = String(value || "")
+    raw = String(value || "")
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 40),
+      .trim(),
     names = (store.settings.workdirNames ||= {});
-  if (!name || name === base) {
-    if (!(dir in names)) return;
-    delete names[dir];
-  } else {
-    if (names[dir] === name) return;
-    names[dir] = name;
-  }
+  // 与此刻显示的一样就算没改（自起的名字同样别被四十字上限截短）
+  if (raw === (names[dir] || base)) return;
+  if (!raw || raw === base) delete names[dir];
+  else names[dir] = raw.slice(0, 40);
   saveStore();
-}
-function commitSectionRename(value) {
-  const key = renamingSection;
-  renamingSection = null;
-  if (!key) return renderHistory();
-  if (key.startsWith("group:")) renameGroup(key.slice(6), value);
-  else renameWorkdir(key, value);
-  renderHistory();
 }
 async function dissolveGroup(id) {
   const group = groupsList().find(item => item.id === id);
@@ -148,33 +150,37 @@ function openRepoMenu(dir, anchor) {
   openMenu(
     anchor,
     [
-      { id: "rename", label: t("改名"), run: () => startSectionRename(dir) },
+      { id: "rename", label: t("改名"), run: () => startSideRename(dir) },
       { id: "delete", label: t("删除"), danger: true, run: () => void removeWorkdirGroup(dir) }
     ],
     { kind: "group", key: dir }
   );
 }
 // 删除一整组：组里的对话连同附件一并移除（目录里的文件一个不碰）。别的页面正写着的那几段跳过，不硬删。
-// 「组里」与侧栏共用 historyPlacement：绑着同一个目录的置顶、集组成员也不一定属于这个「工」组。
+// 「组里」与侧栏共用 historyPlacement；置顶仍留组内，但批量删除继续保护置顶对话。
 /** @param {string} dir */
 async function removeWorkdirGroup(dir) {
   const atDir = store.conversations.filter(c => isWork(c) && c.workdir === dir),
     members = atDir.filter(c => historyPlacement(c) === "repo"),
-    busy = members.filter(c => runningElsewhere(c.id)),
-    targets = members.filter(c => !busy.includes(c)),
+    unpinned = members.filter(c => !c.pinned),
+    busy = unpinned.filter(c => runningElsewhere(c.id)),
+    targets = unpinned.filter(c => !busy.includes(c)),
+    pinned = members.length - unpinned.length,
     outside = atDir.length - members.length,
     name = workdirTitle(dir);
-  if (!targets.length) return toast(busy.length ? t("此组正在另一页面作答，暂不能删除") : t("这一组已没有对话"));
+  if (!targets.length)
+    return toast(busy.length ? t("此组正在另一页面作答，暂不能删除") : pinned ? t("此组只有置顶对话，暂不删除") : t("这一组已没有对话"));
   const notes = [
     t`组里的 ${targets.length} 段对话将连同附件一并移除，目录里的文件不动，无法撤销。`,
     busy.length ? t`另有 ${busy.length} 段正在另一页面作答，这回不动。` : "",
-    outside ? t`另有 ${outside} 段置顶或已归入分组的对话，不在此组，也不动。` : ""
+    pinned ? t`另有 ${pinned} 段组内置顶对话，这回不动。` : "",
+    outside ? t`另有 ${outside} 段已归入分组的对话，不在此组，也不动。` : ""
   ].filter(Boolean);
   if (!(await askConfirm({ title: t`删除「${name}」这一组？`, body: notes.join("\n"), ok: t("删除") }))) return;
   // 确认期间别处仍可接手作答、改归组或换进新版：只删原先选中、现在仍属于这一组且未被别页占用的记录。
   const confirmed = new Set(targets.map(c => c.id)),
     removing = store.conversations.filter(
-      c => confirmed.has(c.id) && c.workdir === dir && historyPlacement(c) === "repo" && !runningElsewhere(c.id)
+      c => confirmed.has(c.id) && c.workdir === dir && historyPlacement(c) === "repo" && !c.pinned && !runningElsewhere(c.id)
     );
   // 一条也没剩下：别报「已删除 0 段对话」，照实说这一回没动
   if (!removing.length) {
@@ -416,7 +422,6 @@ $("#history").addEventListener("drop", event => {
     target = dropGroupOf(event)?.dataset.group || "";
   if (!c || (c.groupId || "") === target) return;
   moveToGroup(c, target);
-  toast(target ? t`移入「${groupsList().find(group => group.id === target)?.name}」` : t("已移出分组"));
 });
 $("#history").addEventListener("dragend", () => {
   clearDropMarks();
@@ -427,8 +432,8 @@ $("#history").addEventListener("dblclick", event => {
     set = target.closest("[data-group-toggle]"),
     repo = set ? null : target.closest("[data-repo-toggle]");
   if (!set && !repo) return;
-  if (renamingSection) return;
-  startSectionRename(set ? `group:${set.dataset.groupToggle}` : repo.dataset.repoToggle);
+  if (renamingKey) return;
+  startSideRename(set ? `group:${set.dataset.groupToggle}` : repo.dataset.repoToggle);
 });
 $("#history").addEventListener("keydown", event => {
   const input = /** @type {HTMLInputElement} */ (event.target);
@@ -440,22 +445,25 @@ $("#history").addEventListener("keydown", event => {
     event.preventDefault();
     return input.click();
   }
-  if (!input.classList?.contains("group-rename")) return;
+  if (!input.classList?.contains("history-rename")) return;
   if (event.key === "Enter") {
     event.preventDefault();
-    commitSectionRename(input.value);
+    commitSideRename(input);
   } else if (event.key === "Escape") {
     event.stopPropagation();
-    renamingSection = null;
-    renderHistory();
+    cancelSideRename();
   }
+});
+$("#history").addEventListener("input", event => {
+  const input = /** @type {HTMLElement} */ (event.target);
+  if (input.classList?.contains("history-rename") && renamingKey) renamingTyped = true;
 });
 $("#history").addEventListener(
   "blur",
   event => {
     const input = /** @type {HTMLInputElement} */ (event.target);
     // 侧栏重画时旧输入框被移走也会失焦：那不是改完了（重画已把敲的字接到新框里）
-    if (input.classList?.contains("group-rename") && renamingSection && !renderingHistory) commitSectionRename(input.value);
+    if (input.classList?.contains("history-rename") && renamingKey && !renderingHistory) commitSideRename(input);
   },
   true
 );

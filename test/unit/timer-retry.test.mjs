@@ -7,7 +7,9 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 
-const createTimers = createRequire(import.meta.url)("../../server/timers.js");
+const require = createRequire(import.meta.url),
+  createChats = require("../../server/chats.js"),
+  createTimers = require("../../server/timers.js");
 const start = 1_700_000_000_000;
 const retry = 5000;
 
@@ -17,10 +19,10 @@ function fixture(t) {
     bookFile = path.join(home, "约.json");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const logs = t.mock.method(console, "warn", () => {});
-  const boot = (now = start) => {
+  const boot = (now = start, known = () => true) => {
     t.mock.timers.reset();
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-    const { routes } = createTimers({ home: () => home, known: () => true, route: handle => handle });
+    const { routes } = createTimers({ home: () => home, known, route: handle => handle });
     // 这些路由都要看一眼没写完的响应（见 server/http.js 的 requestSignal）：给一个不会断的替身
     const response = () => {
       return Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false, writableFinished: false });
@@ -44,7 +46,7 @@ function fixture(t) {
       .map(name => JSON.parse(fs.readFileSync(path.join(outbox, name), "utf8")));
   const book = () => JSON.parse(fs.readFileSync(bookFile, "utf8"));
   const tick = ms => t.mock.timers.tick(ms);
-  return { boot, names, pending, book, bookFile, outbox, logs, tick };
+  return { home, boot, names, pending, book, bookFile, outbox, logs, tick };
 }
 
 const fault = () => Object.assign(Error("模拟原子替换失败"), { code: "EIO" });
@@ -112,6 +114,7 @@ test("周期首次投递失败：不先推进；恢复时只补一回并排到�
   assert.equal(first.timer.next, timer.due + 6000);
   assert.deepEqual(book().timers, [{ ...timer, due: first.timer.next }]);
   assert.equal(call("take", { ids: [first.id] }).fired.length, 1);
+  call("ack", { ids: [first.id] });
   tick(999);
   assert.deepEqual(pending(), []);
   tick(1);
@@ -119,6 +122,60 @@ test("周期首次投递失败：不先推进；恢复时只补一回并排到�
   assert.equal(next.timer.due, first.timer.next);
   assert.notEqual(next.id, first.id);
 });
+
+for (const target of ["对话目录", "删除记录", "对话保存时间"])
+  test(`到点时${target}暂不可读：保留原约，恢复只补一回，真删后仍退约`, async t => {
+    const { home, boot, tick, pending, book } = fixture(t),
+      chatsHome = path.join(home, "对话"),
+      marker = path.join(chatsHome, "删除记录.json"),
+      { exists, routes } = createChats({ chatsHome: () => chatsHome, route: handle => handle }),
+      call = boot(start, exists),
+      timer = call("set", { to: "c", due: start + 100, every: 1000 }),
+      { file } = await routes["POST /api/chats/save"]({ conversation: { id: timer.to }, savedAt: start });
+    const chatFile = path.join(chatsHome, file),
+      original = fs.readFileSync(chatFile);
+    // 新保存已落盘、旧删除记录尚未撤去时，必须比较对话的保存时间。
+    if (target === "对话保存时间") fs.writeFileSync(marker, JSON.stringify({ deleted: { [timer.to]: start - 1 } }));
+    else fs.writeFileSync(marker, JSON.stringify({ deleted: { other: start } }));
+    const [method, failingPath] =
+      target === "对话目录" ? ["readdirSync", chatsHome] : target === "删除记录" ? ["readFileSync", marker] : ["openSync", chatFile];
+    const read = fs[method],
+      attempts = [];
+    t.mock.method(fs, method, (file, ...args) => {
+      if (file === failingPath) {
+        attempts.push(Date.now());
+        if (attempts.length === 1) throw Object.assign(Error("模拟读取失败"), { code: "EIO" });
+      }
+      return read(file, ...args);
+    });
+
+    tick(100);
+    assert.deepEqual(attempts, [timer.due]);
+    assert.deepEqual(book().timers, [timer], "读不到不等于已删除，约簿须保留原到点");
+    assert.deepEqual(call("list").timers, [timer]);
+    assert.deepEqual(pending(), []);
+    tick(retry - 1);
+    assert.deepEqual(attempts, [timer.due], "沿现有退避重试，不忙等");
+    tick(1);
+    assert.deepEqual(attempts, [timer.due, timer.due + retry]);
+    const notices = pending();
+    assert.equal(notices.length, 1);
+    const [notice] = notices;
+    assert.equal(notice.timer.due, timer.due);
+    assert.equal(notice.timer.late, retry);
+    assert.equal(notice.timer.next, timer.due + 6000);
+    assert.deepEqual(book().timers, [{ ...timer, due: notice.timer.next }]);
+    assert.deepEqual(call("take", { ids: [notice.id, notice.id] }).fired, [notice]);
+    call("ack", { ids: [notice.id] });
+    assert.deepEqual(pending(), []);
+
+    assert.deepEqual(await routes["POST /api/chats/delete"]({ id: timer.to }), { removed: 1 });
+    // 留一份早于删除的副本，模拟墓碑已提交、正文没能清干净。
+    if (target === "对话保存时间") fs.writeFileSync(chatFile, original);
+    tick(notice.timer.next - Date.now());
+    assert.deepEqual(book().timers, []);
+    assert.deepEqual(pending(), []);
+  });
 
 for (const claimed of [false, true])
   test(`投递成功但约簿保存失败：重启不重投${claimed ? "已经认领" : "尚未认领"}的那一回`, t => {
@@ -140,6 +197,7 @@ for (const claimed of [false, true])
     assert.deepEqual(call("list").timers, [next, later]);
     if (claimed) {
       assert.deepEqual(call("take", { ids: [first.id, first.id] }).fired, [first]);
+      call("ack", { ids: [first.id] });
       assert.deepEqual(pending(), []);
       assert.deepEqual(names(), [`${first.id}.json.taken`]);
     }
@@ -160,7 +218,9 @@ for (const claimed of [false, true])
     assert.deepEqual(book().timers, [{ ...timer, due: first.timer.next }]);
     assert.ok(names().every(name => !name.endsWith(".taken")));
     assert.deepEqual(call("take", { ids: [first.id] }).fired, claimed ? [] : [first]);
+    if (!claimed) call("ack", { ids: [first.id] });
     assert.deepEqual(call("take", { ids: [second.id] }).fired, [second]);
+    call("ack", { ids: [second.id] });
     tick(first.timer.next - Date.now());
     assert.equal(pending().length, 1);
     assert.equal(pending()[0].timer.due, first.timer.next);
@@ -180,6 +240,7 @@ test("周期回执已认领、写簿跨过数个周期：先按原回执续排�
   tick(100);
   const [first] = pending();
   call("take", { ids: [first.id] });
+  call("ack", { ids: [first.id] });
   tick(retry);
   assert.deepEqual(pending(), []);
   assert.equal(call("list").timers[0].due, first.timer.next);
@@ -286,6 +347,7 @@ test("约簿损坏仍可领取已经投递的消息，并保留认领凭据直�
   const waited = await call("wait", {});
   assert.deepEqual(waited.fired, [notice], "约簿损坏时 wait 仍能读到落盘的通知");
   assert.deepEqual(call("take", { ids: [notice.id] }).fired, [notice]);
+  call("ack", { ids: [notice.id] });
   assert.ok(names().includes(`${notice.id}.json.taken`), "簿损坏时不能丢弃可能用于去重的认领凭据");
   assert.equal(fs.readFileSync(bookFile, "utf8"), "{broken");
   // 恢复簿后重新核对，才可清理已退休的凭据。
@@ -302,7 +364,27 @@ test("刚启动时约簿正常、随后无写操作直接损坏：领取仍保�
   const [notice] = pending();
   fs.writeFileSync(bookFile, "{external damage");
   assert.deepEqual(call("take", { ids: [notice.id] }).fired, [notice]);
+  call("ack", { ids: [notice.id] });
   assert.ok(names().includes(`${notice.id}.json.taken`), "旧内存簿不能决定已损坏约簿的回执是否可清");
+});
+
+test("约簿序号为畸形 JSON 对象时仍可领取已投递回报", t => {
+  const { boot, bookFile, tick, pending, names } = fixture(t);
+  const call = boot();
+  call("set", { to: "c", due: start + 100, every: 1000 });
+  tick(100);
+  const [notice] = pending();
+  const invalid = JSON.stringify({ seq: { toString: null }, timers: [] });
+  fs.writeFileSync(bookFile, invalid);
+  assert.deepEqual(call("take", { ids: [notice.id] }).fired, [notice]);
+  call("ack", { ids: [notice.id] });
+  assert.ok(names().includes(`${notice.id}.json.taken`));
+  assert.deepEqual(call("take", { ids: [notice.id] }).fired, []);
+  assert.throws(() => call("list"), /约簿损坏/);
+  assert.equal(fs.readFileSync(bookFile, "utf8"), invalid);
+  fs.writeFileSync(bookFile, JSON.stringify({ seq: 1, timers: [] }));
+  assert.deepEqual(call("list").timers, []);
+  assert.ok(!names().includes(`${notice.id}.json.taken`));
 });
 
 test("到点回报未写完就断线：原件仍在，下一页可重新认领", t => {
@@ -314,10 +396,12 @@ test("到点回报未写完就断线：原件仍在，下一页可重新认领",
   assert.deepEqual(call("take", { ids: [notice.id] }, "close").fired, [notice]);
   assert.deepEqual(pending(), [notice]);
   assert.deepEqual(call("take", { ids: [notice.id] }).fired, [notice]);
+  assert.deepEqual(pending(), [notice], "响应写完但页面还未落盘，原件仍在");
+  call("ack", { ids: [notice.id] });
   assert.deepEqual(pending(), []);
 });
 
-test("回报已写完、认领凭据暂时写不成：不重复递送，修复后自动补记", t => {
+test("页面确认落盘、认领凭据暂时写不成：不重复递送，修复后自动补记", t => {
   const { boot, tick, pending, names } = fixture(t),
     call = boot();
   call("set", { to: "c", due: start + 100 });
@@ -330,6 +414,7 @@ test("回报已写完、认领凭据暂时写不成：不重复递送，修复�
     return rename(from, to);
   });
   assert.deepEqual(call("take", { ids: [notice.id] }).fired, [notice]);
+  call("ack", { ids: [notice.id] });
   assert.deepEqual(pending(), [notice]);
   assert.deepEqual(call("take", { ids: [notice.id] }).fired, []);
   tick(retry);

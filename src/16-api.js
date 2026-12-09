@@ -71,7 +71,11 @@ function reserveTokens(profile, amount) {
 // 记下花掉的墨。记在此刻表里的那一份上：请求开工时拿住的模型对象，作答途中可能已被配置同步整份换掉，记在旧的上就丢了。
 // kind 是用量簿里记在哪一类（见 noteUsage）
 /** @param {Profile} profile @param {UsageKind} [kind] @returns {Profile} 记上账的那一份 */
-function spendTokens(profile, amount, kind = "main") {
+function spendTokens(profile, amount, kind = "main", scope = bootstrap.store) {
+  if (scope !== bootstrap.store) {
+    noteUsage(kind, amount, scope?.root);
+    return profile;
+  }
   const live = profiles().find(p => p.id === profile.id) || profile;
   live.usedTokens = Math.max(0, Number(live.usedTokens || 0)) + amount;
   noteSpend(live.id, amount);
@@ -89,25 +93,58 @@ function localDay(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 /** @param {UsageKind} kind */
-function noteUsage(kind, amount) {
+function noteUsage(kind, amount, root = bootstrap.store?.root) {
   if (!(amount > 0)) return;
-  const key = `${localDay()}|${kind}`;
-  usagePending.set(key, (usagePending.get(key) || 0) + amount);
+  const pending = usagePending.get(root) || new Map(),
+    key = `${localDay()}|${kind}`;
+  pending.set(key, (pending.get(key) || 0) + amount);
+  usagePending.set(root, pending);
   usageTimer ||= setTimeout(flushUsage, 3000);
+}
+// 已成批的用量留在本机，按批次独立存放：不同页面不会相互覆盖，桥接按 batchId 去重。
+const USAGE_BATCH_PREFIX = "yan-usage-batch:";
+function rememberUsageBatch(batch) {
+  try {
+    localStorage.setItem(USAGE_BATCH_PREFIX + batch.batchId, JSON.stringify(batch));
+  } catch {}
+}
+function forgetUsageBatch(batch) {
+  try {
+    localStorage.removeItem(USAGE_BATCH_PREFIX + batch.batchId);
+  } catch {}
+}
+function recoverUsageBatches(root) {
+  try {
+    const known = new Set(usageBatches.map(batch => batch.batchId));
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(USAGE_BATCH_PREFIX)) continue;
+      const batch = JSON.parse(localStorage.getItem(key) || "null");
+      if (batch?.root !== root || !batch?.batchId || key !== USAGE_BATCH_PREFIX + batch.batchId || known.has(batch.batchId)) continue;
+      if (!Array.isArray(batch.items)) continue;
+      known.add(batch.batchId);
+      usageBatches.push(batch);
+    }
+  } catch {}
 }
 async function flushUsage(leaving = false) {
   clearTimeout(usageTimer);
   usageTimer = 0;
   // 一个批次一旦形成就固定内容和编号。响应丢失时重发原批次，而不是把数值
   // 混回 usagePending 生成新编号（那会把已落盘的用量重复记账）。
-  if (usagePending.size) {
-    const items = [...usagePending].map(([key, amount]) => ({ day: key.split("|")[0], kind: key.split("|")[1], amount }));
-    usageBatches.push({ batchId: uid(), items });
-    usagePending = new Map();
+  const scope = bootstrap.store,
+    root = scope?.root;
+  for (const [owner, pending] of usagePending) {
+    const items = [...pending].map(([key, amount]) => ({ day: key.split("|")[0], kind: key.split("|")[1], amount })),
+      batch = { root: owner, batchId: uid(), items };
+    usageBatches.push(batch);
+    rememberUsageBatch(batch);
+    usagePending.delete(owner);
   }
-  if (!usageBatches.length) return;
+  recoverUsageBatches(root);
+  if (!usageBatches.some(batch => batch.root === root)) return;
   if (leaving) {
-    for (const batch of usageBatches)
+    for (const batch of usageBatches.filter(batch => batch.root === root))
       fetch("/api/usage/add", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -119,17 +156,27 @@ async function flushUsage(leaving = false) {
   // 刷新用量卡与三秒定时器可能同时触发；只让一条发送循环操作队首。
   if (usageFlushing) return usageFlushing;
   usageFlushing = (async () => {
-    while (usageBatches.length) {
+    while (scope === bootstrap.store) {
+      const batch = usageBatches.find(batch => batch.root === root);
+      if (!batch) break;
       try {
-        await bridge("/api/usage/add", usageBatches[0]);
-        usageBatches.shift();
+        await bridge("/api/usage/add", batch);
+        usageBatches.splice(usageBatches.indexOf(batch), 1);
+        forgetUsageBatch(batch);
       } catch {
         usageTimer ||= setTimeout(flushUsage, 30000);
         break;
       }
     }
-  })().finally(() => (usageFlushing = null));
+  })().finally(() => {
+    usageFlushing = null;
+    if (usageUnsent()) usageTimer ||= setTimeout(flushUsage, 30000);
+  });
   return usageFlushing;
+}
+function usageUnsent() {
+  const root = bootstrap.store?.root;
+  return usagePending.has(root) || usageBatches.some(batch => batch.root === root);
 }
 /** @param {Profile} profile */
 function quotaExhausted(profile) {
@@ -324,7 +371,7 @@ async function requestChat(profile, messages, signal, overrides = {}) {
           : undefined
   };
   const extras = {
-    ...(overrides.tools ? { tools: overrides.tools, ...(overrides.toolChoice ? { toolChoice: overrides.toolChoice } : {}) } : {}),
+    ...(overrides.tools ? { tools: overrides.tools } : {}),
     // probe 是探档位时故意送的、不存在的一档，原样送出去让接口报错（见 probeReasoningLevels）
     ...(overrides.reasoning === "probe" ? { reasoning_effort: "probe" } : reasoningFields(profile, overrides.reasoning))
   };
@@ -597,7 +644,10 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
         lines.push(buffer);
         buffer = "";
       }
+      const eventLimit = 32 * 1024 * 1024;
+      if (buffer.length > eventLimit) throw Error("单个模型事件超过大小限制");
       for (const line of lines) {
+        if (line.length > eventLimit) throw Error("单个模型事件超过大小限制");
         if (!line) {
           dataLines = [];
           continue;
@@ -605,6 +655,7 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
         if (!line.startsWith("data:")) continue;
         dataLines.push(line.slice(5).replace(/^ /, ""));
         const data = dataLines.join("\n").trim();
+        if (data.length > eventLimit) throw Error("单个模型事件超过大小限制");
         if (!data) continue;
         if (data === "[DONE]") {
           ended = true;

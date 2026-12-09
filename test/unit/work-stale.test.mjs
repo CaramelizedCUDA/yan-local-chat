@@ -94,3 +94,93 @@ test("并发下载到同一个名字：各落一份，不互相覆盖", async ()
     server.close();
   }
 });
+
+// 编辑器读完整原文，不带行号、不截断；保存沿用原来的 CAS 与编码。
+test("编辑器完整读取 CRLF，保存保留 BOM 与换行", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt");
+  fs.writeFileSync(file, "\ufeffone\r\ntwo\r\n");
+  const read = await call("read", { editor: true });
+  assert.equal(read.text, "one\ntwo\n");
+  assert.equal(read.encoding, "utf-8-bom");
+  const saved = await call("write", { editor: true, seen: read.sig, content: "one\nTHREE\n" });
+  assert.match(saved.sig, /^[0-9a-f]{16}$/);
+  assert.equal(fs.readFileSync(file, "utf8"), "\ufeffone\r\nTHREE\r\n");
+});
+
+test("编辑器不得写回被 Agent 修改的原件", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt");
+  const read = await call("read", { editor: true });
+  fs.writeFileSync(file, "agent\n");
+  const saved = await call("write", { editor: true, seen: read.sig, content: "mine\n" });
+  assert.equal(saved.stale, true);
+  assert.equal(fs.readFileSync(file, "utf8"), "agent\n");
+});
+
+test("编辑器拒绝截断、混合换行及缺少指纹的覆盖", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt");
+  for (const content of ["x".repeat(200001), "one\r\ntwo\n"]) {
+    fs.writeFileSync(file, content);
+    const read = await call("read", { editor: true });
+    assert.equal(read.sig, undefined);
+    await call("write", { editor: true, content: "mine" });
+    assert.equal(fs.readFileSync(file, "utf8"), content);
+  }
+});
+
+// 编辑框里的字按 LF 数；写回时再补 CRLF。按含 CR 的字数卡，刚存好的文件会在下一次打开时报超限。
+test("CRLF 文本的编辑上限按编辑框字数算，存回后仍能打开", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt"),
+    line = "x".repeat(199999);
+  // 原文 200001 字节，编辑框里 200000 字
+  fs.writeFileSync(file, `${line}\r\n`);
+  const read = await call("read", { editor: true });
+  assert.equal(read.text, `${line}\n`);
+  const saved = await call("write", { editor: true, seen: read.sig, content: `${line}\n` });
+  assert.match(saved.sig, /^[0-9a-f]{16}$/);
+  assert.equal(fs.readFileSync(file, "utf8"), `${line}\r\n`);
+  const again = await call("read", { editor: true });
+  assert.equal(again.text, `${line}\n`);
+});
+
+// 读时比过的指纹到替换前这一小段：外部写入要当场作废，盘上留外部那份，回 stale 让页面保住编辑稿。
+test("比对通过后、替换之前原件被改：不覆盖，回 stale", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt"),
+    read = await call("read", { editor: true }),
+    realOpen = fs.promises.open;
+  fs.promises.open = async (target, ...rest) => {
+    // 临时件在替换前写好；这里模拟外部编辑器恰好在这一段里落盘
+    if (String(target).endsWith(".tmp")) fs.writeFileSync(file, "outside\n");
+    return realOpen.call(fs.promises, target, ...rest);
+  };
+  try {
+    const saved = await call("write", { editor: true, seen: read.sig, content: "mine\n" });
+    assert.equal(saved.stale, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "outside\n");
+    assert.equal(saved.sig, (await call("read", {})).sig);
+  } finally {
+    fs.promises.open = realOpen;
+    fs.unlinkSync(file);
+    fs.rmdirSync(root);
+  }
+});
+
+// 页面里的保存只回指纹：几千行的文件不必算一份页面不读的行级增删（4000 行样本回包约 164 KB）
+test("编辑器保存只回指纹，模型写入仍报增删行", async () => {
+  const { root, call } = setup(),
+    file = path.join(root, "a.txt");
+  fs.writeFileSync(file, "one\ntwo\n");
+  const read = await call("read", { editor: true });
+  const saved = await call("write", { editor: true, seen: read.sig, content: "one\nTWO\nthree\n" });
+  assert.deepEqual(Object.keys(saved), ["sig"]);
+  assert.match(saved.sig, /^[0-9a-f]{16}$/);
+  assert.equal(fs.readFileSync(file, "utf8"), "one\nTWO\nthree\n");
+  const tool = await call("write", { content: "one\nTWO\nthree\nfour\n" });
+  assert.equal(tool.added, 1);
+  assert.equal(tool.removed, 0);
+  assert.ok(tool.diff && Array.isArray(tool.diff.hunks), "模型工具照旧带行级差异");
+});

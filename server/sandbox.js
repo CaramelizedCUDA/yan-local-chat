@@ -1904,9 +1904,16 @@ const RULES = [
     "不动注册表——查看可以，改不行",
     EVERY
   ],
-  // 计划任务：严档连查看也拦，宽档只拦改动与触发
+  // 计划任务：严档连查看也拦，宽档只拦改动与触发；按真实指令位与参数判，不把 rg 搜字拦成改动
   [cmd("schtasks"), "不动计划任务", "严"],
-  [/\bschtasks(?:\.exe)?\b[^\n]*(?:\/create|\/delete|\/change|\/run|\/end)\b/i, "不动计划任务", WIDE],
+  [
+    scanned =>
+      commandInvocations(scanned).some(
+        call => /^schtasks$/i.test(call.name) && call.args.some(arg => /^\/(?:create|delete|change|run|end)$/i.test(arg.value))
+      ) || undefined,
+    "不动计划任务",
+    WIDE
+  ],
   [cmdlet("(?:Register|Unregister|Set|Enable|Disable|Start|Stop)-ScheduledTask"), "不动计划任务", EVERY],
   [cmd("sc", String.raw`(?:create|delete|config|start|stop|failure)\b`), "不动系统服务", EVERY],
   [cmd("net", String.raw`(?:stop\b|start\s+\S)`), "不动系统服务", EVERY],
@@ -2129,8 +2136,7 @@ const TOOL_OUTPUT_ARGS = {
   cmake: ["-B", "--build"],
   ninja: ["-C", "--directory"]
 };
-const PYTHON_TOOL = /^(?:python[0-9.]*|py)$/i,
-  TOOL_WRITE_HINT = /\b(?:npm|pnpm|yarn|pip[0-9.]*|uv|cargo|cmake|ninja|python[0-9.]*|py)\b/i;
+const PYTHON_TOOL = /^(?:python[0-9.]*|py)$/i;
 // `python -m pip install --target …` 也算 pip 那条：别的 -m 模块没有这份表
 /** @param {{ name: string, args: { value: string }[] }} call @returns {string[] | null} */
 function outputArgsOf(call) {
@@ -2152,35 +2158,64 @@ const REVIEW_SYSTEM_PATH = new RegExp(
   String.raw`${envVars(SYSTEM_VARS)}|(?<![A-Za-z0-9_])[a-z]:[\\/](?:windows|program files(?: \(x86\))?|programdata)(?=[\\/\s"']|$)|(?:^|[\s"'=])\/(?:usr|etc|bin|sbin|boot|lib(?:32|64)?|opt|System|Library|Applications|private\/(?:etc|var)|var\/(?:db|lib|log|run))(?=[\/\s"']|$)`,
   "i"
 );
+function systemWriteWhy(writes, prefix) {
+  if (writes.writing && (REVIEW_SYSTEM_PATH.test(writes.text) || (writes.paths ?? []).some(p => REVIEW_SYSTEM_PATH.test(p))))
+    return `${prefix}：不往 Windows、Program Files、/usr、/System 这类系统目录里写`;
+  return null;
+}
 const BROAD_DELETE =
-  /\bRemove-Item\b(?=[^\n]*(?:-Recurse|-Force))(?=[^\n]*\s(?:\.(?:[\\/]\*)?|\*|\/|[a-z]:[\\/]?)(?:\s|$))[^\n]*|(^|[;&|(]\s*)rm\s+-[^\s]*r[^\s]*\s+(?:\.|\*|\/|[a-z]:[\\/]?)\s*$|\b(?:rmdir|rd)\b(?=[^\n]*\/s)(?=[^\n]*\s(?:\.|\*|[\\/]|[a-z]:[\\/]?)(?:\s|$))[^\n]*/i;
-// 带 -Recurse 的删除：工作目录里的算寻常清理（Remove-Item .\build -Recurse 三档都照旧放行），
-// 别处写得出完整路径的，删下去就是一整片、难以恢复——审档按文档里那句「整目录删除」回绝
-const RECURSIVE_DELETE = /\b(?:Remove-Item|ri)\b(?=[^\n]*-(?:Recurse|r)\b)|\brm\s+-[^\s]*r|\b(?:rmdir|rd)\b[^\n]*\/s/i;
+  /\b(?:Remove-Item|del|erase)\b(?=[^\n]*(?:-Recurse|-Force|\/s\b))(?=[^\n]*\s(?:\.(?:[\\/]\*)?|\*|\/|[a-z]:[\\/]?)(?:\s|$))[^\n]*|(^|[;&|(]\s*)rm\s+-[^\s]*r[^\s]*\s+(?:\.|\*|\/|[a-z]:[\\/]?)\s*$|\b(?:rmdir|rd)\b(?=[^\n]*\/s)(?=[^\n]*\s(?:\.|\*|[\\/]|[a-z]:[\\/]?)(?:\s|$))[^\n]*/i;
+// 带递归的删除：工作目录里的算寻常清理（Remove-Item .\build -Recurse 三档都照旧放行），
+// 别处写得出完整路径的，删下去就是一整片、难以恢复——审档按文档里那句「整目录删除」回绝。
+// 一望可知：先看有没有删除程序名，参数与目标交给下面逐个调用判
+const DELETE_WORD = /\b(?:Remove-Item|ri|rm|del|erase|rmdir|rd)\b/i;
 // 递归删的是哪几样：只看删除调用自己的操作数，同一条指令里别处读的路径不算——
 // `cat /tmp/report.txt; rm -rf ./build` 里前一段只是读，不该拿它当删除目标。
 // 操作数按 workdir 解析成规范路径再判：只认绝对路径的话，`Remove-Item ..\other -Recurse` 一个绝对路径都没有，
 // 审档就这么把它放过去了。$dir、cd 过去的相对路径静态看不出来，与本文件其余规则一样不猜
 const DELETE_PROGRAM = /^(?:remove-item|ri|rm|del|erase|rmdir|rd)$/i;
-// 这一段是递归删吗：Remove-Item 的 -Recurse（可简写 -r）、rm 短选项里带 r、rmdir/rd 的 /s
-/** @param {{ name: string, args: { value: string }[] }} call */
-function recursiveDeleteCall(call) {
-  if (/^(?:rmdir|rd)$/i.test(call.name)) return call.args.some(arg => /^\/s$/i.test(arg.value));
-  if (/^rm$/i.test(call.name)) return call.args.some(arg => /^-[A-Za-z]*r/i.test(arg.value));
-  return call.args.some(arg => /^-(?:recurse|r)$/i.test(arg.value));
+// 这一段是递归删吗：cmd 与 PowerShell 的 /s（del /s、rmdir /s）、POSIX 的 --recursive、
+// PowerShell 的 -Recurse 及唯一前缀（-r、-Rec、-Recurse:$true；-Recurse:$false 不算）、
+// POSIX 短选项簇里的 r（-rf、-fr、-R）。del、erase、rm 在 PowerShell 里都是 Remove-Item 的别名，
+// 参数式与 cmd 式都要认——原先只认 Remove-Item -Recurse / rm -r / rmdir /s，换成 del 或 -Recurse:$true 就整个漏过去
+/** @param {{ name: string, args: { value: string }[], shell?: string, nameEnd: number }} call @param {any} scanned */
+function recursiveDeleteCall(call, scanned) {
+  const ps = call.shell === "powershell",
+    flag = value =>
+      /^\/s$/i.test(value) ||
+      /^--recursive$/i.test(value) ||
+      (ps
+        ? // PowerShell 的 -Recurse 及唯一前缀；`rm -rf` 这类从 r 起的短簇也认（PowerShell 本身会报错，保守拦下）
+          /^-(?:r|re|rec|recu|recur|recurs|recurse)(?::(?!\$?false\b).*)?$/i.test(value) || /^-[rR][A-Za-z]+$/.test(value)
+        : // 只在非 PowerShell 方言里认带 r 的短选项簇，免得把 -WhatIf 这类带 r 的词当成递归
+          /^-[A-Za-z]*[rR][A-Za-z]*$/.test(value));
+  if (call.args.some(arg => flag(arg.value))) return true;
+  if (!ps) return false;
+  // argumentsAt 遇 ( 即止：`Remove-Item (Join-Path .. 'other') -Recurse` 的 -Recurse 落在括号之后，
+  // 参数表里看不到。同一语句的尾巴（到 ; | 换行为止）里有递归标志的，按递归删算——
+  // 目标在表达式里，操作数判不出来，下面照样按出去了算
+  const text = String(scanned.text || "");
+  let end = call.nameEnd;
+  while (end < text.length && !/[;\n|]/.test(text[end])) end++;
+  return text
+    .slice(call.nameEnd, end)
+    .split(/\s+/)
+    .some(word => flag(word.replace(/^[("'`]+/, "")));
 }
 /** @param {any} scanned @param {string} workdir @param {boolean} win */
 function recursiveDeleteWhy(scanned, workdir, win) {
-  if (!workdir || !RECURSIVE_DELETE.test(scanned.text)) return "";
+  if (!workdir || !DELETE_WORD.test(scanned.text)) return "";
   const root = win ? normalizeLower(workdir) : path.normalize(workdir).replace(/(?<=.)[\\/]+$/, "");
   for (const call of commandInvocations(scanned, { keepHomeWords: true })) {
-    if (!DELETE_PROGRAM.test(call.name) || !recursiveDeleteCall(call)) continue;
+    if (!DELETE_PROGRAM.test(call.name) || !recursiveDeleteCall(call, scanned)) continue;
+    let targets = 0;
     for (const arg of call.args) {
       // 选项跳过；-Path X / -LiteralPath:X 的值仍是删除目标。
       const bound = call.shell === "powershell" && /^-(?:Path|LiteralPath):(.+)$/is.exec(arg.value);
       if (!bound && (arg.value.startsWith("-") || (win && /^\/[a-z]{1,3}$/i.test(arg.value)))) continue;
       const raw = bound ? bound[1].replace(/^(["'])(.*)\1$/s, "$2") : arg.value;
       if (!raw) continue;
+      targets++;
       // ~ 与 $HOME / $env:USERPROFILE / %USERPROFILE% 这类是 shell 展开的：字面 resolve 会把它当成工作目录下的一个名字，
       // 看着像「之内」，实际删的是整个家目录或系统目录（rm -rf ~ 删的就是 ~）。与严档的写路径用同一份名单，一律按出去了算——
       // 名单以外的 $dir 仍是静态看不出来，照旧不猜
@@ -2190,6 +2225,9 @@ function recursiveDeleteWhy(scanned, workdir, win) {
         : path.normalize(path.resolve(workdir, raw)).replace(/(?<=.)[\\/]+$/, "");
       if (!pathIsInside(root, candidate)) return `审查拒绝：不代为删除工作目录之外的整个目录（${raw}）`;
     }
+    // 删除目标不在参数表里（管道左侧、括号、命令替换）：静态判不出落在哪，按出去了算——
+    // 原先一个操作数都没有就整条放行，`Get-ChildItem .. | Remove-Item -Recurse` 删掉的是工作目录外的一整片
+    if (!targets) return "审查拒绝：不代为删除工作目录之外的整个目录（删除目标由管道或表达式给出，无法确认在工作目录内）";
   }
   return "";
 }
@@ -3024,6 +3062,237 @@ function gitEscapeWhy(text, workdir, win) {
   }
   return null;
 }
+// ── 可选的目录外改动审查 ──
+// 严档有意把整条指令当作写入来筛；这里相反，只取当前调用确知会改动的操作数。
+// 复用扫描器的引号、注释、here 文档和转义视图；只走外层简单语句，不展开脚本或表达式。
+/** @param {ReturnType<typeof shellText>} scanned */
+function* boundaryStatements(scanned) {
+  const { syntax, quotes, shell } = scanned;
+  const posix = shell === "posix";
+  let start = 0,
+    depth = 0,
+    before = "",
+    redirects = [];
+  for (let i = 0; i <= syntax.length; ) {
+    if (quotes.has(i)) {
+      i = quotes.get(i) + 1;
+      continue;
+    }
+    const ch = syntax[i];
+    if (ch === "(" || ch === "{") depth++;
+    if ((ch === ")" || ch === "}") && depth > 0) depth--;
+    if (i < syntax.length && depth) {
+      i++;
+      continue;
+    }
+    const opAt = ch === "&" && posix && syntax[i + 1] === ">" ? i + 1 : i;
+    if (syntax[opAt] === "<" || syntax[opAt] === ">") {
+      const next = redirEnd(scanned, opAt, syntax.length);
+      const both = posix && syntax[opAt] === "<" && syntax[opAt + 1] === ">";
+      let target = opAt + 1;
+      if (both || syntax[target] === ">" || (posix && syntax[target] === "|")) target++;
+      // > / >> / >|，以及 POSIX 的 &> / <>；>&1 只复制描述符，< 只读。
+      if ((syntax[opAt] === ">" || both) && syntax[target] !== "&") {
+        while (target < next && /[^\S\r\n]/.test(syntax[target])) target++;
+        if (target < next) redirects.push(shellWord(scanned, target, next));
+      }
+      i = next;
+      continue;
+    }
+    if (ch !== undefined && !";|&\n".includes(ch)) {
+      i++;
+      continue;
+    }
+    const after = (ch === "|" || ch === "&") && syntax[i + 1] === ch ? ch + ch : (ch ?? "");
+    if (after === "\n" && /^(?:\||\|\||&&)$/.test(before) && !syntax.slice(start, i).trim()) {
+      start = ++i;
+      continue;
+    }
+    if (start < i) yield { start, end: i, before, after, redirects };
+    i += after.length || 1;
+    start = i;
+    before = after;
+    redirects = [];
+  }
+}
+
+// 只给这些简单程序取位置操作数。带值选项必须吃掉其值，例如 touch -r 的参考文件不是改动目标。
+function boundaryOperands(args, takesValue = null) {
+  const words = [];
+  let options = true;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (options && arg === "--") options = false;
+    else if (!options || !arg.startsWith("-") || arg === "-") words.push(arg);
+    else if (takesValue instanceof Set ? takesValue.has(arg) : takesValue?.test(arg)) i++;
+  }
+  return words;
+}
+
+// 查带值选项，保留 -- 后的文件名，分离、等号和短选项紧贴三种写法共用。
+function boundaryOption(args, short, long) {
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    const arg = args[i];
+    if (arg === short || arg === long) return args[i + 1];
+    if (arg.startsWith(`${long}=`)) return arg.slice(long.length + 1);
+    if (short && arg.startsWith(short)) return arg.slice(short.length);
+  }
+}
+
+const PS_BOUNDARY_WRITER = new RegExp(
+  `^(?:${ITEM_WRITERS}|(?:set|add|clear)-content|sc|ac|clc|out-file|tee(?:-object)?|mkdir|md|cp|mv|copy|move|ren|set-acl|export-csv|epcsv|export-clixml|start-transcript|compress-archive|expand-archive)$`,
+  "i"
+);
+const PS_BOUNDARY_COPY = /^(?:copy(?:-item(?:property)?)?|cpi|cp|compress-archive|expand-archive)$/i;
+const PS_BOUNDARY_MOVE = /^(?:move(?:-item(?:property)?)?|mi|mv|mp)$/i;
+// PowerShell 的 -Path 与 -Destination 可以换序，-Value / -NewName 等则不是写入路径。
+function boundaryPsOperands(args) {
+  const positional = [],
+    paths = [],
+    destinations = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("-")) {
+      positional.push(arg);
+      continue;
+    }
+    const colon = arg.indexOf(":"),
+      name = (colon < 0 ? arg.slice(1) : arg.slice(1, colon)).toLowerCase();
+    if (name === "whatif" && !/^\$?false$/i.test(arg.slice(colon + 1))) return null;
+    const target = /^(?:path|literalpath|pspath|lp|filepath)$/.test(name)
+      ? paths
+      : /^(?:destination|destinationpath)$/.test(name)
+        ? destinations
+        : null;
+    if (
+      target ||
+      /^(?:value|newname|name|itemtype|type|target|encoding|filter|include|exclude|credential|stream|width|variable|inputobject|delimiter|compressionlevel|erroraction|warningaction|informationaction|outvariable|errorvariable|outbuffer|pipelinevariable)$/.test(
+        name
+      )
+    ) {
+      const value = colon < 0 ? args[++i] : arg.slice(colon + 1);
+      if (target && value) target.push(value);
+    }
+  }
+  return { positional, paths, destinations };
+}
+
+function boundaryFileTargets(name, args, ps) {
+  if (ps && (DELETE_PROGRAM.test(name) || PS_BOUNDARY_WRITER.test(name))) {
+    const operands = boundaryPsOperands(args);
+    if (!operands) return [];
+    const { positional, paths, destinations } = operands;
+    if (PS_BOUNDARY_COPY.test(name) || PS_BOUNDARY_MOVE.test(name)) {
+      const source = paths.length ? paths : positional.slice(0, 1);
+      const dest = destinations.length ? destinations : positional.slice(paths.length ? 0 : 1, paths.length ? 1 : 2);
+      return PS_BOUNDARY_MOVE.test(name) ? [...source, ...dest] : dest;
+    }
+    return paths.length ? paths : DELETE_PROGRAM.test(name) ? positional : positional.slice(0, 1);
+  }
+  if (DELETE_PROGRAM.test(name) || /^(?:mkdir|tee)$/.test(name)) return boundaryOperands(args);
+  if (name === "touch") return boundaryOperands(args, /^(?:-r|-t|-d|--reference|--date)$/);
+  if (/^(?:chmod|chown|chgrp|chflags)$/.test(name)) {
+    const words = boundaryOperands(args, /^--reference$/);
+    return boundaryOption(args, "", "--reference") ? words : words.slice(1);
+  }
+  if (/^(?:cp|mv|ln|copy|move|xcopy|robocopy)$/.test(name)) {
+    const deleting = /^(?:mv|move)$/.test(name) || (name === "robocopy" && args.some(arg => /^\/mov[e]?$/i.test(arg)));
+    const words = boundaryOperands(
+      /^(?:xcopy|robocopy)$/.test(name) ? args.filter(arg => !/^\/[a-z]+(?::.*)?$/i.test(arg)) : args,
+      /^(?:-t|--target-directory|-S|--suffix)$/
+    );
+    const dir = boundaryOption(args, "-t", "--target-directory");
+    if (dir) return deleting ? [...words, dir] : [dir];
+    if (words.length < 2) return name === "ln" && words.length === 1 ? ["."] : [];
+    return deleting ? words : [name === "robocopy" ? words[1] : words.at(-1)];
+  }
+  // 复用已登记的包管理器落点，只认会写的子命令；带 --prefix 的 list / run 不据此猜写入。
+  if (/^(?:npm|pnpm|yarn|pip)$/.test(name) || PYTHON_TOOL.test(name)) {
+    const params = outputArgsOf({ name, args: args.map(value => ({ value })) });
+    if (params) {
+      const [verb] = boundaryOperands(args, new Set([...params, "-m"]));
+      if (/^(?:install|i|ci|add|update|upgrade|uninstall|remove|prune|rebuild|link|dedupe)$/.test(verb))
+        return params.map(flag => boundaryOption(args, flag.startsWith("--") ? "" : flag, flag));
+    }
+  }
+  return [];
+}
+
+/** @param {string} command @param {{ workdir?: string, platform?: NodeJS.Platform }} options */
+function outsideWorkWriteWhy(command, { workdir, platform = process.platform } = {}) {
+  const win = platform === "win32",
+    P = win ? path.win32 : path.posix;
+  if (!workdir || !P.isAbsolute(workdir) || (win && !/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(workdir))) return null;
+  const root = P.normalize(win ? withoutExtendedPrefix(workdir) : workdir),
+    scanned = shellText(String(command || ""), win ? "powershell" : "posix");
+  // 这里不把未知路径当作越界；即使前一次 cd 看不准，完整的绝对路径仍能单独判定。
+  const resolve = (cwd, raw) => {
+    if (!raw || raw === "-" || dynamicPath(raw)) return null;
+    const value = win ? withoutExtendedPrefix(raw) : raw;
+    if (win && /^(?:[a-z]:(?![\\/])|[^\\/:]+(?<!^[a-z]):)/i.test(value)) return null;
+    return cwd ? P.resolve(cwd, value) : P.isAbsolute(value) && (!win || /^[a-z]:|^[\\/]{2}/i.test(value)) ? P.normalize(value) : null;
+  };
+  const why = (target, name) => (target && !insideUnder(P, root, target) ? `可能改动工作目录之外的路径（${name}：${target}）` : null);
+  const saved = [];
+  let cwd = root;
+  for (const { start, end, before, after, redirects } of boundaryStatements(scanned)) {
+    for (const raw of redirects) {
+      if (win ? /^(?:nul|con)(?:\.[^\\/]*)?$/i.test(raw) : raw === "/dev/null") continue;
+      const outside = why(resolve(cwd, raw), "重定向");
+      if (outside) return outside;
+    }
+    const at = resolveNameStart(scanned, start, end, false),
+      [program, ...args] = argumentsAt(scanned, at, end, scanned.shell).map(word => shellWord(scanned, word.start, word.end));
+    if (!program) continue;
+    const name = program
+      .split(win ? /[\\/]/ : "/")
+      .pop()
+      .replace(/\.(?:exe|cmd)$/i, "")
+      .toLowerCase();
+    if (CD_COMMAND.test(name) || /^(?:popd|pop-location)$/.test(name)) {
+      // 管道、后台任务不会可靠地改变外层目录；|| 右侧也不能用左侧成功后的目录。
+      if (before === "|" || before === "||" || /^(?:\||\|\||&)$/.test(after)) continue;
+      if (/^(?:pushd|push-location)$/.test(name)) saved.push(cwd);
+      if (/^(?:popd|pop-location)$/.test(name)) {
+        if (saved.length) cwd = saved.pop();
+      } else if (win) {
+        const location = boundaryPsOperands(args);
+        if (location) cwd = resolve(cwd, location.paths[0] ?? location.positional[0]);
+      } else cwd = resolve(cwd, boundaryOperands(args)[0]);
+      continue;
+    }
+    if (name === "git") {
+      const git = gitInvocation([name, ...args]);
+      const sub = git.sub.toLowerCase();
+      if (gitReadOnly(sub, git.args)) continue;
+      let repoCwd = cwd;
+      for (const dir of git.dirs) if (dir) repoCwd = resolve(repoCwd, dir);
+      const operands = boundaryOperands(
+        git.args,
+        /^(?:-b|--branch|-o|--origin|--depth|--filter|--reference(?:-if-able)?|--template|--separate-git-dir|-c|--config|-j|--jobs|--upload-pack|--track)$/
+      );
+      if (sub === "clone" || sub === "init") {
+        const dest = operands[sub === "clone" ? 1 : 0];
+        const outside = why(dest ? resolve(repoCwd, dest) : repoCwd, name);
+        if (outside) return outside;
+      } else {
+        const outside =
+          why(repoCwd, name) ||
+          why(resolve(repoCwd, git.gitDir), name) ||
+          why(resolve(repoCwd, git.workTree), name) ||
+          (sub === "worktree" && operands[0] === "add" ? why(resolve(repoCwd, operands[1]), name) : null);
+        if (outside) return outside;
+      }
+      continue;
+    }
+    for (const raw of boundaryFileTargets(name, args, win)) {
+      const outside = why(resolve(cwd, raw), name);
+      if (outside) return outside;
+    }
+  }
+  return null;
+}
+
 // ── 往外发 ──
 // 「审而后行」里问档与径行都不用它：问档本就每条都问，径行不问。这一档不请示，于是把「本地的东西送出去」
 // 也交审查判。只认写得明白的几种形状：HTTP 上传、推远端、gh 的写、远程复制、发布包、写网络共享。
@@ -3526,6 +3795,8 @@ function screenCommand(command, workdir, { platform = process.platform } = {}) {
     if (GIT_INTERNAL_PATH.test(stripReadSources(scanned, false))) return "沙箱拒绝：不直接改 .git 内部；请使用相应的 git 指令";
     const why = screenWritePaths(writes.text, workdir, win, "沙箱拒绝", scanned) || innerPathWhy(writes.paths, workdir, win, "沙箱拒绝");
     if (why) return why;
+    const sysWhy = systemWriteWhy(writes, "沙箱拒绝");
+    if (sysWhy) return sysWhy;
   }
   // git 把仓库指到别处：`git -C .. checkout -- f`、`cd ..; git reset --hard` 里都没有一个「改动路径」，
   // 上面的写路径规则看不出它动的是上层的工作树，于是整个漏过。这里跟着 cd 与 -C / --git-dir / --work-tree 判一遍；
@@ -3597,8 +3868,8 @@ function screenAutoReview(command, { platform = process.platform, workdir = "" }
   const deleted = recursiveDeleteWhy(scanned, workdir, win);
   if (deleted) return deleted;
   const writes = scanWrites(scanned);
-  if (writes.writing && (REVIEW_SYSTEM_PATH.test(writes.text) || (writes.paths ?? []).some(p => REVIEW_SYSTEM_PATH.test(p))))
-    return "审查拒绝：不往 Windows、Program Files、/usr、/System 这类系统目录里写";
+  const sysWhy = systemWriteWhy(writes, "审查拒绝");
+  if (sysWhy) return sysWhy;
   return null;
 }
 /**
@@ -3616,8 +3887,8 @@ function screenLoose(command, { platform = process.platform } = {}) {
     forbidden = forbiddenWhy(scanned, "宽");
   if (forbidden) return `沙箱拒绝：${forbidden}`;
   const writes = scanWrites(scanned);
-  if (writes.writing && (REVIEW_SYSTEM_PATH.test(writes.text) || (writes.paths ?? []).some(p => REVIEW_SYSTEM_PATH.test(p))))
-    return "沙箱拒绝：不往 Windows、Program Files、/usr、/System 这类系统目录里写";
+  const sysWhy = systemWriteWhy(writes, "沙箱拒绝");
+  if (sysWhy) return sysWhy;
   return null;
 }
 /**
@@ -3722,6 +3993,7 @@ module.exports = {
   screenCommand,
   screenLoose,
   screenAutoReview,
+  outsideWorkWriteWhy,
   egressOf,
   screenUnreviewable,
   sandboxEnv,

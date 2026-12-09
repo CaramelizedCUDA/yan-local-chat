@@ -14,10 +14,11 @@
 const stage = {
   /** @type {WebSocket | null} */
   ws: null,
+  connectionKey: "",
   /** @type {Promise<void> | null} */
   locating: null,
   seq: 0,
-  /** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void }>} */
+  /** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void, timer: number }>} */
   pending: new Map(),
   /** @type {Map<string, { title: string, url: string, ctx?: string, nav?: number }>} 浏览器里开着的页，按开的先后；ctx 是所在的浏览器上下文，nav 是这一页开到第几处的代数（见 stageShowDoc） */
   tabs: new Map(),
@@ -48,8 +49,6 @@ const stage = {
   helperCtx: "",
   // 浏览器自家页的协议（edge:// 或 chrome://），连上时问一回
   scheme: "edge",
-  // 那个服务存下载的目录（桥接从参数里读的，设置 → 游目里给人看）
-  output: "",
   /** @type {{ width: number, height: number } | null} 正看的这一页视口被定死了多大；没定死是 null */
   pinned: null,
   // 执事亲手定过视口（browser_resize、setViewportSize）：「适应页面」只在这时才等它歇手后自动放开。
@@ -65,12 +64,10 @@ const stage = {
   downloads: [],
   // 下载签打开后才算看过：纸签上「下载」后的数目是没看过的
   downloadsSeen: 0,
-  /** @type {{ text: string, at: number }[]} 执事在浏览器里新近的几步，写成人话 */
-  trail: [],
-  // 执事最近一步的时刻：地址行那两字「执事」在它歇手后再留一会儿
-  lastAct: 0,
   /** @type {Set<string>} 调过浏览器、这一答还没收尾的对话 */
   usedBy: new Set(),
+  // 执事最近一步的时刻：歇手八秒内仍算「在用」（入口的立轴轻摆、放开视口都要等它）
+  lastAct: 0,
   actTimer: 0,
   // 输入法：正在组字（组字当中不挪隐藏输入框）、量光标的计时
   composing: false,
@@ -79,7 +76,8 @@ const stage = {
   port: 0,
   seen: false,
   busy: 0,
-  launching: false,
+  /** @type {Promise<void> | null} 浏览器启动中：后来的点击等同一趟 */
+  launching: null,
   width: 0,
   poll: 0,
   fitTimer: 0,
@@ -115,17 +113,21 @@ const DOCPAGE_URL = /^file:\/\/.*\/view-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3
 // 已连着时也问一回：模型若把别的页请到了前台（选签、新开），看台跟过去
 function stageLocate() {
   if (stage.locating) return stage.locating;
-  let revision = 0;
+  let revision = 0,
+    key = "";
   stage.locating = Promise.resolve(stage.activating)
     .then(() => {
       revision = stage.frontRevision;
-      return bridge("/api/stage", stageService());
+      key = stageServiceKey();
+      if (stage.ws && stage.connectionKey !== key) stageDisconnect(stage.ws);
+      return key ? bridge("/api/stage", stageService()) : { ws: "", front: "", marks: false, port: 0 };
     })
-    .then(({ ws, front, marks, port, output }) => {
+    .then(({ ws, front, marks, port }) => {
+      if (key !== stageServiceKey()) return;
+      if (stage.ws && ws && stage.ws.url !== ws) stageDisconnect(stage.ws);
       stage.marks = !!marks;
       stage.port = port;
-      stage.output = output || "";
-      if (!stage.ws) return ws ? stageConnect(ws, front) : stageSync();
+      if (!stage.ws) return ws ? stageConnect(ws, front, key) : stageSync();
       if (revision === stage.frontRevision) {
         if (front && front !== stage.front && stage.tabs.has(front)) stageShow(front);
         stage.front = front || stage.front;
@@ -133,12 +135,16 @@ function stageLocate() {
       stageSync();
     })
     .catch(() => {})
-    .finally(() => (stage.locating = null));
+    .finally(() => {
+      stage.locating = null;
+      if (key !== stageServiceKey()) void stageLocate();
+    });
   return stage.locating;
 }
 // 换到后台的那一页：先请到前台，不然它不重绘、没有画面
 /** @param {string} id */
 function stageActivate(id) {
+  workLeave();
   const activating = stageSend("Target.activateTarget", { targetId: id })
     .catch(() => {})
     .finally(() => {
@@ -149,57 +155,98 @@ function stageActivate(id) {
   stage.frontRevision++;
   stageShow(id);
 }
-/** @param {string} url @param {string} front */
-function stageConnect(url, front) {
+/** @param {WebSocket} ws */
+function stageDisconnect(ws) {
+  if (stage.ws !== ws) return;
+  stage.ws = null;
+  stage.connectionKey = "";
+  stage.tabs.clear();
+  stage.current = stage.front = stage.attached = stage.session = "";
+  stage.framed = stage.listing = false;
+  stage.markTree = null;
+  stage.markTreeAt = 0;
+  stage.marks = false;
+  stageDropHeldFrame();
+  stageResetPage();
+  for (const waiter of stage.pending.values()) {
+    clearTimeout(waiter.timer);
+    waiter.reject(Error(t("游目已断开")));
+  }
+  stage.pending.clear();
+  $("#stageFrame").removeAttribute("src");
+  if (ws.readyState < WebSocket.CLOSING) ws.close();
+  stageSync();
+}
+/** @param {string} url @param {string} front @param {string} key */
+function stageConnect(url, front, key) {
   return new Promise(resolve => {
     const ws = new WebSocket(url);
     stage.ws = ws;
-    ws.onmessage = event => stageMessage(JSON.parse(event.data));
-    // 浏览器关了（模型收工、playwright 闲置关掉）：看台清空，等下一次浏览器类的调用再来找
+    stage.connectionKey = key;
+    const current = () => stage.ws === ws && stageServiceKey() === key;
+    const timer = setTimeout(() => {
+      stageDisconnect(ws);
+      resolve();
+    }, 10000);
+    ws.onmessage = event => {
+      if (stage.ws === ws) stageMessage(JSON.parse(event.data));
+    };
     ws.onclose = () => {
-      if (stage.ws !== ws) return;
-      stage.ws = null;
-      stage.tabs.clear();
-      stage.current = stage.front = stage.attached = stage.session = "";
-      stage.framed = false;
-      stageResetPage();
-      for (const waiter of stage.pending.values()) waiter.reject(Error(t("游目已断开")));
-      stage.pending.clear();
-      $("#stageFrame").removeAttribute("src");
-      stageSync();
+      clearTimeout(timer);
+      stageDisconnect(ws);
       resolve();
     };
     ws.onopen = async () => {
+      clearTimeout(timer);
       try {
+        if (!current()) return stageDisconnect(ws);
         stage.listing = true;
         await stageSend("Target.setDiscoverTargets", { discover: true });
+        if (!current()) return stageDisconnect(ws);
         stage.listing = false;
         const { product = "" } = await stageSend("Browser.getVersion").catch(() => ({}));
+        if (!current()) return stageDisconnect(ws);
         stage.scheme = /^Edg/.test(product) ? "edge" : "chrome";
         stage.front = front;
         stageShow(stage.tabs.has(front) ? front : [...stage.tabs.keys()].at(-1) || "");
         stageSync();
         void stageReadMarks();
       } catch {
-        ws.close();
+        stageDisconnect(ws);
+      } finally {
+        resolve();
       }
-      resolve();
     };
   });
 }
-/** @param {string} method @param {Record<string, any>} [params] @param {string} [sessionId] */
-function stageSend(method, params = {}, sessionId = "") {
+/** @param {string} method @param {Record<string, any>} [params] @param {string} [sessionId] @param {number} [timeout] */
+function stageSend(method, params = {}, sessionId = "", timeout = 30000) {
   const ws = stage.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(Error(t("游目未连上")));
   const id = ++stage.seq;
-  ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-  return new Promise((resolve, reject) => stage.pending.set(id, { resolve, reject }));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      stage.pending.delete(id);
+      reject(Error(`CDP timeout: ${method}`));
+    }, timeout);
+    stage.pending.set(id, { resolve, reject, timer });
+    try {
+      ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    } catch (error) {
+      clearTimeout(timer);
+      stage.pending.delete(id);
+      reject(error);
+    }
+  });
 }
 function stageMessage(message) {
   if (message.id) {
     const waiter = stage.pending.get(message.id);
     stage.pending.delete(message.id);
-    if (waiter) message.error ? waiter.reject(Error(message.error.message)) : waiter.resolve(message.result);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      message.error ? waiter.reject(Error(message.error.message)) : waiter.resolve(message.result);
+    }
     return;
   }
   const params = message.params || {};

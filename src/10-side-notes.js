@@ -3,6 +3,52 @@
 // ---------- 旁注：附在正文某条消息某一处的旁支小对话。它读得到正文（到所注消息为止），正文永远读不到它 ----------
 let sideThreadId = null; // 面板里正打开的旁注（内存态，刷新后收起，旁注本身仍在）
 let sideIndexFor = null; // 目录页是从哪条消息打开的：目录里「另起一条」落在它上面
+// 旁注草稿与正文一样落在 store.drafts（配置随存储根走，刷新、换页都在）：键里带对话与旁注，
+// 同一页切换、刷新重开都从这一本取。正文按对话 id 存，前缀不会撞（对话 id 不含冒号）。
+let sideDraftScope = bootstrap.store,
+  sideDraftAt = "",
+  sideDraftRevision = 0;
+/** @param {Conversation | null} c @param {Thread | null} thread */
+function sideDraftKeyFor(c, thread) {
+  return c && thread ? `${SIDE_DRAFT_PREFIX}${c.id}:${thread.id}` : "";
+}
+// 把一段旁注草稿写进 store.drafts（空即删）；对话或旁注已不在的不留
+/** @param {string} key @param {string} text */
+function storeSideDraft(key, text) {
+  if (!key) return;
+  const [id, tid] = key.slice(SIDE_DRAFT_PREFIX.length).split(":");
+  store.drafts ||= {};
+  if (text && store.conversations.some(item => item.id === id && threadsOf(item).some(t => t.id === tid)))
+    store.drafts[key] = { text, attachments: [], quote: null, updatedAt: now() };
+  else delete store.drafts[key];
+}
+// 配置同步可能带回另一页的新稿。这里只把配置投到输入框，不把旧输入框反写回去；内容没变时不碰光标。
+function syncSideDraftInput() {
+  if (!sideDraftAt || sideDraftScope !== bootstrap.store) return;
+  const input = $("#sideInput"),
+    text = normalizeDraft(store.drafts?.[sideDraftAt]).text;
+  if (!input || input.value === text) return;
+  input.value = text;
+  sideDraftRevision++;
+  grow(input);
+  renderSideSend();
+}
+/** @param {Conversation | null} c @param {Thread | null} thread */
+function switchSideDraft(c, thread) {
+  const input = $("#sideInput");
+  if (!input) return;
+  if (sideDraftScope !== bootstrap.store) {
+    sideDraftScope = bootstrap.store;
+    sideDraftAt = "";
+    input.value = "";
+  }
+  const key = sideDraftKeyFor(c, thread);
+  if (key === sideDraftAt) return;
+  sideDraftAt = key;
+  input.value = key ? normalizeDraft(store.drafts?.[key]).text : "";
+  sideDraftRevision++;
+  grow(input);
+}
 const noteCounts = new Map(); // messageId → 旁注数；参与消息签名，数量变了那条才重画
 /** @param {Conversation} c */
 function threadsOf(c) {
@@ -36,9 +82,12 @@ function sideJob(thread) {
   return thread ? requestJobs.get(`side:${thread.id}`) || null : null;
 }
 // 起一条旁注：划了一段就注在那一段上；没划（text 为空）就是就整条回复而谈——同一条回复上可以有几条
-function createThread(anchor) {
-  const c = currentConversation();
+async function createThread(anchor) {
+  const c = currentConversation(),
+    scope = bootstrap.store;
   if (!c || !anchor?.messageId) return;
+  if (!(await claimTurn(c))) return;
+  if (scope !== bootstrap.store || currentConversation() !== c || !c.messages.some(m => m.id === anchor.messageId)) return;
   const whole = !String(anchor.text || "").trim();
   const thread = {
     id: uid(),
@@ -53,6 +102,7 @@ function createThread(anchor) {
     messages: []
   };
   (c.threads ||= []).push(thread);
+  markDirty(c.id);
   saveStore();
   renderConversation(false);
   openSidePanel(thread.id);
@@ -64,7 +114,9 @@ function openSidePanel(threadId) {
   showNow($("#sidePanel"));
   renderSidePanel();
   syncActiveAnchor();
-  setTimeout(() => $("#sideInput")?.focus(), 0);
+  setTimeout(() => {
+    if (sidePanelOpen() && sideThreadId === threadId) $("#sideInput")?.focus();
+  }, 0);
 }
 // 目录页：这段对话里的旁注都列在这里，点哪条开哪条；从一条回复的「旁注」进来的，还能就那条回复另起一条
 function openSideIndex(messageId = null) {
@@ -79,6 +131,7 @@ function sidePanelOpen() {
   return !!panel && !panel.classList.contains("hidden") && !panel.classList.contains("leaving");
 }
 function closeSidePanel() {
+  switchSideDraft(null, null);
   sideThreadId = null;
   sideIndexFor = null;
   syncActiveAnchor();
@@ -208,6 +261,7 @@ function markAnchor(body, thread, ordinal) {
 function renderSidePanel() {
   const c = currentConversation(),
     thread = currentThread();
+  switchSideDraft(c, thread);
   if (!c) return closeSidePanel();
   if (!thread) return renderSideIndex(c);
   $("#sidePanel").dataset.mode = "thread";
@@ -348,6 +402,9 @@ function setupSidePanel() {
   input.addEventListener("input", () => {
     grow(input);
     renderSideSend();
+    // 只有输入才把字写进草稿；离页直接保存 store，不再拿输入框重写草稿。
+    if (sideDraftScope === bootstrap.store) storeSideDraft(sideDraftAt, input.value);
+    saveStoreSoon();
   });
   input.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -367,31 +424,19 @@ function setupSidePanel() {
     if (!thread) return;
     const source = document.querySelector(`#messages [data-message="${CSS.escape(thread.anchor.messageId)}"]`);
     if (!source) return toast(t("所注段落不在当前版本中"));
-    // 所注的话落在收着的问句截掉的那段里：先摊开
-    const bubble = source.querySelector(`mark.note-anchor[data-thread="${CSS.escape(thread.id)}"]`)?.closest(".user-bubble.more");
-    if (bubble) toggleBubble(bubble, true);
+    revealCompacted(source);
+    // 所注的话落在收着的问句截掉的那段里：先摊开。刚画的气泡还没等到 ResizeObserver，先量这一只。
+    const bubble = source.querySelector(`mark.note-anchor[data-thread="${CSS.escape(thread.id)}"]`)?.closest(".user-bubble");
+    if (bubble) {
+      measureBubble(bubble);
+      toggleBubble(bubble, true);
+    }
     scrollChatTo(source, "center");
     source.classList.remove("flash");
     void source.offsetWidth;
     source.classList.add("flash");
   };
-  $("#sideRemove").onclick = async () => {
-    const c = currentConversation(),
-      thread = currentThread();
-    if (!c || !thread) return;
-    if (
-      thread.messages.length &&
-      !(await askConfirm({ title: t("移除这条旁注？"), body: t("旁注里的问答将一并移除，正文不受影响。"), ok: t("移除") }))
-    )
-      return;
-    const job = sideJob(thread);
-    if (job) haltJob(`side:${thread.id}`, job);
-    c.threads = threadsOf(c).filter(t => t !== thread);
-    saveStore();
-    renderConversation(false);
-    if (visibleThreads(c).length) openSideIndex(thread.anchor.messageId);
-    else closeSidePanel();
-  };
+  $("#sideRemove").onclick = () => void removeSideThread();
   $("#sideMessages").addEventListener("click", async e => {
     const button = e.target.closest("[data-action]");
     if (!button) return;
@@ -402,10 +447,7 @@ function setupSidePanel() {
       message = index >= 0 ? thread.messages[index] : null;
     if (!c || !thread || !message) return;
     const action = button.dataset.action;
-    if (action === "copy") {
-      await copyText(message.content);
-      return toast(t("已复制"));
-    }
+    if (action === "copy") return void copyAndSay(message.content);
     if (sideJob(thread)) return toast(t("作答中，稍后再改"));
     if (action === "cancel-edit") {
       editingMessageId = null;
@@ -468,6 +510,28 @@ function setupSidePanel() {
     else openSideIndex(id); // 同一条消息上有几条旁注时，到目录里挑
   });
 }
+async function removeSideThread() {
+  const c = currentConversation(),
+    thread = currentThread(),
+    scope = bootstrap.store;
+  if (!c || !thread) return;
+  const live = () => scope === bootstrap.store && currentConversation() === c && currentThread() === thread;
+  if (
+    thread.messages.length &&
+    !(await askConfirm({ title: t("移除这条旁注？"), body: t("旁注里的问答将一并移除，正文不受影响。"), ok: t("移除") }))
+  )
+    return;
+  if (!live() || !(await claimTurn(c)) || !live()) return;
+  const job = sideJob(thread);
+  if (job) haltJob(`side:${thread.id}`, job);
+  c.threads = threadsOf(c).filter(t => t !== thread);
+  storeSideDraft(sideDraftKeyFor(c, thread), "");
+  markDirty(c.id);
+  saveStore();
+  renderConversation(false);
+  if (visibleThreads(c).length) openSideIndex(thread.anchor.messageId);
+  else closeSidePanel();
+}
 async function sendSide() {
   const c = currentConversation(),
     thread = currentThread();
@@ -483,8 +547,10 @@ async function sendSide() {
   }
   if (quotaBlocked(profile))
     return toast(quotaExhausted(profile) ? t("余墨已尽，请调高上限或更换模型") : t("余墨不足：进行中的对话已占去余量，请稍候"));
-  // 认领的工夫里接着写的也算上，所以到这里才取
+  // 认领期间本页续写的也算上；同步或切换换进来的稿没点过「寄」，留给人再定。
+  const draftRevision = sideDraftRevision;
   return withSideTurn(c, thread, () => {
+    if (draftRevision !== sideDraftRevision) return;
     const text = input.value.trim();
     if (!text) return;
     /** @type {Message} */
@@ -493,6 +559,7 @@ async function sendSide() {
     thread.messages.push(user, assistant);
     thread.updatedAt = now();
     input.value = "";
+    storeSideDraft(sideDraftKeyFor(c, thread), ""); // 寄出了，草稿清掉
     grow(input);
     saveStore();
     sideFollow = true;
@@ -505,8 +572,9 @@ async function sendSide() {
 // 通过之后当场落值并注册作答，才把控制权交回：两次认领若同一刻回来，后一份也能看见前一份刚起的作业。
 /** @param {Conversation} c @param {Thread} thread @param {() => any} begin */
 async function withSideTurn(c, thread, begin) {
+  const scope = bootstrap.store;
   if (!(await claimTurn(c))) return;
-  if (sideJob(thread) || currentThread() !== thread || !store.conversations.includes(c)) return;
+  if (scope !== bootstrap.store || sideJob(thread) || currentThread() !== thread || !store.conversations.includes(c)) return;
   return begin();
 }
 // 就旁注里的某一问再答：截掉从 from 起的往来（那一问之后的），另起一答。编辑后重问与重新生成都走这里
@@ -559,7 +627,7 @@ async function streamSideReply(conversation, thread, assistant, profile) {
       .slice(contextIndex + 1)
       .filter(m => m.status !== "error" && m.status !== "streaming" && ["user", "assistant"].includes(m.role));
     history = summaryMessages(contextIndex >= 0 ? main[contextIndex] : null);
-    history.push(...(await historyForApi(source, null)));
+    history.push(...(await historyForApi(source, null, undefined, readDocumentOffered(profile, conversation))));
     const own = thread.messages.filter(m => m.id !== assistant.id && m.status !== "error" && (m.role === "user" || m.content));
     own.forEach((m, index) =>
       history.push({
@@ -590,7 +658,6 @@ async function streamSideReply(conversation, thread, assistant, profile) {
       signal: job.controller.signal,
       overrides,
       tally,
-      roundLimit: toolRoundLimit(),
       kind: "side",
       onFrame
     });

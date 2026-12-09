@@ -142,6 +142,8 @@ await fetch(PAGE + "api/chats/save", {
   })
 });
 const { send, evalJs, waitFor, shot, close } = await connect();
+// 几何断言必须在明确允许动画的环境运行，不依赖 CI 主机的系统偏好。
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
 await send("Page.navigate", { url: PAGE });
 await waitFor(`!!document.querySelector('[data-conversation="trail-fold"]')`, 10000);
 await evalJs(`document.querySelector('[data-conversation="trail-fold"] .history-open').click(); true`);
@@ -208,9 +210,71 @@ await evalJs(`document.querySelector("#chatScroll").dispatchEvent(new Event("scr
 await sleep(200);
 check("once folded the button goes away", !(await foldShown()));
 
-// 帮手面板：时间线上方的题头可收；思绪限高
+// 收起的最后一帧必须和 native details 的闭合高度一致，不能等动画完才突然拿掉内外边距。
 await evalJs(`document.querySelector(".message.assistant .tool-stack > summary").click(); true`);
-await sleep(500);
+await waitFor(`!document.querySelector(".message.assistant .tool-stack")._motionAnimation`, 5000);
+const foldGeometry = await evalJs(`(async () => {
+  const stack = document.querySelector(".message.assistant .tool-stack");
+  const head = stack.querySelector(":scope > summary");
+  head.click();
+  const animation = stack._motionAnimation;
+  if (!animation) return { animated: false };
+  animation.pause();
+  animation.currentTime = animation.effect.getComputedTiming().endTime - 0.01;
+  const lastHeight = stack.getBoundingClientRect().height;
+  animation.finish();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  return { animated: true, lastHeight, closedHeight: stack.getBoundingClientRect().height, closed: !stack.open };
+})()`);
+check(
+  "folding has no layout jump at the last animation frame",
+  foldGeometry.animated && foldGeometry.closed && Math.abs(foldGeometry.lastHeight - foldGeometry.closedHeight) <= 1,
+  JSON.stringify(foldGeometry)
+);
+
+// 半途反向打开，不能从当下的高度跳回完整高度。
+await evalJs(`document.querySelector(".message.assistant .tool-stack > summary").click(); true`);
+await waitFor(`!document.querySelector(".message.assistant .tool-stack")._motionAnimation`, 5000);
+const reverseGeometry = await evalJs(`(() => {
+  const stack = document.querySelector(".message.assistant .tool-stack");
+  const head = stack.querySelector(":scope > summary");
+  head.click();
+  const closing = stack._motionAnimation;
+  if (!closing) return { animated: false };
+  closing.pause();
+  closing.currentTime = 120;
+  const before = stack.getBoundingClientRect().height;
+  head.click();
+  const opening = stack._motionAnimation;
+  if (!opening) return { animated: false };
+  opening.pause();
+  opening.currentTime = 0;
+  const after = stack.getBoundingClientRect().height;
+  opening.finish();
+  return { animated: true, before, after };
+})()`);
+check(
+  "reversing an in-flight fold starts from its current height",
+  reverseGeometry.animated && Math.abs(reverseGeometry.before - reverseGeometry.after) <= 1,
+  JSON.stringify(reverseGeometry)
+);
+await waitFor(`!document.querySelector(".message.assistant .tool-stack")._motionAnimation`, 5000);
+
+// 系统要求减少动效时，收起和展开应立即完成，不创建动画。
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+await waitFor(`matchMedia("(prefers-reduced-motion: reduce)").matches`, 5000);
+const reducedGeometry = await evalJs(`(() => {
+  const stack = document.querySelector(".message.assistant .tool-stack");
+  const head = stack.querySelector(":scope > summary");
+  head.click();
+  const closed = !stack.open && !stack._motionAnimation;
+  head.click();
+  return { closed, opened: stack.open && !stack._motionAnimation };
+})()`);
+check("reduced motion folds and unfolds immediately", reducedGeometry.closed && reducedGeometry.opened, JSON.stringify(reducedGeometry));
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+
+// 帮手面板：时间线上方的题头可收；思绪限高
 await evalJs(`document.querySelector('.tool-step-delegate[data-step-id="d1"] .tool-step-head').click(); true`);
 await waitFor(`!!document.querySelector("#helperPanelBody .sub-fold")`, 5000);
 check(
@@ -269,4 +333,5 @@ check(
 );
 await evalJs(`document.querySelector("#helperPanelBody .sub-fold").click(); true`);
 check("its head unfolds it again", !(await evalJs(`document.querySelector("#helperPanelBody .sub-trail").classList.contains("folded")`)));
+await send("Emulation.setEmulatedMedia", { features: [] });
 close();

@@ -50,7 +50,7 @@ test("整份回话：按字节限量，没超的原样交回", async () => {
 
 // 用假进程给真实的 stdout 处理器喂确定的块，不依赖 OS 管道如何合块。
 async function fakeStdio(limit) {
-  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
   const got = [],
     errors = [],
     kills = [],
@@ -185,4 +185,31 @@ test("列模型：正常那份照旧列出来", async t => {
   await model.routes["POST /api/test"](Readable.from([Buffer.from(JSON.stringify(body))]), res);
   assert.equal(res.status, 200, res.text);
   assert.equal(JSON.parse(res.text).modelFound, true);
+});
+
+test("HTTP：服务端请求的回复及通知均有独立发送时限", async () => {
+  const module = { exports: {} },
+    timers = [],
+    requireTransport = createRequire(new URL("../../server/mcp/transports.js", import.meta.url));
+  vm.runInNewContext(readFileSync(new URL("../../server/mcp/transports.js", import.meta.url), "utf8"), {
+    module,
+    require: requireTransport,
+    AbortController,
+    setTimeout: fn => {
+      timers.push(fn);
+      return {};
+    },
+    clearTimeout() {},
+    fetch: async (_url, { signal }) => {
+      throw signal.reason || Error("unexpected fetch");
+    }
+  });
+  const transport = module.exports.createTransport({ url: "https://example.test/mcp" });
+  await assert.rejects(() => transport.send({ jsonrpc: "2.0", id: 1, result: {} }));
+  await assert.rejects(() => transport.send({ jsonrpc: "2.0", method: "notifications/cancelled" }));
+  assert.equal(timers.length, 2);
+  await assert.rejects(() => transport.send({ jsonrpc: "2.0", method: "notifications/initialized" }));
+  assert.equal(timers.length, 2, "初始化继续使用握手时限");
+  await assert.rejects(() => transport.send({ jsonrpc: "2.0", id: 2, method: "tools/call" }));
+  assert.equal(timers.length, 2, "普通请求继续由客户端限时");
 });

@@ -41,10 +41,16 @@ function rewindingOver(c) {
 function checkpointBefore({ conversation, assistant }) {
   const root = isWork(conversation) && workRoot(conversation);
   if (!root || assistant.checkpoint) return Promise.resolve();
+  const scope = bootstrap.store;
   if (!checkpointing.has(assistant.id))
     checkpointing.set(
       assistant.id,
-      bridge("/api/checkpoint/take", { root, conversation: conversation.id, answer: assistant.id }, AbortSignal.timeout(600000))
+      storeBridge(
+        "/api/checkpoint/take",
+        { root, conversation: conversation.id, answer: assistant.id },
+        AbortSignal.timeout(600000),
+        "storeRoot"
+      )
         .then(done => {
           // 拍摄时这段对话已被删：册没有落下，别在消息上记一笔（日后退回会说「检查点已不在」）
           if (done.discarded) throw Error("对话已删除，不能继续执行后续文件操作");
@@ -58,21 +64,24 @@ function checkpointBefore({ conversation, assistant }) {
           if (/目录不在/.test(why)) throw Error("工作目录已不存在：重新发送这一问即可重建，或另起对话");
           throw Error(`文件检查点未能建立：${why}`);
         })
-        .finally(() => checkpointing.delete(assistant.id))
+        .finally(() => {
+          if (scope === bootstrap.store) checkpointing.delete(assistant.id);
+        })
     );
   return checkpointing.get(assistant.id) || Promise.resolve();
 }
 // 「退回」：先问桥接要动哪几件，摆给人看，点了才动。此后的改动（别的几答的、人手改的）一并退掉，都列在里头
 /** @param {Conversation} c @param {Message} message */
 async function rewindAnswer(c, message) {
-  const point = message.checkpoint;
+  const point = message.checkpoint,
+    scope = bootstrap.store;
   if (!point) return;
   if (workdirLocked(c) || rootBusyElsewhere(point.root, c.id)) return toast(t("作答中，稍后再退"));
   const key = { root: point.root, conversation: c.id, answer: message.id };
   /** @type {{ path: string, kind: "changed"|"removed"|"added" }[]} */
-  let changes;
+  let changes, version;
   try {
-    ({ changes } = await bridge("/api/checkpoint/diff", key, AbortSignal.timeout(300000)));
+    ({ changes, version } = await storeBridge("/api/checkpoint/diff", key, AbortSignal.timeout(300000), "storeRoot"));
   } catch (error) {
     return toast(t`检查点读不出：${bridgeErrorText(String(error.message || error)).slice(0, 80)}`);
   }
@@ -85,12 +94,19 @@ async function rewindAnswer(c, message) {
     body: t`${point.root} 里 ${changes.length} 件回到那一刻的样子，此后的改动（连同手改的）一并退掉：\n${lines.join("\n")}${more}`,
     ok: t("退回")
   });
-  if (!ok) return;
+  if (!ok || scope !== bootstrap.store) return;
   if (workdirLocked(c) || rootBusyElsewhere(point.root, c.id)) return toast(t("作答中，稍后再退"));
+  if (leaseClaims.has(c.id)) return toast(t("作答中，稍后再退"));
   rewinding.add(c.id);
   try {
-    const done = await bridge("/api/checkpoint/restore", key, AbortSignal.timeout(600000));
-    message.rewound = [...(message.rewound || []), { at: now(), restored: done.restored, removed: done.removed }];
+    if (!(await claimConversation(c.id, point.root, true))) return toast(t("作答中，稍后再退"));
+    if (scope !== bootstrap.store) return;
+    if (rootBusyElsewhere(point.root, c.id)) return toast(t("作答中，稍后再退"));
+    const done = await storeBridge("/api/checkpoint/restore", { ...key, version }, AbortSignal.timeout(600000), "storeRoot");
+    message.rewound = [
+      ...(message.rewound || []),
+      { at: now(), restored: done.restored, removed: done.removed, failed: done.failed.length }
+    ];
     markDirty(c.id);
     saveStore();
     if (currentId === c.id && view === "chat") renderConversation(false);
@@ -103,7 +119,12 @@ async function rewindAnswer(c, message) {
   } catch (error) {
     toast(t`未能退回：${bridgeErrorText(String(error.message || error)).slice(0, 80)}`);
   } finally {
-    rewinding.delete(c.id);
+    if (scope === bootstrap.store) {
+      rewinding.delete(c.id);
+      const lease = leaseScopes.get(c.id);
+      if (lease?.rewind) leaseScopes.set(c.id, { root: lease.root, rewind: false });
+      void syncLeases();
+    }
   }
 }
 // 退过的几回，按时刻排：退回之后的头一问冠上一句（与上一答的行迹同一个放法，见 historyForApi）。时刻定了句子就定了，前文不会因此改写
@@ -117,7 +138,9 @@ function rewindNotes(source) {
         .slice(0, 40);
       return m.rewound.map(r => ({
         at: r.at,
-        text: t`［用户已把目录里的文件退回到回答「${asked}」那一答开工前（改回、补回 ${r.restored} 件，删去 ${r.removed} 件）：那一答及其后写下的改动都已不在］`
+        text: r.failed
+          ? t`［用户尝试把目录退回到回答「${asked}」那一答开工前（改回、补回 ${r.restored} 件，删去 ${r.removed} 件，${r.failed} 件失败）：仅部分恢复，请重新核对当前文件］`
+          : t`［用户已把目录里的文件退回到回答「${asked}」那一答开工前（改回、补回 ${r.restored} 件，删去 ${r.removed} 件）：那一答及其后写下的改动都已不在］`
       }));
     })
     .sort((a, b) => (a.at < b.at ? -1 : 1));

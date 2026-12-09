@@ -1,6 +1,47 @@
 // 言 · 行迹 · 步骤：一步的卡片与就地更新、输出的露出、思绪的状态、出处；行迹里的开合
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
 // 一步的卡片：工具自己登记了画法（指令、文件、请示、差遣、计划、补言）就照它画，其余（检索、翻阅、计算、调接口、翻记忆）用下面通用的一种
+// 行迹的动作小画沿用言的笔意图标。类型由工具名决定，不靠译文或状态；陌生工具仍照常写名字。
+const TRAIL_KIND_ICONS = new Map([
+  ["run_command", "play"],
+  ["check_command", "history"],
+  ["write_file", "edit"],
+  ["edit_file", "workdiff"],
+  ["read_file", "preview"],
+  ["read_document", "preview"],
+  ["list_files", "worktree"],
+  ["search_files", "search"],
+  ["search_web", "search"],
+  ["fetch_page", "open"],
+  ["http_request", "open"],
+  ["download_file", "download"],
+  ["run_js", "code"],
+  ["set_timer", "history"],
+  ["remember", "memory"],
+  ["recall", "memory"],
+  ["forget", "strike"],
+  ["search_conversations", "search"],
+  ["read_conversation", "scroll"],
+  ["generate_image", "stage"],
+  ["ask_user", "trailask"],
+  ["fold", "trailfold"],
+  ["update_intent", "trailgraph"],
+  ["intent_gate", "trailgraph"],
+  ["mcp_describe", "trailmcp"],
+  ["mcp_call", "trailmcp"],
+  ["mcp_config", "trailmcp"],
+  ["update_plan", "trailplan"]
+]);
+// 同一个小画不会随步骤变化：首用时生成一次，长行迹逐帧更新也不反复铺笔形。
+/** @type {Map<string, string>} */
+const trailIconCache = new Map();
+/** @param {string} name @param {string} label @param {boolean} [special] */
+function trailLabelHtml(name, label, special = false) {
+  // 展开的 MCP 工具即使服务已经移除，旧行迹仍可按名字识别。
+  const icon = TRAIL_KIND_ICONS.get(name) || (name.startsWith("mcp__") ? "trailmcp" : "");
+  if (icon && !trailIconCache.has(icon)) trailIconCache.set(icon, brushIcon(icon, "trail-kind-icon"));
+  return `<span class="tool-label trail-kind-label${special ? " trail-kind-special" : ""}">${trailIconCache.get(icon) || ""}<span class="trail-kind-text">${escapeHtml(label)}</span></span>`;
+}
 /** @param {Step} step */
 function stepHtml(step) {
   const title = step.title || stepArgsTitle(step),
@@ -13,6 +54,9 @@ function stepArgsTitle(step) {
   const parsed = parseToolArguments(step.arguments);
   return parsed.ok ? String(parsed.args.query || parsed.args.url || parsed.args.name || "") : "";
 }
+// 生图备注是发给模型的提示词，不是程序拼成的摘要；旧行迹也按工具名识别。
+/** @param {Step} step */
+const stepNoteText = step => (step.name === "generate_image" ? step.note || "" : stepText(step.note));
 // 代码（或请求）在上、输出在下，与指令输出同一套折叠与「展开全部」；没有输出的列命中、网址或一句备注。
 // 默认折起：一答里几十次检索，命中全摊开要占一整屏；标题行有关键词与结果数，点开才看
 /** @param {Step} step */
@@ -42,14 +86,22 @@ function plainStepHtml(step, title) {
       : step.url
         ? `<div class="tool-note">${link(step.url, escapeHtml(safeWebUrl(step.url) || step.url))}</div>`
         : step.note
-          ? `<div class="tool-note">${escapeHtml(stepText(step.note))}</div>`
+          ? `<div class="tool-note">${escapeHtml(stepNoteText(step))}</div>`
           : "");
   const status = step.status || "done",
-    foldable = !!body,
+    shots = stepShotsHtml(step),
+    compactShots = compactTrail() && !!shots,
+    foldable = !!body || compactShots,
     folded = foldable && (step.expanded === undefined ? true : !step.expanded);
-  return `<div class="tool-step${folded ? " folded" : ""}${foldable ? " foldable" : ""}" data-tool="${escapeHtml(step.name)}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}"><div class="tool-step-head"${foldable ? ` title="${folded ? t("展开") : t("收起")}"` : ""}><span class="tool-label">${escapeHtml(step.label ? t(step.label) : toolLabel(step.name))}</span><span class="tool-title">${escapeHtml(title)}</span><span class="tool-meta" title="${status === "error" ? escapeHtml(stepText(step.result) || t("工具执行失败")) : ""}">${status === "running" ? escapeHtml(TOOLS.get(step.name)?.busy || t("查阅中")) : status === "error" ? escapeHtml(stepText(step.result) || t("失败")) : escapeHtml(stepText(step.result) || "")}</span>${stepStateHtml(status)}</div>${stepShotsHtml(step)}${body}</div>`;
+  return `<div class="tool-step${folded ? " folded" : ""}${foldable ? " foldable" : ""}${compactShots ? " compact-shots" : ""}" data-tool="${escapeHtml(step.name)}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}">${stepHeadHtml(`${trailLabelHtml(step.name, step.label ? t(step.label) : toolLabel(step.name))}<span class="tool-title">${escapeHtml(title)}</span><span class="tool-meta" title="${status === "error" ? escapeHtml(stepText(step.result) || t("工具执行失败")) : ""}">${status === "running" ? escapeHtml(TOOLS.get(step.name)?.busy || t("查阅中")) : status === "error" ? escapeHtml(stepText(step.result) || t("失败")) : escapeHtml(stepText(step.result) || "")}</span>${stepStateHtml(status)}`, foldable, folded)}${shots}${body}</div>`;
 }
-// 工具交回的画面（游目截图之类）：折起时也露着——画面就是这一步的结果；点开进图片查看器
+// 能开合的题头本身就是按钮：鼠标和键盘同走委托的 click，不另外安一个控件。
+function stepHeadHtml(inner, expandable, folded) {
+  return expandable
+    ? `<button type="button" class="tool-step-head" aria-expanded="${!folded}">${inner}</button>`
+    : `<div class="tool-step-head">${inner}</div>`;
+}
+// 工具交回的画面（游目截图之类）：普通模式折起时也露着；简约模式随详情开合。点开进图片查看器
 /** @param {Step} step */
 function stepShotsHtml(step) {
   const shots = (step.attachments || []).filter(file => file.kind === "image" && file.id);
@@ -88,6 +140,9 @@ function delegateSubState(step) {
       .join(" · ")
   };
 }
+// 开合就地改 DOM 时，也能更新这份签名；不凭节点所在面板猜它用的是哪一本台账。
+/** @type {WeakMap<Element, { html: string, hasBody: boolean, status: Step["status"] }>} */
+const stepPaints = new WeakMap();
 // 步骤按 id 就地更新：没变的节点一律不动（转圈不重启、已展开的结果不跳）；新步骤淡入上移，结果首次出现或状态翻转时只让那一条轻浮。
 // 主行迹与帮手的时间线都走这里；差遣卡片本身不整张换，交给 syncDelegateCard。animate 为假（整条刚画出来）时只记台账，不起动效
 /** @param {Step} step */
@@ -113,7 +168,9 @@ function syncStep(list, step, seen, animate = true) {
     if (hasBody && !prev.hasBody) el.classList.add("body-new");
     if (prev.status !== step.status) el.classList.add("status-new");
   }
-  seen.set(step.id, { html, hasBody, status: step.status });
+  const paint = { html, hasBody, status: step.status };
+  stepPaints.set(el, paint);
+  seen.set(step.id, paint);
 }
 // 这一答里还在做的帮手（差遣与续派的那几趟，可能同时有几名）
 /** @param {Message} message */
@@ -177,7 +234,8 @@ function workStepHtml(step, title) {
   // edit_file 的 old/new 在参数里一直都有，若照参数画，失败的那一步也会摊出一份没发生的红绿
   const parts = status === "done" ? stepDiffParts(step) : null;
   let body = "",
-    more = "";
+    more = "",
+    diffCount = "";
   // 等待确认时把整条指令完整摊开，不能只靠单行省略号让用户猜着点头；已摆在请示条上的不再摊第二份
   if (status === "pending" && inApprovalBar(step)) body = "";
   else if (status === "pending" && step.gate) body = keepGateHtml(step, !gist);
@@ -187,22 +245,30 @@ function workStepHtml(step, title) {
     const diff = stepDiffRender(step, { limit: step.full ? Infinity : DIFF_SHOW_ROWS, wrap: !!step.full });
     if (diff) {
       body = `<div class="tool-diff">${diff.html}</div>`;
-      if (diff.clipped) more = t`展开全部 · −${diff.removed} +${diff.added} 行`;
-      else if (step.full && diff.rows > DIFF_SHOW_ROWS) more = t`只看前 ${DIFF_SHOW_ROWS} 行`;
+      if (diff.clipped) {
+        more = t`展开全部 · −${diff.removed} +${diff.added} 行`;
+        diffCount = `−${diff.removed} +${diff.added}`;
+      } else if (step.full && diff.rows > DIFF_SHOW_ROWS) {
+        more = t`只看前 ${DIFF_SHOW_ROWS} 行`;
+        diffCount = String(DIFF_SHOW_ROWS);
+      }
     }
   } else if (step.output) {
     const out = clampLines(step.output, step.full);
     body = `<pre class="tool-output">${escapeHtml(out.text)}</pre>`;
     if (out.clipped) more = t`展开全部 · ${out.total} 行`;
     else if (step.full && out.total > STEP_SHOW_LINES) more = t`只看前 ${STEP_SHOW_LINES} 行`;
-  } else if (step.note && !command) body = `<div class="tool-note">${escapeHtml(stepText(step.note))}</div>`;
+  } else if (step.note && !command) body = `<div class="tool-note">${escapeHtml(stepNoteText(step))}</div>`;
   if (gist && title && status !== "pending") body = `<pre class="tool-output tool-code">${escapeHtml(title)}</pre>${body}`;
-  if (more) body += `<button type="button" class="tool-more" data-step-more>${more}</button>`;
+  if (more)
+    body += diffCount
+      ? `<button type="button" class="tool-more tool-more-diff" data-step-more aria-expanded="${!!step.full}" title="${escapeHtml(more)}" aria-label="${escapeHtml(more)}">${diffCount}</button>`
+      : `<button type="button" class="tool-more" data-step-more>${more}</button>`;
   const foldable = !!body && status !== "pending",
     // 有红绿可看的（写入、修改）默认摊开，与文件大小无关；目录清单也摊开。其余折起
-    openByDefault = status !== "error" && (!!parts || step.name === "list_files"),
+    openByDefault = !compactTrail() && status !== "error" && (!!parts || step.name === "list_files"),
     folded = foldable && (step.expanded === undefined ? !openByDefault : !step.expanded);
-  return `<div class="tool-step${folded ? " folded" : ""}${foldable ? " foldable" : ""}${step.readOnly ? " is-read-only" : ""}" data-tool="${escapeHtml(step.name)}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}"><div class="tool-step-head"${foldable ? ` title="${folded ? t("展开输出") : t("收起输出")}"` : ""}><span class="tool-label">${escapeHtml(toolLabel(step.name))}</span><span class="tool-title${command && !gist ? " tool-cmd" : ""}" title="${escapeHtml(title)}">${escapeHtml(gist || title)}</span><span class="tool-meta" title="${status === "error" ? escapeHtml(step.result || t("执行失败")) : ""}">${meta}</span>${stepStateHtml(status)}</div>${body}</div>`;
+  return `<div class="tool-step${folded ? " folded" : ""}${foldable ? " foldable" : ""}${step.readOnly ? " is-read-only" : ""}" data-tool="${escapeHtml(step.name)}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}">${stepHeadHtml(`${trailLabelHtml(step.name, toolLabel(step.name))}<span class="tool-title${command && !gist ? " tool-cmd" : ""}" title="${escapeHtml(title)}">${escapeHtml(gist || title)}</span><span class="tool-meta" title="${status === "error" ? escapeHtml(step.result || t("执行失败")) : ""}">${meta}</span>${stepStateHtml(status)}`, foldable, folded)}${body}</div>`;
 }
 // 步骤有了变动（入册、跑完、请示、帮手有进展）：照这一答此刻的样子重画，工作条与差遣面板跟着更新
 /** @param {Message} assistant */
@@ -301,30 +367,33 @@ function bindTrailEvents() {
       return resumeHelperStep(goon.dataset.helperResume || goon.closest(".tool-step")?.dataset.stepId || "");
     }
     const more = event.target.closest("[data-step-more]");
-    if (more) return showStepInFull(more.closest(".tool-step"));
+    if (more) return showStepInFull(more.closest(".tool-step"), document.activeElement === more);
     // 出处也是一块可开合的，与思绪、行迹同一种开合
     const sources = event.target.closest(".source-stack > summary");
     if (sources) {
       event.preventDefault();
       const details = sources.parentElement;
-      return setProcessDetails(details, details._motionAnimation ? !details._motionTarget : !details.open);
+      return setProcessDetails(details, details._motionAnimation ? !details._motionTarget : !details.open, true, true);
     }
     // 差遣的签不在此列：点它是去右侧开面板，不是折叠（见 openHelperPanel）
     const head = event.target.closest(".tool-step.foldable > .tool-step-head");
-    if (!head || event.target.closest("a, button")) return;
+    if (!head || event.target.closest("a, button") !== head) return;
     const el = head.parentElement,
       step = stepInView(el.dataset.stepId);
     // 指令输出默认折起，开合记在步骤上，重画不丢
     const wasFolded = el.classList.contains("folded");
     if (step) {
+      const paint = stepPaints.get(el),
+        current = paint && paint.html === stepHtml(step);
       step.expanded = wasFolded;
       thawStep(step);
+      if (current) paint.html = stepHtml(step);
     }
     morphHeight(el, () => el.classList.toggle("folded", !wasFolded));
-    head.title = wasFolded ? t("收起输出") : t("展开输出");
+    head.setAttribute("aria-expanded", String(wasFolded));
     saveStoreSoon();
   };
-  const showStepInFull = el => {
+  const showStepInFull = (el, restoreFocus) => {
     const step = stepInView(el?.dataset.stepId);
     if (!step) return;
     step.full = !step.full;
@@ -338,6 +407,7 @@ function bindTrailEvents() {
     morphHeight(el, () => {
       el.className = next.className;
       el.innerHTML = next.innerHTML;
+      if (restoreFocus) el.querySelector("[data-step-more]")?.focus({ preventScroll: true });
     });
     void loadThumbnails(el);
   };
@@ -363,9 +433,9 @@ function bindTrailEvents() {
     const summary = event.target.closest(".change-summary");
     if (!summary) return;
     const files = summary.parentElement.querySelector(".change-files"),
-      closed = files.classList.toggle("hidden");
-    files.classList.toggle("opening", !closed);
-    summary.setAttribute("aria-expanded", String(!closed));
+      open = files.classList.contains("hidden");
+    morphHeight(summary.parentElement, () => files.classList.toggle("hidden", !open));
+    summary.setAttribute("aria-expanded", String(open));
   });
   // 思绪与行迹的开合：正文、旁注面板与差遣面板同一套——用户亲手开合的记在消息上，流式期间的自动开合就不再替他动
   const onProcessToggle = event => {
@@ -377,22 +447,33 @@ function bindTrailEvents() {
     // 用户亲手动了，程序排着的那次自动收起作废
     clearTimeout(details._settleTimer);
     details._settleTimer = null;
-    // 时间线里各轮的思绪与帮手各轮的步骤不记在消息上；用户开合过的记一笔，就地更新时不再替它开合
-    if (details.classList.contains("trail-reasoning") || details.classList.contains("sub-steps")) {
+    // 只有主答的首段思绪会从独立块移入时间线：记在消息自己的字段上，不借给后面的思绪。
+    const first = details.hasAttribute("data-first-thought");
+    // 其余各轮的思绪与帮手各轮的步骤留在节点上，就地更新时不再替它开合。
+    if (!first && (details.classList.contains("trail-reasoning") || details.classList.contains("sub-steps"))) {
       details.dataset.touched = "1";
-      return setProcessDetails(details, nextOpen);
+      return setProcessDetails(details, nextOpen, true, true);
     }
     const id = details.closest("[data-message]")?.dataset.message,
       side = !!details.closest("#sideMessages"),
       c = currentConversation(),
       message = (side ? currentThread()?.messages : c?.messages)?.find(item => item.id === id);
-    if (!message) return setProcessDetails(details, nextOpen);
+    if (!message) return setProcessDetails(details, nextOpen, true, true);
     const reasoning = details.classList.contains("reasoning"),
       unread = reasoning && details.hasAttribute("data-cold-reasoning");
-    message[reasoning ? "reasoningTouched" : "toolsTouched"] = true;
-    message[reasoning ? "reasoningOpen" : "toolsOpen"] = nextOpen;
+    if (first) {
+      message.firstThoughtOpen = nextOpen;
+      // 旧记录的独立思绪也用过这对字段；在还没有行迹时，它们不可能属于后段。
+      if (!message.steps?.length) {
+        delete message.reasoningOpen;
+        delete message.reasoningTouched;
+      }
+    } else {
+      message[reasoning ? "reasoningTouched" : "toolsTouched"] = true;
+      message[reasoning ? "reasoningOpen" : "toolsOpen"] = nextOpen;
+    }
     saveStoreSoon();
-    setProcessDetails(details, nextOpen, !unread);
+    setProcessDetails(details, nextOpen, !unread, true);
     if (unread && nextOpen && c) void warmInView(c, message);
   };
   for (const pane of panes) pane.addEventListener("click", onProcessToggle);

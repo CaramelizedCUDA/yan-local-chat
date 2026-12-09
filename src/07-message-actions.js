@@ -13,8 +13,7 @@ const MESSAGE_ACTIONS = {
     brush: "copy",
     busy: true,
     run: async ({ message }) => {
-      await copyText(message.content);
-      toast(t("已复制"));
+      await copyAndSay(message.content);
     }
   },
   note: { brush: "note", busy: true, run: ({ message }) => openSideIndex(message.id) },
@@ -66,9 +65,8 @@ const MESSAGE_ACTIONS = {
     brush: "forward",
     run: async ({ c, message }) => {
       if (conversationDry(c)) return toast(t("余墨已尽，请调高上限或更换模型"));
-      const profile = activeProfile();
-      if (!profile) return openSettings("models");
-      if (quotaBlocked(profile)) return toast(t("余墨已尽，请调高上限或更换模型"));
+      const profile = composeProfile(c);
+      if (!profile) return;
       await resumeHelpers(c);
       await resumeAnswer(c, message, profile);
     }
@@ -95,7 +93,16 @@ async function handleMessageAction(event) {
 // 续写一答：手点「继续生成」，或这一答断着时帮手回报到了（见 wakeWithReports；auto 表明是后者，不是用户亲手开工）
 /** @param {Conversation} c @param {Message} message @param {Profile} profile @param {{ auto?: boolean }} [options] */
 async function resumeAnswer(c, message, profile, { auto = false } = {}) {
-  if (!(await preparing(() => prepareTurn(c, { auto })))) return;
+  // 只等这一条消息的上一趟收尾，不占发送闸；人仍可去别的对话开工或切版本。
+  const settling = replySettlements.get(message);
+  if (settling) await settling.catch(() => {});
+  if (
+    !c.messages.includes(message) ||
+    !(await preparing(() => prepareTurn(c, { auto }))) ||
+    !c.messages.includes(message) ||
+    conversationRunning(c.id)
+  )
+    return;
   foldRelayTail(c, message);
   message.status = "streaming";
   message.error = "";
@@ -111,10 +118,10 @@ async function regenerateAt({ c, index }) {
   if (conversationDry(c)) return toast(t("余墨已尽，请调高上限或更换模型"));
   const userIndex = [...c.messages.slice(0, index)].map(m => m.role).lastIndexOf("user");
   if (userIndex < 0) return;
-  const profile = activeProfile();
-  if (!profile) return openSettings("models");
-  if (quotaBlocked(profile)) return toast(t("余墨已尽，请调高上限或更换模型"));
-  if (!(await preparing(() => prepareTurn(c)))) return;
+  const profile = composeProfile(c);
+  if (!profile) return;
+  const target = c.messages[index];
+  if (!(await preparing(() => prepareTurn(c))) || c.messages[index] !== target || conversationRunning(c.id)) return;
   forkTail(c, userIndex + 1);
   const assistant = newAssistant(profile);
   c.messages.push(assistant);
@@ -130,15 +137,15 @@ async function saveEditedMessage(conversation, index, value) {
     old = conversation.messages[index],
     attachments = (old.attachments || []).filter(file => !editingDropped.has(file.id));
   if (!text && !attachments.length) return toast(t("尚未落笔"));
-  const profile = activeProfile();
-  if (!profile) return openSettings("models");
-  if (quotaBlocked(profile)) return toast(t("余墨已尽，请调高上限或更换模型"));
+  const profile = composeProfile(conversation);
+  if (!profile) return;
   if (text === old.content && attachments.length === (old.attachments || []).length) {
     editingMessageId = null;
     renderConversation(false);
     return;
   }
-  if (!(await preparing(() => prepareTurn(conversation)))) return;
+  if (!(await preparing(() => prepareTurn(conversation))) || conversation.messages[index] !== old || conversationRunning(conversation.id))
+    return;
   // 旧问题连同它后面的回答整段留作一个版本；新问题沿用原来的引文，附件除去改问时摘掉的
   forkTail(conversation, index);
   const message = { ...old, id: uid(), content: text, ...(old.attachments ? { attachments } : {}), timestamp: now() };
@@ -155,6 +162,21 @@ async function saveEditedMessage(conversation, index, value) {
   render(true);
   if (sidePanelOpen()) renderSidePanel();
   await streamReply(conversation, assistant, profile);
+}
+// 续答、重答、改问共用的开工前置：没有模型就开设置，这一段占了余量就照实说。
+// 余墨已尽的那一句仍由各入口自己先说（改问不看它，见 saveEditedMessage）
+/** @param {Conversation} c @returns {Profile|null} 不能开工时已提示或开了设置 */
+function composeProfile(c) {
+  const profile = activeProfile();
+  if (!profile) {
+    openSettings("models");
+    return null;
+  }
+  if (quotaBlocked(profile)) {
+    toast(t("余墨已尽，请调高上限或更换模型"));
+    return null;
+  }
+  return profile;
 }
 // 消息上的动作（复制、编辑、重答……）；编辑框里 Ctrl+Enter 保存
 function bindMessageActionEvents() {

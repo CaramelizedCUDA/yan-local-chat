@@ -221,8 +221,35 @@ module.exports = function createShell({ toolEnv }) {
   let backgroundSeq = 0;
   // 编号在桥接重启后从 bg1 重数：另记一个带这次启动标记的 key，页面刷新后重新等上时按它认，不会等到别的指令上
   const BOOT = Date.now().toString(36);
-  function startBackground(command, workdir, boxed, seatbelt = false) {
-    return enlist(spawnJob(command, workdir, boxed, seatbelt));
+  // 人的终端复用增量输出，但没有 Agent 的唤醒与长活语义：断开领取 15 秒、或总计 120 秒即收进程树。
+  const terminalLeases = new WeakMap();
+  function renewTerminalLease(job) {
+    const lease = terminalLeases.get(job);
+    if (!lease || job.exitCode !== null) return;
+    clearTimeout(lease.timer);
+    lease.timer = setTimeout(
+      () => {
+        job.timedOut = true;
+        killTree(job.child);
+      },
+      Math.max(0, Math.min(15000, lease.deadline - Date.now()))
+    );
+    lease.timer.unref();
+  }
+  function startBackground(command, workdir, boxed, seatbelt = false, terminal = false) {
+    const job = enlist(spawnJob(command, workdir, boxed, seatbelt));
+    if (terminal) {
+      // 这条是人的终端起的：交付时按到达先后合成一条流（见 backgroundReport），与 lease 在不在无关
+      job.terminal = true;
+      const lease = { deadline: Date.now() + 120000, timer: null };
+      terminalLeases.set(job, lease);
+      renewTerminalLease(job);
+      job.ended.then(() => {
+        clearTimeout(lease.timer);
+        terminalLeases.delete(job);
+      });
+    }
+    return job;
   }
   // 起进程、接住两路输出，先不编号：前台指令也这样起，跑完了就不占编号与名额，转入后台时才登记（enlist）
   function spawnJob(command, workdir, boxed, seatbelt = false) {
@@ -233,20 +260,25 @@ module.exports = function createShell({ toolEnv }) {
         command,
         child,
         exitCode: null,
+        timedOut: false,
         started: Date.now(),
         grew: Date.now(),
-        // 两路输出各留最近一截；base 是已裁掉的字数、read 是已交出去的位置（都按从头算的绝对位置记，裁了也对得上）
-        text: { out: "", err: "" },
-        base: { out: 0, err: 0 },
-        read: { out: 0, err: 0 }
+        // 两路输出各留最近一截；all 是按到达先后合成的同一条，终端的输出要照着它显示，
+        // 不能把 stdout、stderr 各自归堆再拼。base 是已裁掉的字数、read 是已交出去的位置（都按从头算的绝对位置记，裁了也对得上）
+        text: { out: "", err: "", all: "" },
+        base: { out: 0, err: 0, all: 0 },
+        read: { out: 0, err: 0, all: 0 }
       };
     const take = (key, chunk) => {
-      job.text[key] += chunk.toString("utf8");
-      job.grew = Date.now();
-      const cut = job.text[key].length - WORK_OUTPUT_LIMIT * 4;
-      if (cut > 0) {
-        job.text[key] = job.text[key].slice(cut);
-        job.base[key] += cut;
+      const text = chunk.toString("utf8");
+      for (const slot of [key, "all"]) {
+        job.text[slot] += text;
+        job.grew = Date.now();
+        const cut = job.text[slot].length - WORK_OUTPUT_LIMIT * 4;
+        if (cut > 0) {
+          job.text[slot] = job.text[slot].slice(cut);
+          job.base[slot] += cut;
+        }
       }
     };
     child.stdout.on("data", chunk => take("out", chunk));
@@ -308,8 +340,37 @@ module.exports = function createShell({ toolEnv }) {
       killTree(job.child);
       return { job, report: null };
     }
-    if (why !== "ended") enlist(job);
-    return { job, report: { ...(await backgroundReport(job, 0)), ...(why === "ended" ? {} : { handedOff: why }) } };
+    // 在等待内结束的不编号，也就没有下一回可取：交最后的一截，与不带 ticket 的老路一致（报错与结论多在末尾）。
+    // 转入后台的仍按游标一批批交，下一回从实际交到的位置接着取。
+    if (why === "ended") return { job, report: finalReport(job) };
+    enlist(job);
+    return { job, report: { ...(await backgroundReport(job, 0)), handedOff: why } };
+  }
+  // 前台指令结束时的这份回报：没有编号，不说「可再取」；缓冲里被裁掉的前面那截照实报省略。
+  // 切在行首，读起来是整行；一行就超了才硬切。
+  function finalReport(job) {
+    const piece = (key, stderr = false) => {
+      let text = (stderr && process.platform === "win32" ? decodeClixml(job.text[key]) : job.text[key]).replace(ANSI, ""),
+        skipped = job.base[key];
+      if (text.length > WORK_OUTPUT_LIMIT) {
+        const cut = text.length - WORK_OUTPUT_LIMIT,
+          line = text.indexOf("\n", cut),
+          at = line >= 0 && line - cut <= WORK_OUTPUT_LIMIT / 2 ? line + 1 : cut;
+        skipped += at;
+        text = text.slice(at);
+      }
+      return (skipped ? `…（前面 ${skipped} 字已省略）\n` : "") + text;
+    };
+    return {
+      id: job.id,
+      key: job.key,
+      running: job.exitCode === null,
+      exitCode: job.exitCode,
+      stdout: piece("out"),
+      stderr: piece("err", true),
+      durationMs: Date.now() - job.started,
+      ...(job.timedOut ? { timedOut: true } : {})
+    };
   }
   function releaseForeground(ticket) {
     const release = releases.get(String(ticket || ""));
@@ -317,27 +378,79 @@ module.exports = function createShell({ toolEnv }) {
     return { released: !!release };
   }
   // 等到指令结束、输出停了一会儿（服务器起好了往往就不再出声）或时间到；交出去的是上次取过之后的新输出
-  async function backgroundReport(job, waitMs, consume = true) {
+  async function backgroundReport(job, waitMs, res, watchSeq = 0) {
     const start = Date.now(),
       until = start + waitMs;
-    while (Date.now() < until && job.exitCode === null && Date.now() - Math.max(job.grew, start) < 1500)
+    while (!res?.destroyed && Date.now() < until && job.exitCode === null && Date.now() - Math.max(job.grew, start) < 1500)
       await new Promise(resolve => setTimeout(resolve, 200));
-    const fresh = key => {
-      const text = job.text[key].slice(Math.max(0, job.read[key] - job.base[key]));
-      if (consume) job.read[key] = job.base[key] + job.text[key].length;
-      return text;
+    if (res && job.reporting && !res.destroyed) {
+      let close;
+      const closed = new Promise(resolve => (close = resolve));
+      res.once("close", close);
+      try {
+        while (job.reporting && !res.destroyed) await Promise.race([job.reporting, closed]);
+      } finally {
+        res.removeListener("close", close);
+      }
+    }
+    if (res?.destroyed) return;
+    // 一次交一段：从上次交到的位置起，至多 WORK_OUTPUT_LIMIT 字；交付到哪儿才把游标推到哪儿，下一回接着取，
+    // 不把没交出去的那截悄悄跳过去。缓冲把还没交的那截挤掉了才报省略，并说清多少字没留住。
+    const piece = (key, stderr = false) => {
+      const start = Math.max(job.read[key], job.base[key]),
+        skipped = job.read[key] < job.base[key] ? job.base[key] - job.read[key] : 0,
+        full = job.text[key].slice(start - job.base[key]);
+      let text = full;
+      if (text.length > WORK_OUTPUT_LIMIT) {
+        // 切在行尾，读起来是整行；一行就超了才硬切
+        const cut = text.lastIndexOf("\n", WORK_OUTPUT_LIMIT);
+        text = text.slice(0, cut >= WORK_OUTPUT_LIMIT / 2 ? cut + 1 : WORK_OUTPUT_LIMIT);
+      }
+      const shown = (stderr && process.platform === "win32" ? decodeClixml(text) : text).replace(ANSI, "");
+      return {
+        text: (skipped ? `…（前面 ${skipped} 字已省略）\n` : "") + shown,
+        next: start + text.length,
+        more: text.length < full.length
+      };
     };
-    const out = fresh("out"),
-      err = fresh("err");
-    return {
+    // 人的终端按桥接收到的先后显示两路输出：all 就是这条合并流，stderr 不再另交一份。
+    const terminal = job.terminal === true,
+      out = piece(terminal ? "all" : "out"),
+      err = terminal ? null : piece("err", true);
+    const report = {
       id: job.id,
       key: job.key,
       running: job.exitCode === null,
       exitCode: job.exitCode,
-      stdout: shownOutput(out),
-      stderr: shownOutput(err, true),
-      durationMs: Date.now() - job.started
+      stdout: out.text + (out.more && !terminal ? "\n…（还有后续输出，可再取）" : ""),
+      stderr: err ? err.text + (err.more ? "\n…（还有后续输出，可再取）" : "") : "",
+      // 这一轮没交完：终端据此接着领取，别把「进程已退出」当成「输出已交齐」
+      ...(out.more || err?.more ? { more: true } : {}),
+      durationMs: Date.now() - job.started,
+      ...(job.timedOut ? { timedOut: true } : {}),
+      ...(job.stopped ? { stopped: true } : {})
     };
+    const end = {
+      out: terminal ? job.read.out : out.next,
+      err: terminal ? job.read.err : err.next,
+      all: terminal ? out.next : job.read.all
+    };
+    if (!res) job.read = end;
+    else {
+      // 查看与监听共用一份输出：一次只交一份，写完才推进到这份快照的末尾；断线就让下一请求照旧领取。
+      let release;
+      job.reporting = new Promise(resolve => (release = resolve));
+      onResponseSettled(res, finished => {
+        if (finished) {
+          job.read = end;
+          // 监听回报记下获选的序号，分清让位的旧监听与写回报时刚接入的新监听。
+          if (!report.running) job.reported ||= watchSeq || true;
+        }
+        job.reporting = null;
+        release();
+      });
+    }
+    return report;
   }
   // 尚未把编号交给页面便断开：无人能再凭编号叫停它，立即撤去并收掉进程。
   function discardBackground(job) {
@@ -348,7 +461,7 @@ module.exports = function createShell({ toolEnv }) {
   // 桥接退出（正常退与信号终止）时的收口在模块那层，见上面的 armExitHooks
   // check_command：取后台指令的新输出；stop 时先收掉它（最多等三秒）
   // key：页面收口时带上（编号在桥接重启后重数，不带 key 可能收到别的指令上）
-  async function checkBackground(id, stop, waitMs, key = "") {
+  async function checkBackground(id, stop, waitMs, key, res) {
     const job = backgroundJobs.get(String(id || ""));
     if (!job || (key && job.key !== key))
       throw Error(
@@ -356,6 +469,11 @@ module.exports = function createShell({ toolEnv }) {
           ? `编号为 ${id} 的后台指令结束得久，后起的指令又多，结果没能留住`
           : `没有编号为 ${id} 的后台指令（桥接重启过，或已被后起的指令挤出记录的话，之前的后台指令已随之结束）`
       );
+    // 终端的领取必须带自己的 key，不能借编号续租另一条指令。
+    if (terminalLeases.has(job)) {
+      if (key !== job.key) throw Error("终端指令编号已失效");
+      if (!stop) renewTerminalLease(job);
+    }
     if (stop && job.exitCode === null) {
       // 模型亲手结束的：三秒里进程没退出时也记下，稍后真退出了照「已停止」收口、不再叫醒它
       job.stopped = true;
@@ -368,45 +486,39 @@ module.exports = function createShell({ toolEnv }) {
         });
       });
     }
-    const report = await backgroundReport(job, waitMs);
-    // 模型自己看到它结束了：不必再叫醒一回
-    if (!report.running) job.reported = true;
-    return report;
+    return backgroundReport(job, waitMs, res);
   }
-  // 等后台指令结束再回话：页面据此叫醒模型，模型挂上就能收尾去睡，不必轮询。结束只报一回——
-  // 几处页面都在等、或刷新后重新等上的，后来的接手，先前的作罢（superseded）；报过的不再报（reported）；
-  // 记录不存在或 key 对不上时回 lost；若仍记得该编号曾被淘汰，也带 evicted
-  // 模型自己用 check_command 看到它结束了的，也算报过（reported，带上退出码，页面只把签改成已结束）
+  // 等后台指令结束再回话：页面据此叫醒模型，不必轮询。后挂的监听优先，先前的等到回报写完才作罢；
+  // 若优先的监听断开，由还在等的接替。模型自己用 check_command 看到它结束也算报过（页面只改签，不叫醒）。
   async function watchBackground(id, key, signal, res) {
     const job = backgroundJobs.get(String(id || ""));
     if (!job || (key && job.key !== key)) return { id, lost: true, ...(evictedJobs.has(String(id)) ? { evicted: true } : {}) };
-    if (job.reported) return { id, reported: true, exitCode: job.exitCode };
-    const ticket = (job.watchTicket = (job.watchTicket || 0) + 1);
-    let stop;
-    const aborted = new Promise(resolve => {
-      stop = () => resolve(null);
-      if (signal?.aborted) stop();
-      else signal?.addEventListener("abort", stop, { once: true });
-    });
-    const superseded = () => ticket !== job.watchTicket || signal?.aborted || res.destroyed;
+    const reported = () => ({ id, reported: true, exitCode: job.exitCode });
+    if (job.reported) return reported();
+    const watches = (job.watches ??= new Set()),
+      seq = (job.watchSeq = (job.watchSeq || 0) + 1);
+    let leave;
+    const gone = new Promise(resolve => (leave = resolve));
+    const stop = () => {
+      watches.delete(gone);
+      leave();
+    };
+    watches.add(gone);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
     try {
-      await Promise.race([job.ended, aborted]);
-      // 另一页的完成回报还在写：等它写完或断开再判断，不抢同一份输出。
-      while (job.reporting && !superseded()) await Promise.race([job.reporting, aborted]);
-      if (superseded()) return { id, superseded: true };
-      if (job.reported) return { id, reported: true, exitCode: job.exitCode };
-      let release;
-      job.reporting = new Promise(resolve => (release = resolve));
-      onResponseSettled(res, finished => {
-        if (finished) {
-          job.reported = true;
-          for (const key of ["out", "err"]) job.read[key] = job.base[key] + job.text[key].length;
-        }
-        job.reporting = null;
-        release();
-      });
-      return { ...(await backgroundReport(job, 0, false)), command: job.command, ...(job.stopped ? { stopped: true } : {}) };
+      await Promise.race([job.ended, gone]);
+      while (!signal?.aborted && !res.destroyed) {
+        if (job.reported) return typeof job.reported === "number" && job.reported > seq ? { id, superseded: true } : reported();
+        // 先等正在写的响应结清；否则等最后挂上的监听领取或离开。
+        const pending = job.reporting || [...watches].at(-1);
+        if (pending === gone)
+          return { ...(await backgroundReport(job, 0, res, seq)), command: job.command, ...(job.stopped ? { stopped: true } : {}) };
+        await Promise.race([pending, gone]);
+      }
+      return { id, superseded: true };
     } finally {
+      stop();
       signal?.removeEventListener("abort", stop);
     }
   }
@@ -421,6 +533,7 @@ module.exports = function createShell({ toolEnv }) {
     checkBackground,
     watchBackground,
     // 还有后台指令在跑：言.exe 起的桥接据此不随页面退出（见 server.js 的 --exit-with-page）
+    shellRunning: () => runningShells.size > 0,
     backgroundRunning: () => [...backgroundJobs.values()].some(job => job.exitCode === null)
   };
 };

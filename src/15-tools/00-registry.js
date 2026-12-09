@@ -1,6 +1,10 @@
 // 言 · 工具注册表：一件工具一份登记，写明给谁用、什么性质、怎么执行、行迹怎么画、带给下一问怎么说
 // 本目录各段与 src/ 下其余各段一样，由桥接按路径顺序拼进同一个闭包；无需模块系统。
 const MIN_TOOL_STATUS_MS = 240;
+// 已进入工具而尚未记下结果的有副作用步骤；只需跟着步骤活，不另存一份作业状态。
+/** @type {WeakSet<Step>} */
+const unsettledEffects = new WeakSet();
+const TOOL_RESULT_CHARS = 60000;
 // 说给模型听的话（description 与参数）不在登记里，在 prompts/tools.js，按工具名对上；日后外来的工具（接口卡、MCP）自带 schema。
 // 交给模型的工具定义、执行、行迹卡片、摘要、出处都从这张表派生：加一件工具，只需在本目录加一份登记、在 prompts/tools.js 加一段说明
 /**
@@ -9,9 +13,10 @@ const MIN_TOOL_STATUS_MS = 240;
  * @property {Message} assistant 页面上的那一答（帮手的步骤也画在它的行迹里）
  * @property {AbortSignal} signal
  * @property {Set<string>} [offered] 这一轮交给模型的工具名：不在其中的一律不执行
+ * @property {Map<string, string>} [offeredMcp] 本答给出的 MCP 工具身份
  * @property {boolean} [lookup] 旁注：只查不改（按需给的 MCP 只放只读的几件）
  * @property {Map<string, string>} [memory] 主答已读到的各类记忆版本，随成功写入或冲突回话更新
- * @property {Map<string, string>} [memoryUpdates] 本批工具交回的版本，整批完成后才算模型读过
+ * @property {Map<string, string>} [memoryUpdates] 本批工具交回的已读凭据（整类的版本，或按条记的那几条），整批完成后才算模型读过
  *
  * @typedef {Object} OfferContext 此处给不给某件工具，看这几样
  * @property {Conversation} conversation
@@ -52,11 +57,12 @@ const MIN_TOOL_STATUS_MS = 240;
  * @property {(el: Element, step: Step, prev: { status: string } | undefined) => boolean} [sync] 卡片就地更新，返回真即已画好；不写或返回假则变了就整张换
  * @property {(step: Step) => string} [approval] 请示条的内容
  * @property {true | ((step: Step) => string)} [digest] 带给下一问的一行；true 用通用写法，不写即不带
- * @property {(step: Step, opts: { latest: boolean, budget?: number }) => Promise<Record<string, any>>|Record<string, any>|null} [replay] 作答途中从外面递进来的话（补言、回报、传话）：
+ * @property {(step: Step, opts: { latest: boolean, budget?: number, readable?: boolean }) => Promise<Record<string, any>>|Record<string, any>|null} [replay] 作答途中从外面递进来的话（补言、回报、传话）：
  *   写成给模型的一条消息。当场递上（latest，附件整份带上）与往后重装这一答（见 answerParts，只带摘要）都经它，模型往后读到的与当时一字不差；给 null 即无可重装
  * @property {boolean} [coda] 收尾前递的话（收尾前对照结论图）：它是这一答最后一步时（放了行、没再动手），之前那段话仍作答复，这一步画在它之后、不进行迹
  * @property {(step: Step) => Source[]} [sources] 答末「出处」里列的条目
  * @property {boolean} [mcp] 由 MCP 服务登记的（配置一变就整批换掉）
+ * @property {string} [mcpIdentity] MCP 原始身份与参数/权限语义
  */
 // 内置工具的分组：预设按组挑（一件件挑太碎），设置里照这个次序列
 const TOOL_GROUPS = {
@@ -71,6 +77,9 @@ const TOOL_GROUPS = {
 };
 /** @type {Map<string, Tool>} 按登记先后排，交给模型时也是这个次序 */
 const TOOLS = new Map();
+// 与本答的工具定义一起存活，不向模型发送内部身份，也不跨答积累。
+/** @type {WeakMap<object, string>} */
+const mcpOfferIdentity = new WeakMap();
 /** @param {Tool} tool */
 // 有副作用的必须留痕：下一问、续写时模型得知道自己已 POST 过、记过、传过话，不然再做一遍
 /** @param {Tool} tool */
@@ -125,10 +134,12 @@ function toolDefinitions(conversation, { sub = false, lookup = false, profile = 
       text = !ctx.work && spec.brief ? spec.brief : spec.description,
       // 外来工具自带的说明原样给，不当模板填（里头的 {{…}} 是人家的字）
       description = tool.schema ? text : fillTemplate(text, tool.vars?.(ctx));
-    tools.push({
+    const definition = {
       type: "function",
       function: { name: tool.name, description, parameters: tool.params ? tool.params(spec.parameters, ctx) : spec.parameters }
-    });
+    };
+    if (tool.mcpIdentity) mcpOfferIdentity.set(definition, tool.mcpIdentity);
+    tools.push(definition);
     ctx.offered.push(tool.name);
   }
   return tools.length ? tools : null;
@@ -140,13 +151,8 @@ function presetAllows(preset, tool) {
   if (tool.server) return !preset.mcp || preset.mcp.includes(tool.server);
   return !tool.group || !preset.tools || preset.tools.includes(tool.group);
 }
-/**
- * 跑一步：先把参数理顺（见 01-arguments.js），讲不通的原样告诉模型错在哪；理顺了交给那件工具
- * @param {Step} step
- * @param {ToolContext} ctx
- * @returns {Promise<ToolOutcome>}
- */
-async function runTool(step, ctx) {
+/** @param {Step} step @param {ToolContext} ctx @returns {ToolOutcome|null} */
+function toolAccessDenied(step, ctx) {
   const tool = TOOLS.get(step.name);
   if (!tool?.run) return { ok: false, content: t`未知工具 ${step.name}`, display: "未知工具" };
   // 没交给它的工具，它也可能照着名字调（旁注只查不改、预设只挑了几组、帮手拿不到只给主模型的）：给哪些就只认哪些
@@ -154,6 +160,23 @@ async function runTool(step, ctx) {
     return step.scope && tool.mainOnly
       ? { ok: false, content: t`${step.name} 只有主模型可用；需要它做的事写进回报里，由主模型决定。`, display: "帮手无权" }
       : { ok: false, content: t`此处没有提供 ${step.name}，只能用这一轮给出的工具。`, display: "此处未提供" };
+  // 作答途中预设改了：这一步还在旧工具表里，但已不属于当前预设，不再执行。
+  if (ctx.conversation && !presetAllows(presetOf(ctx.conversation), tool))
+    return { ok: false, content: t`${step.name} 所在的工具组已不在当前预设里，这一步不再执行。`, display: "预设已改" };
+  if (ctx.offeredMcp?.has(step.name) && ctx.offeredMcp.get(step.name) !== tool.mcpIdentity)
+    return { ok: false, content: t("MCP 工具定义已变，请重新发送这一问以刷新清单。"), display: "工具已变" };
+  return null;
+}
+/**
+ * 跑一步：先把参数理顺（见 01-arguments.js），讲不通的原样告诉模型错在哪；理顺了交给那件工具
+ * @param {Step} step
+ * @param {ToolContext} ctx
+ * @returns {Promise<ToolOutcome>}
+ */
+async function runTool(step, ctx) {
+  const denied = toolAccessDenied(step, ctx);
+  if (denied) return denied;
+  const tool = TOOLS.get(step.name);
   const parsed = parseToolArguments(step.arguments);
   if (!parsed.ok)
     return {
@@ -161,16 +184,16 @@ async function runTool(step, ctx) {
       content: t`调用 ${step.name} 的参数不是合法 JSON（${parsed.error}）。arguments 必须是一个 JSON 对象，不要加代码围栏、注释或多余的逗号，也不要把它再编码成字符串；内容过长时先精简再发。这件工具收的参数：${toolSchemaHint(step.name)}\n\n收到的原文（前 300 字）：${parsed.raw.slice(0, 300)}`,
       display: "参数解析失败"
     };
+  const { args, problems } = normalizeToolArguments(step.name, parsed.args);
+  // 这一步算不算动了手，按理顺后的参数定一次，记在步骤上：守、缓存作废、收尾重查都认这一个口径
+  step.effect = sideEffectOf(tool, args);
   // 截断的参数救回来也不能拿去写：内容已经不全，写下去就是把文件写坏
-  if (parsed.truncated && sideEffectOf(tool, parsed.args))
+  if (parsed.truncated && step.effect)
     return {
       ok: false,
       content: t`调用 ${step.name} 的参数 JSON 不完整（多半是输出被最大长度截断），为安全起见没有执行。请把内容精简或分成几次写入（大文件先 write_file 写开头，再用 edit_file 追加），确保 arguments 是完整的 JSON。这件工具收的参数：${toolSchemaHint(step.name)}\n\n收到的原文（末尾 200 字）：…${step.arguments.slice(-200)}`,
       display: "参数不完整"
     };
-  const { args, problems } = normalizeToolArguments(step.name, parsed.args);
-  // 这一步算不算动了手，按理顺后的参数定一次，记在步骤上：守、缓存作废、收尾重查都认这一个口径
-  step.effect = sideEffectOf(tool, args);
   if (problems.length)
     return {
       ok: false,
@@ -195,8 +218,14 @@ async function runTool(step, ctx) {
     if (tool.writes && !ctx.lookup && !(tool.name === "run_command" && isReadOnlyCommand(args.command))) await checkpointBefore(ctx);
     // 上面几处都要等（接回行迹、跑守的测试、审查、记检查点），等的工夫里点了「止」就到此为止，不再动手
     ctx.signal.throwIfAborted();
+    const revoked = toolAccessDenied(step, ctx);
+    if (revoked) return revoked;
+    if (tool.mcpIdentity && TOOLS.get(step.name)?.mcpIdentity !== tool.mcpIdentity)
+      return { ok: false, content: t("MCP 工具定义已变，请重新发送这一问以刷新清单。"), display: "工具已变" };
+    if (step.effect) unsettledEffects.add(step);
     const outcome = await tool.run(step, args, ctx);
-    return step.reviewed?.ok ? { ...outcome, display: [outcome.display, "审准"].filter(Boolean).join(" · ") } : outcome;
+    const reviewNote = outsideRules.get(step) || (step.reviewed?.ok ? "审准" : "");
+    return reviewNote ? { ...outcome, display: [outcome.display, reviewNote].filter(Boolean).join(" · ") } : outcome;
   } catch (error) {
     if (error.name === "AbortError") throw error;
     const message = String(error.message || error);
@@ -247,12 +276,23 @@ function toolPresentation(step) {
  * @param {Message} assistant
  * @param {boolean} [lookup] 旁注：只查不改
  * @param {Map<string, string>} [memory]
+ * @param {Map<string, string>} [offeredMcp]
  */
-async function runSteps(steps, conversation, assistant, signal, toolCache, offered, lookup = false, memory = undefined) {
+async function runSteps(
+  steps,
+  conversation,
+  assistant,
+  signal,
+  toolCache,
+  offered,
+  lookup = false,
+  memory = undefined,
+  offeredMcp = undefined
+) {
   const outcomes = new Map(),
     images = [],
     memoryUpdates = new Map(),
-    ctx = { conversation, assistant, signal, offered, lookup, memory, memoryUpdates };
+    ctx = { conversation, assistant, signal, offered, lookup, memory, memoryUpdates, offeredMcp };
   const runOne = async step => {
     // 一批里前一件跑着时按了停：后面排着的不再动手（写记忆、起请示都算动手）
     signal.throwIfAborted();
@@ -260,7 +300,9 @@ async function runSteps(steps, conversation, assistant, signal, toolCache, offer
       key = toolCacheKey(step),
       cached = key ? toolCache.get(key) : null;
     let outcome;
-    if (cached) {
+    const denied = cached ? toolAccessDenied(step, ctx) : null;
+    if (denied) outcome = denied;
+    else if (cached) {
       Object.assign(step, structuredClone(cached.presentation));
       step.cached = true;
       outcome = structuredClone(cached.outcome);
@@ -285,7 +327,8 @@ async function runSteps(steps, conversation, assistant, signal, toolCache, offer
     // 帮手快，上面凑够显示时长的那一会儿里就已交差：它收尾时记的结果不能被这句盖掉
     if (!outcome.background) step.status = step.skipped ? "skipped" : outcome.ok ? "done" : "error";
     if (!outcome.background || step.status === "running") step.result = outcome.display;
-    outcomes.set(step.id, clipForModel(outcome.content, 60000, { hint: t("要看后面的请缩小范围分次取") }));
+    unsettledEffects.delete(step);
+    outcomes.set(step.id, clipForModel(outcome.content, TOOL_RESULT_CHARS, { hint: t("要看后面的请缩小范围分次取") }));
     if (outcome.images) images.push(...outcome.images);
     refreshSteps(assistant);
     saveStore();
@@ -294,11 +337,14 @@ async function runSteps(steps, conversation, assistant, signal, toolCache, offer
   for (let i = 0; i < steps.length; ) {
     let j = i + 1;
     if (parallel(steps[i])) while (j < steps.length && parallel(steps[j])) j += 1;
-    await Promise.all(steps.slice(i, j).map(runOne));
+    const batch = steps.slice(i, j);
+    await Promise.all(batch.map(runOne));
+    if (!signal.aborted) workRefreshAfterTools(conversation, batch);
     i = j;
   }
   // 同一轮预先拟好的两次写入，后一次还没看见前一次的结果，不能借它更新后的版本越过核对。
-  for (const [category, stamp] of memoryUpdates) memory?.set(category, stamp);
+  // 已读凭据按条合并：分几次读同一类，读过的每一条都留着（见 11-memory.js 的 mergeMemoryToken）
+  for (const [category, token] of memoryUpdates) memory?.set(category, mergeMemoryToken(memory.get(category), token));
   return { outcomes, images };
 }
 // 生成结束（停止、出错或中断）时，还在转圈或等待确认的步骤一并收束，不留下永远转圈的卡片。
@@ -322,8 +368,11 @@ function settleStepList(steps, note) {
   for (const step of steps)
     if (step.status === "running" || step.status === "pending") {
       pendingApprovals.delete(step.id);
+      const uncertain = step.status === "running" && unsettledEffects.has(step);
       step.status = step.status === "pending" ? "skipped" : "error";
-      step.result = note;
+      // 停止等候不等于撤销外部操作；保留旧的状态，摘要会把这句话带给续写的模型。
+      step.result = uncertain ? "操作结果未知，请先核实" : note;
+      unsettledEffects.delete(step);
     }
 }
 // 一答里的全部步骤，含帮手在差遣卡片里跑的那些（只嵌一层：帮手不再差遣）

@@ -38,7 +38,9 @@ async function claimTurn(c, { quiet = false } = {}) {
     if (!quiet) toast(t(text));
     return false;
   };
-  if (runningElsewhere(c.id) || !(await claimConversation(c.id))) return denied("此对话正在另一页面作答，稍后再发");
+  if (rewindingOver(c)) return denied("正在退回目录，稍后再发");
+  if (runningElsewhere(c.id) || !(await claimConversation(c.id, workRoot(c))))
+    return denied("此对话或相交目录正在另一页面作答或退回，稍后再发");
   // 等的这一会儿，后台回报可能已在这段里另起了一答，这段也可能已被删掉。正退回目录的不开工：动手写下的会被退回盖掉
   const live = store.conversations.find(item => item.id === c.id) || c;
   return rewindingOver(live) ? denied("正在退回目录，稍后再发") : true;
@@ -75,7 +77,7 @@ async function sendOrStop() {
     let c = currentConversation(),
       fresh = !c;
     if (!c) {
-      const pending = (store.settings.pendingWorkdir || "").trim() || pendingGroup()?.workdir || "";
+      const pending = welcomeWorkdir();
       // 行：先把工作目录立起来，立不起来就不发
       if (pending && profile.tools === false) {
         toast(t("当前模型已关闭本机工具，请在模型高级配置中开启"));
@@ -93,7 +95,7 @@ async function sendOrStop() {
         workdir: pending,
         presetId: presetOf(null)?.id || "",
         groupId: pendingGroup()?.id || "",
-        commandPolicy: normalizeCommandPolicy(presetOf(null)?.policy || store.settings.commandPolicyDefault),
+        commandPolicy: pendingCommandPolicy(),
         reasoning: normalizeReasoning(profile.reasoning)
       };
     }
@@ -202,7 +204,9 @@ function sendSupplement() {
   const c = currentConversation(),
     job = c && requestJob(c.id),
     assistant = c?.messages.find(message => message.id === job?.assistantId);
-  if (!c || !job || !assistant || assistant.status !== "streaming") return stopGeneration();
+  // 作业还在、这一答却已收尾（成品条还在解析链接的那段）：照旧收进队列——settleSupplements 会把
+  // 写完的另起一问、停了的放回案上。此前这里落到 stopGeneration，话被静默吞掉，还顺手停了后台帮手。
+  if (!c || !job || !assistant) return stopGeneration();
   delete c.userHalted; // 叫停过的这段，用户又开了口就算放行
   const user = takeComposer($("#chatInput"));
   // 引文另记在这一步上：行迹里画短的那句（游目圈点的连同画面），给模型的那份（带网址与各处的位置）递上时才拼进去（见 50-note.js 的 replay）
@@ -233,12 +237,15 @@ function sendSupplement() {
 }
 // 补言那一步上的折箭头：不等落点，当场停下这一轮递上，已写的正文与思绪都留着——留给特殊情况，平时仍等自然落点。
 // 工具正跑着时本就没有这一轮可停，结果一交回就递
+/** @type {WeakSet<AbortController>} */
+const forcedSteerRounds = new WeakSet();
 function sendSupplementNow() {
   const job = requestJob();
   if (!job?.queue?.some(item => item.user)) return;
   if (!job.reading || !job.round) return toast(t("工具执行完毕即递上"));
   clearInterval(job.steerTimer);
   job.steerTimer = 0;
+  forcedSteerRounds.add(job.round);
   job.round.abort();
 }
 // 补言到了不是立刻停——像人插话也等对方一句说完，且不设时限：正在思考就等思考写完（正文起笔），想多久都等；
@@ -278,38 +285,61 @@ async function deliverSupplements(job, history, budget, host, options = {}) {
   // 递送途中按了「止」：已递上的算数，没递上的原样还回收件口——收尾时放回案上或另起一答，不能在这里打勾
   const stopped = () => !!job.controller?.signal.aborted;
   let sent = 0;
-  for (; sent < queue.length && !stopped(); sent += 1) {
-    const { user, step, report, note } = queue[sent];
-    const mark = report !== undefined ? note : step;
-    // 没落进行迹的回报（找不到挂它的那一答）：照原话递上，往后无处重装
-    if (!mark) {
-      if (report) history.push({ role: "user", content: report });
-      continue;
+  try {
+    for (; sent < queue.length && !stopped(); sent += 1) {
+      const { user, step, report, note } = queue[sent];
+      const mark = report !== undefined ? note : step;
+      // 没落进行迹的回报（找不到挂它的那一答）：照原话递上，往后无处重装
+      if (!mark) {
+        if (report) history.push({ role: "user", content: report });
+        continue;
+      }
+      // 递上的话由那一步登记的 replay 写成，往后重装这一答也经它（见 answerParts）：模型往后读到的与此刻一字不差。
+      // 几份回报并作一问的：原文都在头一份上，其余几份只落行迹里那一步
+      if (report) mark.report = report;
+      if (steer && user) mark.steer = true;
+      const entry = await TOOLS.get(mark.name)?.replay?.(mark, { latest: true, budget, readable: job.readDocument });
+      // replay 可能等上几十秒（附件、翻页）：回来时已按了「止」，这一条不算递上
+      if (stopped()) break;
+      if (entry) history.push(entry);
+      // 那一步挪到递上的地方：到达之后、递上之前写下的话（想着想着起笔的一句、拟调用前的一段）是模型读到它之前写的，
+      // 往后重装按 at 拆开这一答，留在到达处，模型下一问看到的先后就与当时不同
+      mark.at = target.content.length;
+      mark.rat = String(target.reasoning || "").length;
+      mark.status = "done";
+      mark.result = steer ? "引路" : "";
     }
-    // 递上的话由那一步登记的 replay 写成，往后重装这一答也经它（见 answerParts）：模型往后读到的与此刻一字不差。
-    // 几份回报并作一问的：原文都在头一份上，其余几份只落行迹里那一步
-    if (report) mark.report = report;
-    if (steer && user) mark.steer = true;
-    const entry = await TOOLS.get(mark.name)?.replay?.(mark, { latest: true, budget });
-    // replay 可能等上几十秒（附件、翻页）：回来时已按了「止」，这一条不算递上
-    if (stopped()) break;
-    if (entry) history.push(entry);
-    // 那一步挪到递上的地方：到达之后、递上之前写下的话（想着想着起笔的一句、拟调用前的一段）是模型读到它之前写的，
-    // 往后重装按 at 拆开这一答，留在到达处，模型下一问看到的先后就与当时不同
-    mark.at = target.content.length;
-    mark.rat = String(target.reasoning || "").length;
-    mark.status = "done";
-    mark.result = steer ? "引路" : "";
+  } finally {
+    // 没递上的留在收件口最前面，按到达的先后等下一次
+    const rest = queue.slice(sent);
+    if (rest.length) job.queue = [...rest, ...(job.queue || [])];
   }
-  // 没递上的留在收件口最前面，按到达的先后等下一次
-  const rest = queue.slice(sent);
-  if (rest.length) job.queue = [...rest, ...(job.queue || [])];
   // 递出去就立刻打勾。不补这一下，纯文字作答里没有下一个工具轮来顺带重画，
   // 那枚「待寄」会一直转到整答写完——模型早读到了，页面上还像没送出去
   if (sent) {
     saveStoreSoon();
     refreshSteps(host);
   }
+}
+// 未递出去的补言放回案上：与后来已有的草稿、引文、附件合并，不丢字，也不另起一问。
+// 收尾时没递成的、刷新后还在「待寄」的，都走这一条。
+/** @param {Conversation} conversation @param {Array<{content?: string, quote?: any, attachments?: any[]}>} users */
+function putSupplementsBack(conversation, users, { quiet = false } = {}) {
+  if (!users.length) return;
+  const quote = users.length === 1 ? users[0].quote || null : null,
+    contents = users.map(u => (!quote && u.quote ? quotedText(u) : u.content)),
+    key = draftKey(conversation.id),
+    draft = draftRecord(conversation.id),
+    keepQuote = quote && !draft.quote && !draft.text && !draft.attachments.length;
+  store.drafts ||= {};
+  store.drafts[key] = {
+    text: [draft.text, ...(quote && !keepQuote ? [quotedText(users[0])] : contents)].filter(Boolean).join("\n\n"),
+    attachments: [...draft.attachments, ...users.flatMap(u => u.attachments || [])],
+    quote: draft.quote || (keepQuote ? quote : null),
+    updatedAt: now()
+  };
+  if (currentId === conversation.id && view === "chat") restoreDraft();
+  if (!quiet) toast(t("这一答未写完，补言已放回案上"));
 }
 // 收尾时还没递出去的补言：从行迹里撤下，整答顺利写完的作为新的一问接着送；停了、断了的放回案上，话不能丢
 /**
@@ -346,30 +376,25 @@ function settleSupplements(conversation, assistant, job, profile) {
     mails = users.filter(u => u.mailId && !hasMailRecord(conversation, u.mailId, ids)),
     typed = users.filter(u => !u.mailId),
     pendingUsers = users.filter(u => !u.mailId || mails.includes(u)),
-    quote = pendingUsers.find(u => u.quote)?.quote || null,
+    quote = pendingUsers.length === 1 ? pendingUsers[0].quote || null : null,
+    contents = pendingUsers.map(u => (!quote && u.quote ? quotedText(u) : u.content)),
     mailIds = mails.map(u => u.mailId);
   // 没另起成的那条路：补言放回案上（这一答没写完，或目录正退回、此刻写下的会被盖掉）。
-  // 信不进案上草稿：逐封落成正式消息记下，只记不叫醒
-  const putBack = () => {
-    for (const u of mails) conversation.messages.push(u);
-    if (mails.length) {
-      conversation.updatedAt = now();
-      markDirty(conversation.id);
-      if (currentId === conversation.id && view === "chat") renderConversation();
+  // 信不进案上草稿：逐封落成正式消息记下，只记不叫醒；编号定的 id 使两页恢复同一封也只会合一
+  const putBack = (target = conversation) => {
+    let added = false;
+    for (const u of mails) {
+      if (target.messages.some(m => m.id === u.id || m.mailId === u.mailId || (m.mailIds || []).includes(u.mailId))) continue;
+      target.messages.push(u);
+      added = true;
+    }
+    if (added) {
+      target.updatedAt = now();
+      markDirty(target.id);
+      if (currentId === target.id && view === "chat") renderConversation();
       else renderHistory();
     }
-    if (!typed.length) return;
-    const key = draftKey(conversation.id),
-      draft = draftRecord(conversation.id);
-    store.drafts ||= {};
-    store.drafts[key] = {
-      text: [draft.text, ...typed.map(u => u.content)].filter(Boolean).join("\n\n"),
-      attachments: [...draft.attachments, ...typed.flatMap(u => u.attachments || [])],
-      quote: draft.quote || quote,
-      updatedAt: now()
-    };
-    if (currentId === conversation.id && view === "chat") restoreDraft();
-    toast(t("这一答未写完，补言已放回案上"));
+    if (typed.length) putSupplementsBack(target, typed);
   };
   if (assistant.status === "complete") {
     // 正退回目录的，这一答另起写下的会被退回盖掉：与另外两处开一答的入口一样先看一句（见 80-checkpoint.js 的 rewindingOver）
@@ -382,27 +407,62 @@ function settleSupplements(conversation, assistant, job, profile) {
     const user = {
       id: uid(),
       role: "user",
-      content: pendingUsers
-        .map(u => u.content)
-        .filter(Boolean)
-        .join("\n\n"),
+      content: contents.filter(Boolean).join("\n\n"),
       timestamp: now(),
       attachments: pendingUsers.flatMap(u => u.attachments || []),
       ...(quote ? { quote } : {}),
       ...(mailIds.length ? { mailIds } : {})
     };
-    // 并问当场落册：撤步与入册同一趟写下，中间落盘不再只有 mailSeen，扫描也抢不进这个空窗
-    conversation.messages.push(user);
-    conversation.updatedAt = now();
-    markDirty(conversation.id);
-    setTimeout(() => {
-      // 回调按 id 取当前那份：跟读可能已换进新对象（旧对象的 userHalted 是死的）。
-      // 叫过停的只记不开工——信与补言已经入册，话不丢（见 70-mail.js 的叫停语义）
-      const live = store.conversations.find(c => c.id === conversation.id);
-      if (!live || live.userHalted) return;
-      // 换进来的对象里消息是新实例：已入册的并问按 id 认，按引用认不出会把同一条再写一遍
-      if (!live.messages.some(m => m.id === user.id)) live.messages.push(user);
-      void startTurn(live, user, profile, { follow: false, pushed: true });
+    // 带信的并问当场落册：撤步与入册同一趟写下，中间落盘不再只有 mailSeen，扫描也抢不进这个空窗。
+    // 纯补言仍走上游那头先认领再落册的路：排不上时能整份放回案上
+    if (mails.length) {
+      conversation.messages.push(user);
+      conversation.updatedAt = now();
+      markDirty(conversation.id);
+    }
+    setTimeout(async () => {
+      const live = () => store.conversations.find(item => item.id === conversation.id);
+      if (mails.length) {
+        const current = live();
+        if (!current || current.userHalted || current.adoptedBy) return;
+        // 换进来的对象里消息是新实例：已入册的并问按 id 认，按引用认不出会把同一条再写一遍
+        if (!current.messages.some(m => m.id === user.id)) current.messages.push(user);
+        const readyMail = () =>
+          live() === current &&
+          current.messages.at(-1)?.id === user.id &&
+          !current.userHalted &&
+          !current.adoptedBy &&
+          !requestJob(current.id) &&
+          !runningElsewhere(current.id) &&
+          !rewindingOver(current);
+        await preparing(async () => {
+          if (!readyMail() || !(await claimTurn(current, { quiet: true })) || !readyMail()) return false;
+          void startTurn(current, user, profile, { follow: false, pushed: true });
+          return true;
+        });
+        return;
+      }
+      // 认领前后都核对路径：删除不复活，换版、同步换对象或另一答开工也不能再往旧路径写。
+      const ready = () =>
+        live() === conversation &&
+        conversation.messages.at(-1) === assistant &&
+        !conversation.userHalted &&
+        !conversation.adoptedBy &&
+        !requestJob(conversation.id) &&
+        !runningElsewhere(conversation.id) &&
+        !rewindingOver(conversation);
+      const started = await preparing(async () => {
+        if (!ready() || !(await claimTurn(conversation, { quiet: true })) || !ready()) return false;
+        void startTurn(conversation, user, profile, { follow: false });
+        return true;
+      });
+      if (!started) {
+        const current = live();
+        if (current) {
+          putBack(current);
+          saveStore();
+        }
+      }
     }, 0);
     mail();
     return true;

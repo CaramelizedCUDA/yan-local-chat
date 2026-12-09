@@ -2,7 +2,7 @@
 // 文件读写见 files.js，列与搜见 find.js，图与指纹见 intent.js，卷宗目录见 archive.js
 // 由 server.js 装配：require("./server/work/index.js")({ archiveHome, workHome, toolEnv })
 "use strict";
-const { sendJson, readJson, jsonRoute, requestSignal, onResponseSettled, stamp, errorText } = require("../http.js");
+const { sendJson, jsonRoute, requestSignal, onResponseSettled, stamp, errorText } = require("../http.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const sandbox = require("../sandbox.js");
@@ -16,8 +16,18 @@ const createArchive = require("./archive.js");
 const createFiles = require("./files.js");
 const createFind = require("./find.js");
 const createIntent = require("./intent.js");
+const createPreview = require("./preview.js");
 
-module.exports = function createWork({ archiveHome, workHome, storeRoot = () => "", toolEnv, playable, roster = () => ({ bots: [] }) }) {
+module.exports = function createWork({
+  archiveHome,
+  workHome,
+  storeRoot = () => "",
+  toolEnv,
+  playable,
+  scratchBusy = () => false,
+  bridgePort = 0,
+  roster = () => ({ bots: [] })
+}) {
   // ---- 执事模式：给模型一个工作目录，能跑指令、读写文件 ----
   // 指令用本机 shell 在工作目录内起跑；结构化文件工具默认只及目录内，可否访问目录外由权限档位与 roam 一同决定。
   // 请求带 sandbox: true 时做静态筛查并过滤指令环境；macOS 严档在系统有 sandbox-exec 时还限制子进程写盘（见 shell.js）。
@@ -39,6 +49,7 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       discardBackground,
       checkBackground,
       watchBackground,
+      shellRunning,
       backgroundRunning
     } = createShell({
       toolEnv
@@ -57,6 +68,17 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
     if (guarded) throw Error(guarded);
     if (boxed) {
       const why = sandbox.screenPath(relPath(workdir, target), { write });
+      if (why) throw Error(why);
+    }
+    // 字面路径过关不代表链接的实际目标也过关；存储根自身也可能是链接。
+    const real = await paths.canonicalPath(target),
+      storage = storeRoot(),
+      realStorage = storage ? await paths.canonicalPath(storage) : "";
+    const realGuard = sandbox.screenStorePath(real, storage) || sandbox.screenStorePath(real, realStorage);
+    if (realGuard) throw Error(realGuard);
+    if (boxed) {
+      const realRoot = await paths.canonicalPath(workdir),
+        why = sandbox.screenPath(relPath(realRoot, real), { write });
       if (why) throw Error(why);
     }
     return target;
@@ -100,7 +122,7 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
   // 指令入口的护栏：只读档只放只读指令——只读不只读桥接自己判（server/work/readonly.js，与页面同一把尺），
   // 不凭页面报的旗标：旗标是页面的一面之词，旧页面、乱写的页面都能拿它放行写型指令。
   // 写型档拿目录锁，前台指令随请求还、后台指令随 job.ended 还
-  async function guardCommand(workdir, body, res) {
+  async function guardCommand(workdir, body, signal) {
     const bot = botOfBody(body);
     if (!bot) return null;
     if (String(bot.writePolicy) === "readonly") {
@@ -108,7 +130,7 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       return null;
     }
     await guardBotRoot(bot, workdir);
-    return await lockDir(workdir, body.background === true ? undefined : requestSignal(res));
+    return await lockDir(workdir, signal);
   }
   // 路径不对时给一句线索，模型下一回就能找对，不必先列目录：同名的在目录里别处（多半记错了上一层），
   // 不然列出还在的最近一层目录里有什么。沙箱里不借它报出机密文件的名字
@@ -158,10 +180,24 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
         throw Error(describeFsError(error, workdir));
       });
     // 目录记忆原名账本：旧目录里的 .yan/账本.md 改名为 记忆.md，往后只认这一个名字（见 src/15-tools/21-files.js 的 LEDGER_PATH）。
-    // 新名已有就不动——rename 在 Windows 上会盖掉目标
+    // 新名已有就不动。沿用文件写锁；外部程序不拿锁，目标也必须以不覆盖的方式建立。
     const yan = path.join(workdir, ".yan"),
-      renamed = path.join(yan, "记忆.md");
-    if (!fs.existsSync(renamed)) await fs.promises.rename(path.join(yan, "账本.md"), renamed).catch(() => {});
+      renamed = path.join(yan, "记忆.md"),
+      legacy = path.join(yan, "账本.md");
+    const release = await lockFile(renamed);
+    try {
+      if (!fs.existsSync(renamed) && fs.existsSync(legacy)) {
+        try {
+          await fs.promises.link(legacy, renamed).catch(error => {
+            if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(error.code)) throw error;
+            return fs.promises.copyFile(legacy, renamed, fs.constants.COPYFILE_EXCL);
+          });
+          await fs.promises.unlink(legacy);
+        } catch {}
+      }
+    } finally {
+      release();
+    }
     const entries = await fs.promises.readdir(workdir).catch(() => []);
     return {
       workdir,
@@ -172,117 +208,116 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       created: !existing
     };
   }, failed);
-  async function handleWorkRun(req, res) {
-    try {
-      const body = await readJson(req),
-        workdir = resolveWorkdir(body.workdir),
-        command = String(body.command || "").trim();
-      if (!command) throw Error("指令不能为空");
-      if (!fs.existsSync(workdir)) throw Error("工作目录已不存在，请重新发送以重建，或另起对话");
-      const guarded = sandbox.screenStoreCommand(command, storeRoot(), workdir);
-      if (guarded) throw Error(guarded);
-      const boxed = body.sandbox === true,
-        // 审而后行里规则拦下、审查模型照用户的原话准了的这一条：不再过宽的沙箱与审查规则（存储根那一道、调桥接与藏字仍守）
-        reviewed = body.permission === "review" && body.reviewed === true,
-        // macOS 上严档沙箱再加一道 seatbelt：静态筛查管不住脚本里现拼的写盘路径（见 server/work/shell.js）
-        seatbelt = strictBox(body);
-      const unreviewable = reviewed && sandbox.screenUnreviewable(command);
-      if (unreviewable) throw Error(`审查拒绝：${unreviewable}`);
-      if (boxed && !reviewed) {
-        const why = looseTier(body) ? sandbox.screenLoose(command) : sandbox.screenCommand(command, workdir);
-        if (why) throw Error(why);
-      }
-      if (body.permission === "review" && !reviewed) {
-        const why = sandbox.screenAutoReview(command, { workdir });
-        if (why) throw Error(why);
-      }
-      // 名册写护栏：只读档只放只读指令；写型档拿目录串行锁——锁要捂到执行真正退出（进程树 close），
-      // 不是响应一落定就放：前台请求中途断开时，杀进程的功夫里锁若先放，下一条同仓指令就趁虚进来了。
-      // onResponseSettled 只是兜底（拿锁后还没起进程就出错的那些路）；一旦执行开了头，锁就过继给执行的完结
-      let dirLock = await guardCommand(workdir, body, res);
-      const releaseDir = () => {
+  // 用户终端的独立 cd：只改下一条指令的落脚处，不绑对话，也不改变资源树。
+  const handleTerminalDir = jsonRoute(async body => {
+    const from = resolveWorkdir(body.workdir),
+      raw = String(body.path || "").trim();
+    if (!raw) throw Error("目录不能为空");
+    const expanded = paths.expandHome(raw),
+      dir = resolveWorkdir(path.resolve(from, expanded)),
+      real = await fs.promises.realpath(dir),
+      storage = storeRoot();
+    const guarded =
+      sandbox.screenStorePath(dir, storage) || sandbox.screenStorePath(real, storage ? await paths.canonicalPath(storage) : "");
+    if (guarded) throw Error(guarded);
+    if (!(await fs.promises.stat(real)).isDirectory()) throw Error("目标不是目录");
+    return { workdir: dir };
+  }, failed);
+  const handleWorkRun = jsonRoute(async (body, req, res) => {
+    const workdir = resolveWorkdir(body.workdir),
+      command = String(body.command || "").trim();
+    if (!command) throw Error("指令不能为空");
+    if (!fs.existsSync(workdir)) throw Error("工作目录已不存在，请重新发送以重建，或另起对话");
+    const guarded = sandbox.screenStoreCommand(command, storeRoot(), workdir);
+    if (guarded) throw Error(guarded);
+    const boxed = body.sandbox === true,
+      // 审而后行里规则拦下、审查模型照用户的原话准了的这一条：不再过宽的沙箱与审查规则（存储根那一道、调桥接与藏字仍守）
+      reviewed = body.permission === "review" && body.reviewed === true,
+      // macOS 上严档沙箱再加一道 seatbelt：静态筛查管不住脚本里现拼的写盘路径（见 server/work/shell.js）
+      seatbelt = strictBox(body);
+    const unreviewable = reviewed && sandbox.screenUnreviewable(command);
+    if (unreviewable) throw Error(`审查拒绝：${unreviewable}`);
+    if (boxed && !reviewed) {
+      const why = looseTier(body) ? sandbox.screenLoose(command) : sandbox.screenCommand(command, workdir);
+      if (why) throw Error(why);
+    }
+    if (body.permission === "review" && !reviewed) {
+      const why = sandbox.screenAutoReview(command, { workdir });
+      if (why) throw Error(why);
+    }
+    // 名册写护栏：只读档只放只读指令；写型档拿目录串行锁——锁要捂到执行真正退出（进程树 close），
+    // 不是响应一落定就放：前台请求中途断开时，杀进程的功夫里锁若先放，下一条同仓指令就趁虚进来了。
+    // onResponseSettled 只是兜底（拿锁后还没起进程就出错的那些路）；一旦执行开了头，锁就过继给执行的完结
+    const signal = body.background === true ? undefined : requestSignal(res);
+    let dirLock = await guardCommand(workdir, body, signal);
+    const releaseDir = () => {
+      const held = dirLock;
+      dirLock = null;
+      held?.();
+    };
+    onResponseSettled(res, releaseDir);
+    const holdDirOn = completion => {
+      if (dirLock && completion) {
         const held = dirLock;
         dirLock = null;
-        held?.();
-      };
-      onResponseSettled(res, releaseDir);
-      const holdDirOn = completion => {
-        if (dirLock && completion) {
-          const held = dirLock;
-          dirLock = null;
-          // then 双侧而不 finally：finally 派生的承诺在原承诺被拒时照样拒，没人接就成了未处理的拒绝
-          Promise.resolve(completion).then(() => held(), () => held());
-        }
-      };
-      if (body.background === true) {
-        if (res.destroyed) return releaseDir();
-        console.log(`${stamp()} $ （后台）${command.slice(0, 120)}`);
-        const job = startBackground(command, workdir, boxed, seatbelt);
-        holdDirOn(job.ended);
-        let delivered = false;
-        const disconnected = () => {
-          if (!delivered) discardBackground(job);
-        };
-        res.once("close", disconnected);
-        res.once("finish", () => {
-          delivered = true;
-          res.removeListener("close", disconnected);
-        });
-        const report = await backgroundReport(job, 5000);
-        if (res.destroyed) return disconnected();
-        return sendJson(res, 200, report);
+        // then 双侧而不 finally：finally 派生的承诺在原承诺被拒时照样拒，没人接就成了未处理的拒绝
+        Promise.resolve(completion).then(() => held(), () => held());
       }
-      console.log(`${stamp()} $ ${command.slice(0, 120)}`);
-      // 页面那头停止生成会中止这个请求：响应还没写就断开，即是中止，把指令连同它起的子进程一并杀掉。指令不拿目录锁，见 locks.js
-      const signal = requestSignal(res);
-      // 模型的 run_command 带 ticket：到时不掐，转入后台接着跑（见 runForeground）。前台最多等十分钟——
-      // 指令能跑多久不受它限，只是模型不该被一条指令攥住十分钟以上（单位给错，60000 当毫秒，就是十几个小时）
-      if (body.ticket) {
-        const waitMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 600000),
-          // 锁在进程溅出来的那一刻就过继给 job.ended（onJob），不是等 runForeground 返回才移交：
-          // 等的工夫里请求断开，onResponseSettled 的兜底先把锁放了，杀树还没收完，下一条同仓指令就趁虚进来。
-          // 转入后台的接着捂；前台跑完的 job.ended 已落定，当即还；中止的 killTree 还在收，捂到 close 才还
-          { job, report } = await runForeground(command, workdir, boxed, waitMs, signal, String(body.ticket), seatbelt, started =>
-            holdDirOn(started.ended)
-          );
-        if (!report) return;
-        // 转入了后台、编号却没能交到页面：无人能再凭编号叫停它，收掉
-        if (res.destroyed) return report.running && discardBackground(job);
-        return sendJson(res, 200, report);
-      }
-      // 探针、测试这类自己跑的：到时即掐。封顶在 2³¹−1 毫秒（约 24 天）只因 setTimeout 超过它会溢出、当作 1 毫秒
-      const timeoutMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 2147483647);
-      // 守的钩子跑测试：将要做的那一步交给它（见 src/19-intent/10-store.js 的 keepHook）
-      const hook = body.hook && typeof body.hook === "object" ? body.hook : null,
-        env = hook ? { YAN_TOOL: String(hook.tool || ""), YAN_TARGET: String(hook.target || "") } : {};
-      const started = Date.now(),
-        // runShell 的 Promise 正落在子进程 close 上才了结：锁过继给它，中止杀树的功夫里也不会提前放
-        execution = runShell(command, workdir, timeoutMs, signal, { boxed, env, seatbelt });
-      holdDirOn(execution);
-      const result = await execution;
-      if (result.aborted) console.log(`${stamp()}   已中止：${command.slice(0, 80)}`);
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...result, durationMs: Date.now() - started });
-    } catch (error) {
-      sendJson(res, 400, { error: failed(error) });
+    };
+    if (body.background === true) {
+      if (res.destroyed) return releaseDir();
+      console.log(`${stamp()} $ （后台）${command.slice(0, 120)}`);
+      const job = startBackground(command, workdir, boxed, seatbelt, body.terminal === true);
+      holdDirOn(job.ended);
+      // 编号交付前断开就撤掉这条后台记录与进程——与转入后台那一支用同一个判据。
+      onResponseSettled(res, finished => {
+        if (!finished) discardBackground(job);
+      });
+      return body.terminal === true ? backgroundReport(job, 0, res) : backgroundReport(job, 5000);
     }
-  }
+    console.log(`${stamp()} $ ${command.slice(0, 120)}`);
+    // 页面那头停止生成会中止这个请求：响应还没写就断开，即是中止，把指令连同它起的子进程一并杀掉。普通对谈的指令不拿目录锁，名册写型档见上方 guardCommand
+    // 模型的 run_command 带 ticket：到时不掐，转入后台接着跑（见 runForeground）。前台最多等十分钟——
+    // 指令能跑多久不受它限，只是模型不该被一条指令攥住十分钟以上（单位给错，60000 当毫秒，就是十几个小时）
+    if (body.ticket) {
+      const waitMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 600000),
+        // 锁在进程溅出来的那一刻就过继给 job.ended（onJob），不是等 runForeground 返回才移交：
+        // 等的工夫里请求断开，onResponseSettled 的兜底先把锁放了，杀树还没收完，下一条同仓指令就趁虚进来。
+        // 转入后台的接着捂；前台跑完的 job.ended 已落定，当即还；中止的 killTree 还在收，捂到 close 才还
+        { job, report } = await runForeground(command, workdir, boxed, waitMs, signal, String(body.ticket), seatbelt, started =>
+          holdDirOn(started.ended)
+        );
+      if (!report) return;
+      // 转入后台后直到响应写完仍可能断开。编号未交付就撤掉这条后台记录及进程。
+      if ("handedOff" in report)
+        onResponseSettled(res, finished => {
+          if (!finished) discardBackground(job);
+        });
+      if (res.destroyed) return;
+      return report;
+    }
+    // 探针、测试这类自己跑的：到时即掐。封顶在 2³¹−1 毫秒（约 24 天）只因 setTimeout 超过它会溢出、当作 1 毫秒
+    const timeoutMs = clampNumber(Number(body.timeout) * 1000, 120000, 1000, 2147483647);
+    // 守的钩子跑测试：将要做的那一步交给它（见 src/19-intent/10-store.js 的 keepHook）
+    const hook = body.hook && typeof body.hook === "object" ? body.hook : null,
+      env = hook ? { YAN_TOOL: String(hook.tool || ""), YAN_TARGET: String(hook.target || "") } : {};
+    const started = Date.now(),
+      // runShell 的 Promise 正落在子进程 close 上才了结：锁过继给它，中止杀树的功夫里也不会提前放
+      execution = runShell(command, workdir, timeoutMs, signal, { boxed, env, seatbelt });
+    holdDirOn(execution);
+    const result = await execution;
+    if (result.aborted) console.log(`${stamp()}   已中止：${command.slice(0, 80)}`);
+    return { ...result, durationMs: Date.now() - started };
+  }, failed);
   // 页面说有话要递（用户补言、主模型递话给帮手）：那条前台指令转入后台，结果当即交回
   const handleWorkRelease = jsonRoute(async body => releaseForeground(body.ticket), failed);
   const handleWorkCheck = jsonRoute(
-    async body =>
-      await checkBackground(body.id, body.stop === true, clampNumber(Number(body.wait) * 1000, 0, 0, 120000), String(body.key || "")),
+    async (body, req, res) =>
+      checkBackground(body.id, body.stop === true, clampNumber(Number(body.wait) * 1000, 0, 0, 120000), String(body.key || ""), res),
     failed
   );
   // 等一条后台指令结束：请求一直挂着（走总线不占连接），结束了才回；页面停了、关了，请求随之作罢
-  async function handleWorkWatch(req, res) {
-    try {
-      const body = await readJson(req),
-        result = await watchBackground(body.id, body.key, requestSignal(res), res);
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, result);
-    } catch (error) {
-      sendJson(res, 400, { error: failed(error) });
-    }
-  }
+  const handleWorkWatch = jsonRoute(async (body, req, res) => watchBackground(body.id, body.key, requestSignal(res), res), failed);
   // 发指令前先问一声会不会拦。问而后行（没说档位的也算）问严的沙箱——会拦的照样请示，用户批了这一条就出沙箱跑；
   // 审而后行问宽的沙箱、往外发的几样与审查规则——会拦的交专司里的审查模型再判（见 src/15-tools/03-review.js），
   // 准了即带 reviewed 来跑；审查也不放行的（调桥接、藏字）标 hard，不必去问。kind 只给审查算「同类外发做过没有」
@@ -296,11 +331,14 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
         ruled = sandbox.screenAutoReview(command, { workdir }),
         // 两条规则都命中时都写上：审查看到的是完整的一把尺
         why = [system, egress?.why, ruled].filter(Boolean).join("；");
+      const hard = !!sandbox.screenUnreviewable(command) || !!sandbox.screenStoreCommand(command, storeRoot(), workdir);
       return {
         why,
         kind: egress ? egress.kind : "",
         label: egress ? egress.label : "",
-        hard: !!sandbox.screenUnreviewable(command)
+        hard,
+        // 单纯越界只标疑，不把宽档本来准许的操作变成规则回绝；执行端照常筛查。
+        outside: body.sandbox === true && !hard && !system && !ruled ? sandbox.outsideWorkWriteWhy(command, { workdir }) : null
       };
     }
     return { why: sandbox.screenCommand(command, workdir) };
@@ -308,16 +346,21 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
   // 文件、列与搜、图各一段，共用上面的落点、沙箱筛查与报错写法
   const work = { failed, resolveWorkdir, targetOf, missingHint, shownPath, strictBox, lockFile, lockWrite, storeRoot };
 
+  // 预览另要桥接自己的端口：它起的那个本机来源只许言的页面嵌（frame-ancestors 按这个端口认）
+  const preview = createPreview({ ...work, bridgePort });
   return {
     workHome,
+    preview,
     SCRATCH_DIR,
     WORK_SHELL,
+    shellRunning,
     backgroundRunning,
     // 碰本机磁盘或进程：由 server.js 登记为受信路由
     routes: {
       "POST /api/work/prepare": handleWorkPrepare,
       "POST /api/work/pick": handleWorkPick,
       "POST /api/work/run": handleWorkRun,
+      "POST /api/work/terminal-dir": handleTerminalDir,
       "POST /api/work/screen": handleWorkScreen,
       "POST /api/work/release": handleWorkRelease,
       "POST /api/work/check": handleWorkCheck,
@@ -325,10 +368,11 @@ module.exports = function createWork({ archiveHome, workHome, storeRoot = () => 
       // 名册面板认真实持锁用：此刻桥接手里捂着哪些目录写锁（规范路径小写键）。
       // 路由分发不替处理器写响应——这里得自己 sendJson，空返函数值就是让对方干等
       "POST /api/work/locks": async (req, res) => sendJson(res, 200, { dirs: heldDirs() }),
+      ...preview.routes,
       ...createFiles(work),
       ...createFind(work),
       ...createIntent(work),
-      ...createArchive({ archiveHome, playable, lockFile })
+      ...createArchive({ archiveHome, playable, lockFile, scratchBusy })
     }
   };
 };

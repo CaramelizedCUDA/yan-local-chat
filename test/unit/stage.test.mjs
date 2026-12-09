@@ -63,17 +63,6 @@ test("存下载的目录：参数里的 --output-dir，没写的是服务工作�
   assert.equal(browserOf(["cli.js"]).output, "");
 });
 
-test("执事的一步写成一句两字动词：照 playwright 的参数，认不得的只写工具名", () => {
-  const { stageActionText } = load(["stageActionText"]);
-  assert.equal(stageActionText("browser_navigate", { url: "https://github.com/pulls" }), "前往 github.com");
-  assert.equal(stageActionText("browser_click", { element: "Pull requests link", ref: "e12" }), "点击「Pull requests link」");
-  assert.equal(stageActionText("browser_click", { element: "行", doubleClick: true }), "双击「行」");
-  assert.equal(stageActionText("browser_type", { element: "搜索框", text: "is:open\nis:pr" }), "键入「is:open is:pr」");
-  assert.equal(stageActionText("browser_tabs", { action: "new" }), "新开一页");
-  assert.equal(stageActionText("browser_wait_for", { time: 2 }), "等候 2 秒");
-  assert.equal(stageActionText("browser_mouse_move_xy", { x: 1, y: 2 }), "mouse_move_xy");
-});
-
 test("接法由言补齐：在人写的 --config 上合并，人写了的照人的；别的服务原样起", () => {
   const root = mkdtempSync(path.join(tmpdir(), "yan-root-")),
     cwd = mkdtempSync(path.join(tmpdir(), "yan-mcp-")),
@@ -217,4 +206,23 @@ test("下载存成的名字照 Playwright 的规矩：ASCII 符号与空格换�
   assert.equal(savedName("下载测.txt"), "下载测.txt");
   assert.equal(savedName("my report (1).tar.gz"), "my-report-1-tar.gz");
   assert.equal(savedName("README"), "README");
+});
+
+test("显式 Playwright 配置读不到或格式错误时不降级启动", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "yan-stage-invalid-")),
+    where = { root, bridgePort: 8787 },
+    config = { command: "npx", args: ["@playwright/mcp", "--config", "broken.json"], cwd: root };
+  assert.throws(() => prepareBrowser(config, where));
+  writeFileSync(path.join(root, "broken.json"), "{");
+  assert.throws(() => prepareBrowser(config, where));
+  writeFileSync(path.join(root, "broken.json"), "null");
+  assert.throws(() => prepareBrowser(config, where));
+  assert.ok(!existsSync(path.join(root, "游目")));
+});
+
+test("外部 CDP 地址不退回本机同号端口", () => {
+  assert.equal(browserOf(["--cdp-endpoint", "http://example.com:9411"]).port, 0);
+  assert.equal(browserOf(["--cdp-endpoint", "ws://127.0.0.1:9411/devtools/browser/id"]).port, 9411);
+  assert.equal(browserOf(["--cdp-endpoint", "not-a-url"]).port, 0);
+  assert.equal(browserOf(["--cdp-endpoint", "http://localhost"]).port, 80);
 });

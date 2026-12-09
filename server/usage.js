@@ -9,8 +9,8 @@ const { jsonRoute, writeAtomic, parseJsonText, errorText } = require("./http.js"
 
 const KINDS = ["main", "helper", "side", "review", "image"];
 
-/** @param {{ file: () => string }} options */
-module.exports = function createUsage({ file }) {
+/** @param {{ file: () => string, route?: typeof jsonRoute }} options */
+module.exports = function createUsage({ file, route = jsonRoute }) {
   // 把批次回执和日用量写进同一次原子替换：桥接已记账、页面没收到 ACK 时，
   // 页面重试同一个 batchId 不再重复入账。旧的只有 days 的文件仍能读。
   function read(target) {
@@ -55,9 +55,13 @@ module.exports = function createUsage({ file }) {
     const batchId = typeof body.batchId === "string" && /^[\w-]{1,100}$/.test(body.batchId) ? body.batchId : "";
     if (batchId && state.batches.includes(batchId)) return { changed: false, duplicate: true };
     let changed = false;
-    for (const { day, kind, amount } of Array.isArray(body.items) ? body.items : []) {
+    for (const item of Array.isArray(body.items) ? body.items : []) {
+      if (!item || typeof item !== "object") continue;
+      const { day, kind, amount } = item;
+      if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !KINDS.includes(kind)) continue;
+      if (typeof amount !== "number" && typeof amount !== "string") continue;
       const n = Math.round(Number(amount));
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day)) || !KINDS.includes(kind) || !(n > 0) || n > 1e10) continue;
+      if (!(n > 0) || n > 1e10) continue;
       const row = (days[day] ||= {});
       row[kind] = (Number(row[kind]) || 0) + n;
       changed = true;
@@ -66,9 +70,10 @@ module.exports = function createUsage({ file }) {
     if (changed && batchId) state.batches = [...state.batches.slice(-9999), batchId];
     return { changed, duplicate: false };
   }
-  const handleAdd = jsonRoute(
+  const handleAdd = route(
     body =>
       new Promise((resolve, reject) => {
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("缺少用量批次");
         const target = file();
         let group = pending.get(target);
         if (!group) {
@@ -80,7 +85,7 @@ module.exports = function createUsage({ file }) {
       }),
     error => `用量未能记下：${errorText(error, 200)}`
   );
-  const handleRead = jsonRoute(async () => {
+  const handleRead = route(async () => {
     const target = file();
     flush(target);
     return { days: read(target).days };

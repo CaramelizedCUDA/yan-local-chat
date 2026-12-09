@@ -11,7 +11,7 @@ function openHistoryMenu(id, anchor) {
     anchor,
     [
       { id: "pin", label: c.pinned ? t("取消置顶") : t("置顶"), run: () => togglePin(id) },
-      { id: "rename", label: t("改名"), run: () => startRename(id) },
+      { id: "rename", label: t("改名"), run: () => startSideRename(`chat:${id}`) },
       {
         id: "bind",
         label: isWork(c) ? t("更换目录") : t("绑定目录"),
@@ -40,6 +40,8 @@ function newChat() {
   rememberScrollPosition();
   pendingAttachments = [];
   pendingProfileId = "";
+  pendingPresetId = null;
+  pendingPresetPolicy = "";
   currentId = null;
   editingMessageId = null;
   view = "chat";
@@ -89,6 +91,8 @@ async function deleteConversation(id) {
 /** @param {Conversation} c @returns {[string, string[], () => Promise<void>]} */
 function detachConversation(c) {
   haltConversation(c.id, { removing: true });
+  intents.delete(c.id);
+  intentRejects.delete(c.id);
   if (currentId === c.id) closeSidePanel();
   const draftFiles = draftRecord(c.id).attachments.map(file => file.id);
   clearDraft(c.id);
@@ -105,10 +109,15 @@ function detachConversation(c) {
   }
   return [c.id, files, () => cleanScratch(c)];
 }
-// 有效的「集」优先于单独置顶，其次是「工」，最后散列。侧栏已有组表，可直接传入查找结果。
+// 先认有效的「集」、再认「工」；只有散列对话单独置顶。侧栏已有组表，可直接传入查找结果。
 /** @param {Conversation} c */
 function historyPlacement(c, grouped = !!groupOf(c)) {
-  return grouped ? "set" : c.pinned ? "pinned" : isWork(c) ? "repo" : "chat";
+  return grouped ? "set" : isWork(c) ? "repo" : c.pinned ? "pinned" : "chat";
+}
+// 组内置顶只改变成员的次序，不改变组在时间线上的位置。
+/** @param {Conversation} a @param {Conversation} b */
+function compareHistoryMembers(a, b) {
+  return Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
 }
 // 保序键沿用 collapsedRepos 的格式；判断是否属于「工」仍看归属类型，不拿键名当类型。
 /** @param {Conversation} c */
@@ -124,29 +133,14 @@ function togglePin(id) {
   saveStore();
   renderHistory();
 }
-function startRename(id) {
-  // 两处改名同时只留一处：「集」「工」组首与对话条目共用侧栏里同一个改名框位（见 07-render/10-history.js 的 typed）
-  renamingSection = null;
-  renamingId = id;
-  renamingDirty = false;
-  renderHistory();
-}
-function commitRename(value) {
-  const id = renamingId;
-  renamingId = null;
-  const changed = renamingDirty;
-  renamingDirty = false;
-  if (id && changed) renameConversation(id, value);
-  else renderHistory();
-}
 function renameConversation(id, value) {
   const c = store.conversations.find(item => item.id === id),
-    title = String(value || "")
+    raw = String(value || "")
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 60);
-  if (c && title && title !== c.title) {
-    c.title = title;
+      .trim();
+  // 先比后截：自动拟的题不限字数（40-title.js 的 maybeAutoTitle），打开又原样点走不该被截成六十字、还标成手改
+  if (c && raw && raw !== c.title) {
+    c.title = raw.slice(0, 60);
     c.titleAuto = false;
     markDirty(id);
     saveStore();
@@ -215,7 +209,7 @@ function bindHistoryEvents() {
   $("#historySearchClose").onclick = () => toggleHistorySearch(false);
   $("#history").addEventListener("dblclick", e => {
     const item = e.target.closest("[data-conversation]");
-    if (item && !e.target.closest(".history-rename, [data-history-action]")) startRename(item.dataset.conversation);
+    if (item && !e.target.closest(".history-rename, [data-history-action]")) startSideRename(`chat:${item.dataset.conversation}`);
   });
   $("#history").addEventListener("click", e => {
     const toggle = e.target.closest("[data-repo-toggle]");
@@ -231,6 +225,8 @@ function bindHistoryEvents() {
     }
     const repo = e.target.closest("[data-history-workdir]");
     if (repo) {
+      // 从目录组新起：这一张不归进上一处待归的组（与「翻页」两样都清同一口径）
+      delete store.settings.pendingGroupId;
       store.settings.pendingWorkdir = repo.dataset.historyWorkdir;
       saveStore();
       newChat();
@@ -244,28 +240,6 @@ function bindHistoryEvents() {
       e.stopPropagation();
       openHistoryMenu(id, e.target.closest("[data-history-action]"));
     } else if (!e.target.closest(".history-rename")) openConversation(id);
-  });
-  $("#history").addEventListener("keydown", e => {
-    const input = e.target.closest(".history-rename");
-    if (!input) return;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      // Enter 本身就是明确提交；也照顾脚本/输入法最后一拍尚未来得及冒 input 事件的情形。
-      renamingDirty = true;
-      commitRename(input.value);
-    } else if (e.key === "Escape") {
-      e.stopPropagation();
-      renamingId = null;
-      renamingDirty = false;
-      renderHistory();
-    }
-  });
-  $("#history").addEventListener("input", e => {
-    if (e.target.closest(".history-rename") && renamingId) renamingDirty = true;
-  });
-  $("#history").addEventListener("focusout", e => {
-    const input = e.target.closest(".history-rename");
-    if (input && renamingId && !renderingHistory) commitRename(input.value);
   });
   const title = $("#chatTitle");
   let titleDirty = false,

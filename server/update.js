@@ -1,0 +1,315 @@
+// 言 · 更新：只认本仓库已正式发布的便携包，不跟踪源码分支。
+// 检查只读 Releases/latest；下载把当前平台的 ZIP 收进存储根的 更新/；安装交给一份临时 Node 起的执行器（update-runner.js），
+// 它等旧桥接退出后整目录换上；目录让不开就保留旧版、提示关掉占用它的进程再试，换上去之后失败的才回滚。
+"use strict";
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+const { spawn } = require("node:child_process");
+const { addAbortListener } = require("node:events");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const { jsonRoute, requestSignal, onResponseSettled } = require("./http.js");
+const { fetchPublicResponse } = require("./web.js");
+
+const RELEASES = "https://github.com/Master-Norna/yan/releases";
+const API = "https://api.github.com/repos/Master-Norna/yan/releases";
+const LATEST = `${API}/latest`;
+const MAX_ZIP = 300 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT = 15 * 60 * 1000;
+const ZIP_HEAD = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+
+function versionParts(value) {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(String(value || ""));
+  return match ? match.slice(1).map(BigInt) : null;
+}
+function targetFor(platform, arch) {
+  return platform === "win32" && arch === "x64" ? "win-x64" : platform === "darwin" && arch === "arm64" ? "mac-arm64" : "";
+}
+function selectRelease(current, release, platform, arch) {
+  const installed = versionParts(current),
+    latest = versionParts(release?.tag_name);
+  if (!installed || !latest || release.draft !== false || release.prerelease !== false) throw Error("无法识别正式发布版本");
+  const version = latest.join(".");
+  const difference = latest.findIndex((part, i) => part !== installed[i]);
+  if (difference < 0 || latest[difference] < installed[difference]) return { status: "current", version };
+  const target = targetFor(platform, arch);
+  if (!target) return { status: "unavailable", version };
+  const name = `yan-${version}-${target}.zip`,
+    url = `${RELEASES}/download/${release.tag_name}/${name}`;
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const asset = assets.find(asset => asset?.name === name && asset.state === "uploaded" && asset.browser_download_url === url);
+  return asset ? { status: "available", version, name, url } : { status: "unavailable", version };
+}
+// 包名定死：版本是数字三段、平台是本机这一种；地址也照这个拼，不从请求里学
+function releaseName(version, platform = process.platform, arch = process.arch) {
+  const parts = versionParts(version),
+    target = targetFor(platform, arch);
+  if (!parts || !target) throw Error("更新包的版本或平台不对");
+  const clean = parts.join(".");
+  return { version: clean, target, name: `yan-${clean}-${target}.zip`, url: `${RELEASES}/download/v${clean}/yan-${clean}-${target}.zip` };
+}
+// 程序目录：便携包内那份 Node 的上两级（Windows 是 <目录>\node\node.exe，macOS 是 <目录>/node/bin/node）。
+// 认的是包内的布局——自带的 Node、启动器与 server.js 都在，而不是外层目录叫什么：解压后把文件夹改个名照样能更新。
+// 从源码或系统 Node 跑时，Node 不在 package 的 node/ 下、也没有 言.exe / start.command，不给自动替换。
+function programDirOf(execPath = process.execPath, platform = process.platform, exists = fs.existsSync) {
+  try {
+    if (platform === "win32") {
+      if (path.basename(execPath).toLowerCase() !== "node.exe") return "";
+      const dir = path.resolve(path.dirname(execPath), "..");
+      // Node 必须正是这个目录自带的 node\node.exe：系统装在 Program Files\nodejs 的那份不算
+      if (path.resolve(execPath) !== path.join(dir, "node", "node.exe")) return "";
+      return exists(path.join(dir, "言.exe")) && exists(path.join(dir, "server.js")) ? dir : "";
+    }
+    if (platform === "darwin") {
+      if (path.basename(execPath) !== "node") return "";
+      const dir = path.resolve(path.dirname(execPath), "..", "..");
+      if (path.resolve(execPath) !== path.join(dir, "node", "bin", "node")) return "";
+      return exists(path.join(dir, "start.command")) && exists(path.join(dir, "server.js")) ? dir : "";
+    }
+  } catch {}
+  return "";
+}
+const inside = (child, parent) => {
+  const from = path.resolve(parent),
+    to = path.resolve(child);
+  return to === from || to.startsWith(from.endsWith(path.sep) ? from : from + path.sep);
+};
+// 发布信息（Release 的 JSON）有大小上限，过了一律不认
+async function readReleaseJson(response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw Error("发布信息为空");
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (size + value.length > 1024 * 1024) {
+      await reader.cancel().catch(() => {});
+      throw Error("发布信息过长");
+    }
+    chunks.push(value);
+    size += value.length;
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw Error("发布信息读不出来");
+  }
+}
+// 要装的那一版里这个包应有的 SHA-256：GitHub 给每个上传的资产算好了 digest，与发布信息同一条 TLS 回来。
+// 只从服务端取，不认页面回传的——页面说这份包是什么，是它自己的事
+async function releaseDigest(version, name, url, signal) {
+  const { response } = await fetchPublicResponse(`${API}/tags/v${version}`, {
+    headers: { Accept: "application/vnd.github+json" },
+    signal
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Error(`取更新包的校验值失败（${response.status}）`);
+  }
+  const release = await readReleaseJson(response),
+    assets = Array.isArray(release?.assets) ? release.assets : [],
+    asset = assets.find(item => item?.name === name && item.state === "uploaded" && item.browser_download_url === url),
+    digest = typeof asset?.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(asset.digest) : null;
+  if (!digest) throw Error("发布信息里没有这个更新包的校验值，请手动下载");
+  return digest[1];
+}
+async function sha256Of(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+// 手里这一份对不对：ZIP 头、长度、发布方给的 SHA-256。缓存里翻出来的也照这套判，不看「文件在、非空」就复用
+async function verifyPackage(file, { expected = 0, digest = "" } = {}) {
+  const head = Buffer.alloc(4),
+    fd = fs.openSync(file, "r");
+  try {
+    fs.readSync(fd, head, 0, 4, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!head.equals(ZIP_HEAD)) throw Error("下载到的不是 ZIP 包");
+  const bytes = fs.statSync(file).size;
+  if (expected > 0 && bytes !== expected) throw Error("更新包没有下载完整");
+  if (digest && (await sha256Of(file)) !== digest) throw Error("更新包与发布时的校验值不符");
+  return bytes;
+}
+// 缓存：核得过才复用；核不过就删掉，让下面重新下一份（不把坏掉的包一直留在那儿）
+async function reusablePackage(file, digest) {
+  if (!fs.existsSync(file) || !fs.statSync(file).size) return 0;
+  try {
+    return await verifyPackage(file, { digest });
+  } catch {
+    fs.rmSync(file, { force: true });
+    return 0;
+  }
+}
+// 同一目标的下载排队：两页同时点「下载更新」，后一路等前一路落定，再核缓存、复用已验好的那份；
+// 不各自写同一个 .part——先落定的把它改名走了，另一路核验时就 ENOENT，报一句「下载失败」
+/** @type {Map<string, Promise<any>>} */
+const packageQueues = new Map();
+async function downloadTo(url, file, signal, digest = "", fetchImpl = fetchPublicResponse) {
+  signal?.throwIfAborted();
+  const previous = packageQueues.get(file);
+  let stopWaiting;
+  const cancelled =
+    previous && signal
+      ? new Promise((_, reject) => {
+          stopWaiting = addAbortListener(signal, () => reject(signal.reason));
+        })
+      : null;
+  const run = (previous || Promise.resolve()).then(() => {
+      stopWaiting?.[Symbol.dispose]();
+      return downloadOne(url, file, signal, digest, fetchImpl);
+    }),
+    guard = run.catch(() => {});
+  packageQueues.set(file, guard);
+  void guard.then(() => {
+    if (packageQueues.get(file) === guard) packageQueues.delete(file);
+  });
+  // 取消只提前回绝调用者；队尾仍等前一路落定，不让第三路越过去。
+  return cancelled ? Promise.race([run, cancelled]) : run;
+}
+// 下载：先写一个只属于这一路的临时文件，完整了再改名；缓存里已有的一份也要核过才复用。
+// 取消一路只删自己的那一份，不碰别人的
+async function downloadOne(url, file, signal, digest, fetchImpl) {
+  signal?.throwIfAborted();
+  const temp = `${file}.part-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const cached = await reusablePackage(file, digest);
+  signal?.throwIfAborted();
+  if (cached) return { file, bytes: cached, cached: true };
+  const { response } = await fetchImpl(url, { signal, timeout: DOWNLOAD_TIMEOUT });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Error(`下载更新失败（${response.status}）`);
+  }
+  const expected = Number(response.headers.get("content-length") || 0);
+  if (expected > MAX_ZIP) {
+    await response.body?.cancel().catch(() => {});
+    throw Error("更新包超过大小上限");
+  }
+  let bytes = 0;
+  const meter = new Transform({
+    transform(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > MAX_ZIP) return callback(Error("更新包超过大小上限"));
+      callback(null, chunk);
+    }
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body), meter, fs.createWriteStream(temp));
+    const written = await verifyPackage(temp, { expected, digest });
+    if (!written) throw Error("更新包是空的");
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  return { file, bytes, cached: false };
+}
+// 启动执行器：复制一份临时 Node（不占用将被替换的 node.exe），把执行器与参数写到同一临时目录
+function launchInstaller({ programDir, zip, version, target, log, port }) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "yan-update-"));
+  const node = path.join(temp, process.platform === "win32" ? "node.exe" : "node");
+  fs.copyFileSync(process.execPath, node);
+  if (process.platform !== "win32") fs.chmodSync(node, 0o755);
+  fs.copyFileSync(path.join(__dirname, "update-runner.js"), path.join(temp, "runner.js"));
+  const params = path.join(temp, "params.json");
+  fs.writeFileSync(params, JSON.stringify({ pid: process.pid, port, programDir, zip, version, target, log }), "utf8");
+  const child = spawn(node, [path.join(temp, "runner.js"), params], { cwd: temp, detached: true, stdio: "ignore", windowsHide: true });
+  child.unref();
+  return temp;
+}
+// 执行器跑完后会在自己的目录里留一枚 finished 记号；它跑在临时目录里、还带着一份 Node（Windows 上近 90 MB）。
+// 正在跑时删不掉自己（node.exe 被占用），由下一次启动按记号回收：只认本应用建的那批目录，
+// 没记号的（可能还在跑、或被强杀）不动，别的临时文件也不碰。
+function sweepInstallers(base = os.tmpdir()) {
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith("yan-update-")) continue;
+    const dir = path.join(base, entry.name);
+    try {
+      if (!fs.existsSync(path.join(dir, "finished"))) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed += 1;
+    } catch {}
+  }
+  return removed;
+}
+
+function routes({ version, port, storeRoot, busy }) {
+  // 上一回更新留下的执行器目录：这一次启动时收掉
+  sweepInstallers();
+  const updateDir = () => path.join(storeRoot(), "更新");
+  const plan = body => {
+    const wanted = releaseName(String(body?.version || "").trim());
+    const file = path.join(updateDir(), wanted.name);
+    if (!inside(file, updateDir())) throw Error("更新包的落点不对");
+    return { ...wanted, file };
+  };
+  return {
+    openRoutes: {
+      "POST /api/update/check": jsonRoute(async (_body, _req, res) => {
+        const { response } = await fetchPublicResponse(LATEST, {
+          headers: { Accept: "application/vnd.github+json" },
+          signal: requestSignal(res)
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw Error(`检查更新失败（${response.status}）`);
+        }
+        return selectRelease(version, await readReleaseJson(response), process.platform, process.arch);
+      })
+    },
+    routes: {
+      "POST /api/update/download": jsonRoute(async (body, _req, res) => {
+        const { name, url, file, version: clean } = plan(body);
+        if (String(body?.url || "") !== url) throw Error("下载地址不对");
+        // 校验值由服务端按要装的这一版去发布信息里取，别让页面带一个过来
+        const digest = await releaseDigest(clean, name, url, requestSignal(res));
+        const result = await downloadTo(url, file, requestSignal(res), digest);
+        return { ok: true, version: clean, name, file, bytes: result.bytes, cached: result.cached };
+      }),
+      "POST /api/update/install": jsonRoute(async (body, _req, res) => {
+        const { file, version: clean, target } = plan(body);
+        const blocked = busy();
+        if (blocked) throw Error(blocked);
+        const programDir = programDirOf();
+        if (!programDir) throw Error("当前不是从便携包运行，请手动下载后替换");
+        if (inside(storeRoot(), programDir)) throw Error("存储位置在程序目录里，不能自动替换");
+        if (!fs.existsSync(file)) throw Error("更新包还没下载好");
+        launchInstaller({
+          programDir,
+          zip: file,
+          version: clean,
+          target,
+          port,
+          log: path.join(updateDir(), "更新日志.txt")
+        });
+        // 回执写完再退出，页面才收得到「正在安装」；执行器那边等这个进程消失才动目录
+        onResponseSettled(res, () => setTimeout(() => process.exit(0), 400));
+        return { ok: true, message: "正在退出并安装" };
+      })
+    }
+  };
+}
+module.exports = {
+  routes,
+  selectRelease,
+  releaseName,
+  programDirOf,
+  downloadTo,
+  verifyPackage,
+  reusablePackage,
+  versionParts,
+  sweepInstallers
+};

@@ -124,10 +124,19 @@ async function fixture(t, { attachments = false, intercept = (route, options, se
         settingsInputFocused = () => true;
         reconcileTimers = async () => {}; rewatchBackground = () => {};
         let files;
+        fileStoreRequest = async (_mode, action) =>
+          action({
+            getAllKeys: () => [...shelf.keys()],
+            get: id => shelf.get(id),
+            add: record => {
+              if (shelf.has(record.id)) throw Error("附件暂存键已存在");
+              shelf.set(record.id, structuredClone(record));
+            },
+            delete: id => shelf.delete(id)
+          });
         if (attachments) {
           const settle = settleAttachmentStore;
           settleAttachmentStore = ready => (files = settle(ready));
-          fileStoreRequest = async (_mode, action) => action({ getAllKeys: () => [...shelf.keys()], get: id => shelf.get(id), delete: id => shelf.delete(id) });
         } else settleAttachmentStore = async () => {};
         const clearSaved = clearSavedChatSpills;
         let clearingSaved;
@@ -693,7 +702,7 @@ for (const receipt of [200, 409, 410, 400])
     try {
       await entered.promise;
       a.pendingChatDeletes.set("a-only", now - 1000);
-      await a.switchStoreRoot({ adopted: true, root: bRoot, chats: bDir });
+      await a.switchStoreRoot({ adopted: true, adoptedConfig: { config: {}, savedAt: 0 }, root: bRoot, chats: bDir });
       assert.deepEqual(a.store.conversations.map(c => c.title).sort(), ["B 正本", "B 独有暂存"].sort());
       const staged = { ...target, title: "B 另一页新暂存" };
       records.set(keyOf([bDir, target.id]), { id: [bDir, target.id], dir: bDir, savedAt: now + 1000, json: a.chatJson(staged) });
@@ -705,7 +714,7 @@ for (const receipt of [200, 409, 410, 400])
     assert.equal(JSON.parse(records.get(keyOf([bDir, target.id])).json).title, "B 另一页新暂存");
     assert.equal(JSON.parse(records.get(keyOf([chats, target.id])).json).title, "A 待写");
     assert.ok(requests.filter(body => body.root === bDir).every(body => !body.conversation.title.startsWith("A")));
-    await a.switchStoreRoot({ adopted: true, root: aRoot, chats });
+    await a.switchStoreRoot({ adopted: true, adoptedConfig: { config: {}, savedAt: 0 }, root: aRoot, chats });
     assert.equal(a.store.conversations.find(c => c.id === before.id).title, "A 待写");
     await a.sync();
   });
@@ -770,7 +779,7 @@ test("拷贝到空根仍迁递本页未落盘的内容；重新接用原根仍�
   await a.sync();
   assert.equal((await post("chats/load", { root: bDir })).items[0].conversation.title, "只在内存的改名");
   assert.equal((await post("chats/load")).items[0].conversation.title, "A 正本");
-  await a.switchStoreRoot({ adopted: true, root: aRoot, chats });
+  await a.switchStoreRoot({ adopted: true, adoptedConfig: { config: {}, savedAt: 0 }, root: aRoot, chats });
   assert.equal(a.store.conversations[0].title, "只在内存的改名");
   await a.sync();
   assert.equal((await post("chats/load")).items[0].conversation.title, "只在内存的改名");
@@ -808,10 +817,10 @@ test("旧字符串键、无目录旧离线删除和带目录暂存只进归属�
   assert.equal(disk.length, 1);
   assert.equal(disk[0].conversation.title, edited.title);
   assert.equal(disk[0].conversation.pinned, true);
-  await a.switchStoreRoot({ adopted: true, root: bRoot, chats: bDir });
+  await a.switchStoreRoot({ adopted: true, adoptedConfig: { config: {}, savedAt: 0 }, root: bRoot, chats: bDir });
   assert.equal(a.store.conversations.length, 2);
   assert.equal(a.store.conversations.find(c => c.id === before.id).title, "B 磁盘题");
-  await a.switchStoreRoot({ adopted: true, root: aRoot, chats });
+  await a.switchStoreRoot({ adopted: true, adoptedConfig: { config: {}, savedAt: 0 }, root: aRoot, chats });
   await a.sync();
   disk = (await post("chats/load")).items;
   assert.equal(disk.length, 1);

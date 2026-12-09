@@ -46,7 +46,8 @@ const f = load([
   "mergeConfig3",
   "looksLikeMermaid",
   "liftBareHtml",
-  "dropStaleThoughts"
+  "dropStaleThoughts",
+  "rememberSentHistory"
 ]);
 // 各家接口的适配在桥接里（server/model/）
 const { createRequire: requireFrom } = await import("node:module");
@@ -560,6 +561,19 @@ test("isReadOnlyCommand：git 带 --output / --ext-diff 不算只读", () => {
   assert.equal(f.isReadOnlyCommand("git log --oneline"), true);
   assert.equal(f.isReadOnlyCommand("git log --output=out.txt"), false);
   assert.equal(f.isReadOnlyCommand("git diff --ext-diff"), false);
+  assert.equal(f.isReadOnlyCommand("git diff"), false);
+  assert.equal(f.isReadOnlyCommand("git diff --no-textconv"), false);
+  assert.equal(f.isReadOnlyCommand("git diff -- --no-textconv --no-ext-diff"), false);
+  assert.equal(f.isReadOnlyCommand("git diff --no-textconv --no-ext-diff"), true);
+  assert.equal(f.isReadOnlyCommand("git show --textconv HEAD"), false);
+  assert.equal(f.isReadOnlyCommand("git log -p"), false);
+  assert.equal(f.isReadOnlyCommand("git log -p --no-textconv --no-ext-diff"), true);
+  assert.equal(f.isReadOnlyCommand("mount"), true);
+  assert.equal(f.isReadOnlyCommand("mount /dev/example /mnt/example"), false);
+});
+test("isReadOnlyCommand：带圆括号子表达式的指令不算只读", () => {
+  assert.equal(f.isReadOnlyCommand("Get-ChildItem (New-Item pwn.txt -Value 1)"), false);
+  assert.equal(f.isReadOnlyCommand('cat (node -e "console.log(1)")'), false);
 });
 test("mergeConfig3：自己改过的取自己的，没改的取对方的；按 id 并增删，用量相加", () => {
   const base = {
@@ -895,6 +909,10 @@ test("结束原因：认不出的原样交出，由页面的白名单判半途�
   assert.equal(JSON.parse(cut.split("\n\n")[0].replace(/^data: /, "")).choices[0].finish_reason, "content_filter");
 });
 test("dropStaleThoughts：一答之内改过较早的往来，改处之后的思考块不再送回（Anthropic 的签名记着前文）", () => {
+  const send = (history, profile) => {
+    f.dropStaleThoughts(history, profile);
+    f.rememberSentHistory(history, profile);
+  };
   const claude = { api: "anthropic" };
   const think = n => [{ thinking: `想${n}`, signature: `s${n}` }];
   const round = n => [
@@ -902,27 +920,27 @@ test("dropStaleThoughts：一答之内改过较早的往来，改处之后的思
     { role: "tool", tool_call_id: `t${n}`, content: `结果${n}` }
   ];
   const history = [{ role: "user", content: "问" }, ...round(1)];
-  f.dropStaleThoughts(history, claude);
+  send(history, claude);
   history.push(...round(2));
   // 只往后接：都留着
-  f.dropStaleThoughts(history, claude);
+  send(history, claude);
   assert.ok(history[1].thinking_blocks && history[3].thinking_blocks);
   // 第 1 轮的结果换了字（旧截图过期）：它之前的第 1 轮思考还算数，之后的第 2 轮作废
   history[2].content = "结果1（画面已过期）";
   history.push(...round(3));
-  f.dropStaleThoughts(history, claude);
+  send(history, claude);
   assert.ok(history[1].thinking_blocks);
   assert.equal(history[3].thinking_blocks, undefined);
   assert.equal(history[5].thinking_blocks, undefined);
   // 前几轮压成笔记（splice）：笔记之后的一概不带
   history.push(...round(4));
   history.splice(1, 4, { role: "assistant", content: "笔记" }, { role: "user", content: "接着做" });
-  f.dropStaleThoughts(history, claude);
+  send(history, claude);
   assert.ok(history.every(item => !item.thinking_blocks));
   // 别家（ChatGPT 的加密推理不绑前文）不动
   const other = [{ role: "user", content: "问" }, ...round(1)];
-  f.dropStaleThoughts(other, { api: "chatgpt" });
+  send(other, { api: "chatgpt" });
   other[0].content = "改过的问";
-  f.dropStaleThoughts(other, { api: "chatgpt" });
+  send(other, { api: "chatgpt" });
   assert.ok(other[1].thinking_blocks);
 });

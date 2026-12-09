@@ -4,18 +4,20 @@ import { load } from "./harness.mjs";
 
 const page = { type: "page", targetId: "main", url: "https://example.com/one", title: '甲 & "乙"' };
 function stageFixture(ctx) {
-  const f = load(["document", "stage", "stageRender", "stageEditUrl", "stageMessage"]),
+  const f = load(["document", "stage", "stageRender", "stageEditUrl", "stageMessage", "work"]),
     { document } = f,
     query = document.querySelector,
     active = document.activeElement,
     nodes = new Map();
   document.querySelector = selector => {
     if (!nodes.has(selector)) {
-      const classes = new Set();
+      const classes = new Set(),
+        attributes = new Map();
       nodes.set(selector, {
         writes: [],
         title: null,
-        getAttribute: key => (key === "title" ? nodes.get(selector).title : null),
+        getAttribute: key => (key === "title" ? nodes.get(selector).title : (attributes.get(key) ?? null)),
+        setAttribute: (key, value) => attributes.set(key, String(value)),
         classList: {
           contains: name => classes.has(name),
           add: name => classes.add(name),
@@ -28,6 +30,7 @@ function stageFixture(ctx) {
         select() {
           this.selection = [0, this.value.length];
         },
+        querySelectorAll: () => [],
         get innerHTML() {
           assert.fail("不能用浏览器重序列化的 HTML 作判据");
         },
@@ -57,6 +60,7 @@ test("游目相同标签和地址不换节点；目标地址或标签状态真�
     tabs = node("#stageTabs"),
     addr = node("#stageAddr");
   update();
+  assert.equal(node("#stageWorkBtn").getAttribute("aria-pressed"), "false");
   const closeButton = tabs.child,
     addrChild = addr.child;
   document.activeElement = closeButton;
@@ -135,4 +139,46 @@ test("游目地址编辑保留输入与焦点；退出编辑、收起重开后�
   update();
   assert.equal(empty.writes.at(-1), "");
   assert.equal(empty.classList.contains("hidden"), true);
+});
+
+test("工作区与浏览器互斥，后台开页不抢工作区，切回保留页签", ctx => {
+  const { stage, work, stageRender, node, update } = stageFixture(ctx);
+  update();
+  const addr = node("#stageAddr"),
+    child = addr.child,
+    tabs = node("#stageTabs");
+  work.open = true;
+  stageRender();
+  assert.equal(node("#stageWorkBtn").getAttribute("aria-pressed"), "true");
+  assert.equal(node("#stageBrowser").classList.contains("hidden"), true);
+  assert.equal(node("#stageWork").classList.contains("hidden"), false);
+  assert.match(tabs.writes.at(-1), /aria-selected="false"/);
+  assert.equal(addr.child, child);
+  update({ targetId: "new", url: "https://example.com/new" });
+  assert.equal(stage.current, "new");
+  assert.equal(work.open, true);
+  assert.equal(node("#stageBrowser").classList.contains("hidden"), true);
+  assert.equal(stage.tabs.size, 2);
+  stage.ws = null;
+  stageRender();
+  assert.equal(node("#stageBrowser").classList.contains("hidden"), true);
+  work.open = false;
+  stageRender();
+  assert.equal(node("#stageWorkBtn").getAttribute("aria-pressed"), "false");
+  assert.equal(node("#stageBrowser").classList.contains("hidden"), false);
+  assert.equal(node("#stageWork").classList.contains("hidden"), true);
+  assert.match(tabs.writes.at(-1), /aria-selected="true" data-stage-tab="new"/);
+});
+
+test("工作区只展示部分目录时明示截断", ctx => {
+  const { work, stageRender, node } = stageFixture(ctx);
+  work.open = true;
+  work.root = "/project";
+  work.full = true;
+  work.truncated = true;
+  stageRender();
+  assert.match(node("#workStrips").writes.at(-1), /目录列表已截断/);
+  work.truncated = false;
+  stageRender();
+  assert.doesNotMatch(node("#workStrips").writes.at(-1), /目录列表已截断/);
 });

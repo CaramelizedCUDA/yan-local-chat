@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 
 const createCheckpoints = createRequire(import.meta.url)("../../server/checkpoints.js");
@@ -21,6 +22,10 @@ async function serve(home, options = {}) {
       ...(await r.json())
     }));
   return { post, points, close: () => new Promise(resolve => server.close(resolve)) };
+}
+async function restore(post, key) {
+  const { version } = await post("/api/checkpoint/diff", key);
+  return post("/api/checkpoint/restore", { ...key, version });
 }
 function tree(dir, rel = "") {
   const out = {};
@@ -68,7 +73,7 @@ test("记下、对照、退回：改了的改回、删了的补回、新出的�
       changes.map(c => `${c.kind} ${c.path}`),
       ["changed a.txt", "added new/deep/d.txt", "removed src/b.js", "added src/keep/e.txt"]
     );
-    const done = await post("/api/checkpoint/restore", { root, conversation: "c1", answer: "m1" });
+    const done = await restore(post, { root, conversation: "c1", answer: "m1" });
     assert.deepEqual([done.restored, done.removed, done.failed], [2, 2, []]);
     const after = tree(root);
     assert.equal(after["a.txt"], "一");
@@ -114,7 +119,7 @@ test(".gitignore 写着 .yan/ 时，图仍进快照、跟着退回；同目录�
       ["changed .yan/图.json"],
       "确认窗只列图这一件"
     );
-    const done = await post("/api/checkpoint/restore", key);
+    const done = await restore(post, key);
     assert.deepEqual([done.restored, done.removed, done.failed], [1, 0, []]);
     assert.equal(fs.readFileSync(path.join(root, ".yan/图.json"), "utf8"), '{"root":"第一版"}', "图跟着退回");
     // .yan 下没进快照的照此刻的样子留着：改了的不改回、新出的不删
@@ -147,7 +152,7 @@ test("改名前的 .yan/意.json 也进快照、跟着退回", async () => {
       ["changed .yan/意.json"],
       "旧名也照收"
     );
-    const done = await post("/api/checkpoint/restore", key);
+    const done = await restore(post, key);
     assert.deepEqual(done.failed, []);
     assert.equal(fs.readFileSync(path.join(root, ".yan/意.json"), "utf8"), '{"root":"旧名第一版"}', "旧名照旧跟着退回");
   } finally {
@@ -172,7 +177,7 @@ test("忽略的 .yan 已存在但图尚未创建：退回删去新图，保留�
       changes.map(change => `${change.kind} ${change.path}`),
       ["added .yan/图.json"]
     );
-    const done = await post("/api/checkpoint/restore", key);
+    const done = await restore(post, key);
     assert.deepEqual([done.restored, done.removed, done.failed], [0, 1, []]);
     assert.equal(fs.existsSync(path.join(root, ".yan/图.json")), false);
     assert.equal(fs.readFileSync(path.join(root, ".yan/记忆.md"), "utf8"), "目录记忆");
@@ -205,7 +210,7 @@ test(".gitignore 里的 .yan/ 后来去掉，新露出来的兄弟不会被当�
       ["changed .gitignore", "changed .yan/图.json"],
       "新露出来的兄弟不列进来"
     );
-    const done = await post("/api/checkpoint/restore", key);
+    const done = await restore(post, key);
     assert.deepEqual(done.failed, []);
     assert.equal(fs.readFileSync(path.join(root, ".yan/新日志.log"), "utf8"), "新", "退回不删它");
     assert.equal(fs.readFileSync(path.join(root, ".yan/记忆.md"), "utf8"), "目录记忆", "那一刻没记下的不碰");
@@ -233,13 +238,13 @@ test("第二回只读变了的；没变的子目录与内容共用对象；对�
     assert.equal(second.read, 1, "只读了改过的那一件");
     assert.equal(objects(), first + 2, "多出新内容与新的根目录对象，lib 的子树共用");
     // 退回到 c1 那一刻：main.txt 回到第一版
-    await post("/api/checkpoint/restore", { root, conversation: "c1", answer: "m1" });
+    await restore(post, { root, conversation: "c1", answer: "m1" });
     assert.equal(fs.readFileSync(path.join(root, "main.txt"), "utf8"), "第一版");
     // 删 c2：它独有的「第二版」与它的根目录对象清掉，c1 的照旧退得回
     await points.dropConversation("c2");
     assert.equal(objects(), first);
     write(root, "main.txt", "乱改");
-    await post("/api/checkpoint/restore", { root, conversation: "c1", answer: "m1" });
+    await restore(post, { root, conversation: "c1", answer: "m1" });
     assert.equal(fs.readFileSync(path.join(root, "main.txt"), "utf8"), "第一版");
     const gone = await post("/api/checkpoint/diff", { root, conversation: "c2", answer: "m2" });
     assert.equal(gone.status, 400);
@@ -337,7 +342,7 @@ test("夹换成链接、文件换成夹、空夹建删：退回不越出目录�
       changes.map(c => `${c.kind} ${c.path}`),
       ["removed empty/", "removed file", "added file/inner.txt", "added fresh/", "removed sub/f.txt"]
     );
-    const done = await post("/api/checkpoint/restore", key);
+    const done = await restore(post, key);
     assert.deepEqual(done.failed, []);
     assert.equal(fs.readFileSync(path.join(outside, "f.txt"), "utf8"), "外头的", "没顺着联接写到目录之外");
     assert.equal(fs.lstatSync(path.join(root, "sub")).isSymbolicLink(), false);
@@ -386,7 +391,7 @@ test("这一答动了忽略规则：那一刻忽略的文件露出来也不算�
         [],
         `${name}：确认窗不列它们`
       );
-      const done = await post("/api/checkpoint/restore", key);
+      const done = await restore(post, key);
       assert.deepEqual(done.failed, [], name);
       const after = tree(root);
       assert.equal(after[".env"], "KEY=1", name);
@@ -481,7 +486,7 @@ test("不变量：随机改动后退回，记下的回原样、没碰的不动�
         () => fs.rmSync(path.join(root, "sub/.gitignore"), { force: true })
       ]);
       rules();
-      const done = await post("/api/checkpoint/restore", key);
+      const done = await restore(post, key);
       assert.deepEqual(done.failed, [], tag);
       const after = tree(root);
       for (const rel of tracked) assert.equal(after[rel], before[rel], `${tag}：记下的 ${rel} 回原样`);
@@ -560,6 +565,73 @@ test(".gitignore：取反、只管目录、带 / 的从所在层算起、**", ()
   assert.equal(ignored(nested, "only.txt", false), false);
 });
 
+test("忽略规则的字符类按 Git 通配语法匹配", () => {
+  for (const [pattern, match, noMatch] of [
+    ["[z-a]", "z", "a"],
+    ["[a-c]", "b", "z"],
+    ["[a-b-c]", "-", "d"],
+    [String.raw`report[a\-0].log`, "report-.log", "report9.log"],
+    [String.raw`[a-\c]`, "b", "-"],
+    [String.raw`[a\]]`, "]", "["],
+    ["[]a]", "]", "b"],
+    ["[!z-a]", "a", "z"],
+    ["[^a-c]", "z", "b"],
+    ["[A[:digit:]]", "8", "b"],
+    ["[é][é]", "é", "à"],
+    ["?é", "aé", "好é"],
+    ["a[!x]b/c", "ayb/c", "a/b/c"],
+    ["a[.-0]b/c", "a0b/c", "a/b/c"]
+  ]) {
+    const rules = [ignoreRule(pattern, "")];
+    assert.equal(ignored(rules, match, false), true, `${pattern} → ${match}`);
+    assert.equal(ignored(rules, noMatch, false), false, `${pattern} → ${noMatch}`);
+  }
+  const nested = [ignoreRule("/[z-a].log", "资料")];
+  assert.equal(ignored(nested, "资料/z.log", false), true);
+  assert.equal(ignored(nested, "资料/下层/z.log", false), false);
+  assert.equal(ignoreRule("[unterminated", ""), null);
+  assert.equal(ignoreRule("[[:unknown:]]", ""), null);
+});
+
+test("检查点拍摄、对照、退回都不碰被字符类规则忽略的文件", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    { post, close } = await serve(path.join(base, "检查点")),
+    key = { root, conversation: "c1", answer: "m1" },
+    ignoredFiles = ["z.log", "资料/report-.log", "7.tmp"],
+    newIgnored = ["later/z.log", "资料/later/report-.log", "later/8.tmp"];
+  try {
+    write(root, ".gitignore", "[z-a].log\n[unterminated\n");
+    write(root, "资料/.gitignore", String.raw`report[a\-0].log` + "\n");
+    write(root, ".git/info/exclude", "[[:digit:]].tmp\n");
+    write(root, "a.log", "普通文件原件");
+    for (const file of ignoredFiles) write(root, file, "忽略原件");
+    const took = await post("/api/checkpoint/take", key);
+    assert.equal(took.status, 200, JSON.stringify(took));
+    assert.equal(took.files, 3, "只拍两份 .gitignore 和一件普通文件");
+
+    write(root, "a.log", "普通文件改过");
+    write(root, "later/a.log", "普通文件新增");
+    for (const file of ignoredFiles) write(root, file, "忽略文件改过");
+    for (const file of newIgnored) write(root, file, "忽略文件新增");
+    const diff = await post("/api/checkpoint/diff", key);
+    assert.equal(diff.status, 200, JSON.stringify(diff));
+    assert.deepEqual(
+      diff.changes.map(c => `${c.kind} ${c.path}`),
+      ["changed a.log", "added later/a.log"]
+    );
+    const done = await restore(post, key);
+    assert.deepEqual([done.status, done.restored, done.removed, done.failed], [200, 1, 1, []]);
+    assert.equal(fs.readFileSync(path.join(root, "a.log"), "utf8"), "普通文件原件");
+    assert.equal(fs.existsSync(path.join(root, "later/a.log")), false);
+    for (const file of ignoredFiles) assert.equal(fs.readFileSync(path.join(root, file), "utf8"), "忽略文件改过");
+    for (const file of newIgnored) assert.equal(fs.readFileSync(path.join(root, file), "utf8"), "忽略文件新增");
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("同大小且 mtime 被恢复的编辑仍应被检查点发现", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
     root = path.join(base, "work"),
@@ -578,7 +650,7 @@ test("同大小且 mtime 被恢复的编辑仍应被检查点发现", async () =
       diff.changes.map(item => item.kind + " " + item.path),
       ["changed a.txt"]
     );
-    const restored = await post("/api/checkpoint/restore", key);
+    const restored = await restore(post, key);
     assert.equal(restored.restored, 1);
     assert.equal(fs.readFileSync(file, "utf8"), "before");
   } finally {
@@ -602,11 +674,199 @@ test("对照时现存文件读失败：标记未知，不误判修改或在恢�
       return original(...args);
     };
     assert.deepEqual((await post("/api/checkpoint/diff", key)).changes, []);
-    const result = await post("/api/checkpoint/restore", key);
+    const result = await restore(post, key);
     assert.deepEqual([result.restored, result.removed, result.failed], [0, 0, []]);
     assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "after!");
   } finally {
     fs.promises.stat = original;
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("回收时有存活的册或目录对象读不出：保留对象，修好后仍能恢复", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    home = path.join(base, "检查点"),
+    { post, points, close } = await serve(home),
+    key = { root, conversation: "keep", answer: "m1" };
+  try {
+    write(root, "a.txt", "first");
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    const store = path.join(home, fs.readdirSync(home)[0]),
+      book = path.join(store, "册", "keep~m1.json"),
+      savedBook = fs.readFileSync(book),
+      hash = JSON.parse(savedBook.toString()).tree,
+      object = path.join(store, "对象", hash.slice(0, 2), hash.slice(2)),
+      savedObject = fs.readFileSync(object);
+    write(root, "a.txt", "second");
+    assert.equal((await post("/api/checkpoint/take", { root, conversation: "drop1", answer: "m2" })).status, 200);
+    fs.writeFileSync(book, "{");
+    await points.dropConversation("drop1");
+    fs.writeFileSync(book, savedBook);
+    assert.ok(fs.existsSync(object), "读不出仍存活的册时不得回收");
+    assert.equal((await post("/api/checkpoint/take", { root, conversation: "drop2", answer: "m3" })).status, 200);
+    fs.writeFileSync(object, "{");
+    await points.dropConversation("drop2");
+    fs.writeFileSync(object, savedObject);
+    const done = await restore(post, key);
+    assert.deepEqual(done.failed, []);
+    assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "first");
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("回收：目录对象被换成合法的空目录，修回原件后仍能恢复文件", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    home = path.join(base, "检查点"),
+    { post, points, close } = await serve(home),
+    key = { root, conversation: "keep", answer: "m1" };
+  try {
+    write(root, "a.txt", "first");
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    const store = path.join(home, fs.readdirSync(home)[0]),
+      { tree: hash } = JSON.parse(fs.readFileSync(path.join(store, "册", "keep~m1.json"), "utf8")),
+      object = path.join(store, "对象", hash.slice(0, 2), hash.slice(2)),
+      saved = fs.readFileSync(object);
+    assert.equal(createHash("sha1").update(saved).digest("hex"), hash);
+    write(root, "a.txt", "second");
+    assert.equal((await post("/api/checkpoint/take", { root, conversation: "drop", answer: "m2" })).status, 200);
+
+    fs.writeFileSync(object, "[]");
+    await points.dropConversation("drop");
+    assert.equal(fs.existsSync(path.join(store, "册", "drop~m2.json")), false);
+    fs.writeFileSync(object, saved);
+
+    const done = await restore(post, key);
+    assert.deepEqual([done.status, done.restored, done.failed], [200, 1, []]);
+    assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "first");
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("回收：普通文件与目录对象内容相同，仍遍历该目录的子对象", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    home = path.join(base, "检查点"),
+    { post, points, close } = await serve(home),
+    key = { root, conversation: "keep", answer: "m1" };
+  try {
+    const content = "child",
+      hash = createHash("sha1").update(content).digest("hex");
+    write(root, "z/child.txt", content);
+    write(root, "a.json", JSON.stringify([["f", "child.txt", hash, content.length]]));
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    write(root, "z/child.txt", "new");
+    assert.equal((await post("/api/checkpoint/take", { root, conversation: "drop", answer: "m2" })).status, 200);
+    await points.dropConversation("drop");
+    const done = await restore(post, key);
+    assert.deepEqual(done.failed, []);
+    assert.equal(fs.readFileSync(path.join(root, "z/child.txt"), "utf8"), content);
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("损坏的检查点文件对象不会覆盖正常文件", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    home = path.join(base, "检查点"),
+    { post, close } = await serve(home),
+    key = { root, conversation: "c1", answer: "m1" };
+  try {
+    write(root, "a.txt", "original");
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    const hash = createHash("sha1").update("original").digest("hex");
+    const code = fs.readdirSync(home)[0];
+    fs.writeFileSync(path.join(home, code, "对象", hash.slice(0, 2), hash.slice(2)), "corrupt");
+    write(root, "a.txt", "current");
+    write(root, "new.txt", "new");
+    const done = await restore(post, key);
+    assert.equal(done.restored, 0);
+    assert.equal(done.removed, 0);
+    assert.equal(fs.readFileSync(path.join(root, "new.txt"), "utf8"), "new");
+    assert.equal(done.failed.length, 1);
+    assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "current");
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+test("POSIX 模式单独改变也能退回，可执行权限不会丢", { skip: process.platform === "win32" }, async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    { post, close } = await serve(path.join(base, "检查点")),
+    key = { root, conversation: "c1", answer: "m1" },
+    file = path.join(root, "a.sh");
+  try {
+    write(root, "a.sh", "original");
+    fs.chmodSync(file, 0o755);
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    fs.chmodSync(file, 0o644);
+    assert.equal((await post("/api/checkpoint/diff", key)).changes.length, 1);
+    assert.deepEqual((await restore(post, key)).failed, []);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o755);
+    fs.unlinkSync(file);
+    assert.deepEqual((await restore(post, key)).failed, []);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o755);
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("检查点对照：路径前缀相似的兄弟夹不会被认成祖先", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    { post, close } = await serve(path.join(base, "检查点")),
+    key = { root, conversation: "c1", answer: "m1" };
+  try {
+    write(root, "foobar/child/a.txt", "old");
+    fs.mkdirSync(path.join(root, "foo"));
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    fs.rmdirSync(path.join(root, "foo"));
+    fs.mkdirSync(path.join(root, "bar"));
+    write(root, "barista/child/b.txt", "new");
+    const { changes } = await post("/api/checkpoint/diff", key);
+    assert.deepEqual(
+      changes.map(c => `${c.kind} ${c.path}`),
+      ["added bar/", "added barista/child/b.txt", "removed foo/"]
+    );
+  } finally {
+    await close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("退回：确认之后文件清单或内容变化则不动任何文件", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-point-")),
+    root = path.join(base, "work"),
+    { post, close } = await serve(path.join(base, "检查点")),
+    key = { root, conversation: "c1", answer: "m1" };
+  try {
+    write(root, "a.txt", "original");
+    assert.equal((await post("/api/checkpoint/take", key)).status, 200);
+    write(root, "a.txt", "current");
+    const first = await post("/api/checkpoint/diff", key);
+    assert.equal(typeof first.version, "string");
+    write(root, "new.txt", "new");
+    assert.equal((await post("/api/checkpoint/restore", { ...key, version: first.version })).status, 400);
+    assert.equal(fs.readFileSync(path.join(root, "new.txt"), "utf8"), "new");
+    const second = await post("/api/checkpoint/diff", key);
+    write(root, "a.txt", "later");
+    assert.equal((await post("/api/checkpoint/restore", { ...key, version: second.version })).status, 400);
+    assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "later");
+    assert.equal((await post("/api/checkpoint/restore", key)).status, 400);
+    assert.deepEqual((await restore(post, key)).failed, []);
+    assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "original");
+    assert.equal(fs.existsSync(path.join(root, "new.txt")), false);
+  } finally {
     await close();
     fs.rmSync(base, { recursive: true, force: true });
   }
