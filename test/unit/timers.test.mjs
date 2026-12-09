@@ -217,3 +217,26 @@ test("删了归档旧段不退约：名册指着活的新段，到点照送新�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("撤约认名册归属：换段后新段照名册现指的归属撤得掉，不相干的段撤不动", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "yan-timer-"));
+  let active = "c-new";
+  const { routes } = createTimers({ home: () => home, known: () => true, resolveBot: () => active });
+  const server = http.createServer((req, res) => routes[`POST ${req.url}`](req, res)).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  const post = (route, body) =>
+    fetch(`http://127.0.0.1:${server.address().port}${route}`, { method: "POST", body: JSON.stringify(body) }).then(r => r.json());
+  try {
+    // 约发在旧段（to: c-old）：换段后名册指 c-new
+    const timer = await post("/api/timer/set", { to: "c-old", step: "s1", bot: "w-1", note: "巡检", due: Date.now() + 600000 });
+    // 不相干的段报自己的编号撤不动
+    const stranger = await post("/api/timer/cancel", { id: timer.id, to: "c-stranger" });
+    assert.equal(stranger.found, false, "不相干的段撤不动");
+    // 新段凭名册归属撤：to 虽不是发约的旧段，名册现指它，撤得掉
+    const owned = await post("/api/timer/cancel", { id: timer.id, to: "c-new" });
+    assert.equal(owned.found, true, "新段凭名册归属要撤得掉");
+    assert.deepEqual((await post("/api/timer/list", {})).timers, [], "撤完簿上不留");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

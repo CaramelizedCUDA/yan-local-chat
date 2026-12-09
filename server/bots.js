@@ -9,7 +9,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { sendJson, jsonRoute, errorText, writeAtomic, readJsonFile } = require("./http.js");
-const { expandHome, pathIsInside } = require("./work/paths.js");
+const { expandHome, pathIsInside, assertReachable } = require("./work/paths.js");
 
 const FILE = "bots.json",
   ROLES = ["worker", "helper", "chief", "lead"],
@@ -86,7 +86,7 @@ module.exports = function createBots({ home, route = jsonRoute }) {
     return { updatedAt };
   }, error => `名册未能落盘：${errorText(error, 200)}`);
   // 一只 Bot 的独立记忆：照名册上记的 memoryRef 找，越出存储根的不给读
-  const handleMemory = route(body => {
+  const handleMemory = route(async body => {
     const id = String(body.id || "");
     if (!/^[\w-]{1,64}$/.test(id)) throw Error("编号无效");
     const bot = load().bots.find(item => item.id === id),
@@ -94,11 +94,13 @@ module.exports = function createBots({ home, route = jsonRoute }) {
       root = path.resolve(home()),
       target = path.resolve(root, expandHome(ref));
     if (!pathIsInside(root, target)) throw Error("记忆路径越出存储根");
+    // 读一样守：借链接指到根外的，内容也是越界
+    await assertReachable(root, target);
     if (!fs.existsSync(target)) return { id, ref, content: null };
     return { id, ref, content: fs.readFileSync(target, "utf8"), updatedAt: Number(fs.statSync(target).mtimeMs) || 0 };
   }, error => `记忆读不出来：${errorText(error, 200)}`);
   // 记忆的写：整份替换。带 base（上回读到的 mtime）防覆盖别处刚写的——房长换段继承、多页同开都指着这份真本
-  const handleMemoryWrite = route((body, req, res) => {
+  const handleMemoryWrite = route(async (body, req, res) => {
     const id = String(body.id || "");
     if (!/^[\w-]{1,64}$/.test(id)) throw Error("编号无效");
     const bot = load().bots.find(item => item.id === id),
@@ -106,6 +108,8 @@ module.exports = function createBots({ home, route = jsonRoute }) {
       root = path.resolve(home()),
       target = path.resolve(root, expandHome(ref));
     if (!pathIsInside(root, target)) throw Error("记忆路径越出存储根");
+    // 字符串在内的不算数：父链是 junction/符号链接的照真实落点再验一遍——借链接跳到根外的不写
+    await assertReachable(root, target);
     const current = fs.existsSync(target) ? Number(fs.statSync(target).mtimeMs) || 0 : 0;
     if (body.base !== undefined && current > (Number(body.base) || 0))
       return sendJson(res, 409, { error: "记忆已在别处更新", id, ref, updatedAt: current });

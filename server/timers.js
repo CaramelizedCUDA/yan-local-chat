@@ -398,8 +398,9 @@ module.exports = function createTimers({ home, known, resolveBot = () => "", rou
     const id = String(body.id || ""),
       to = String(body.to || ""),
       step = String(body.step || ""),
+      // 名册位的约照 botId 认归属：换段后 to 还是发约时的旧段，新段凭名册现指的归属一样撤得（与发射路由同尺）
       timer = id
-        ? book.timers.find(item => item.id === id && (!to || item.to === to))
+        ? book.timers.find(item => item.id === id && (!to || item.to === to || (item.bot && resolveBot(item.bot) === to)))
         : to && step
           ? cancelTarget(to, step, body.legacy)
           : undefined;

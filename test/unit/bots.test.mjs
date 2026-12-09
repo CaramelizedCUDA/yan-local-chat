@@ -157,3 +157,25 @@ test("记忆：memoryRef 读写往返——越界拒、带旧 base 撞 409、空
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("记忆路径借 junction 跳出存储根：写与读都拒——字符串在内不算数，照真实落点验", async () => {
+  const home = tmpHome(),
+    outside = fs.mkdtempSync(path.join(path.resolve("test/.tmp"), "outside-")),
+    { post, close } = await serve(home);
+  try {
+    await post("/api/bots/save", { bots: [{ id: "w-1", memoryRef: "bots/linked/memory.md" }] });
+    // bots/linked 是 junction 指到存储根外：字符串看在根内，落点在外
+    fs.mkdirSync(path.join(home, "bots"), { recursive: true });
+    fs.symlinkSync(outside, path.join(home, "bots", "linked"), "junction");
+    const written = await post("/api/bots/memory/write", { id: "w-1", content: "越界", base: 0 });
+    assert.notEqual(written.status, 200, "借链接跳出的写要拒");
+    assert.equal(fs.existsSync(path.join(outside, "memory.md")), false, "根外一个字节都不能落");
+    fs.writeFileSync(path.join(outside, "memory.md"), "外头的秘密");
+    const read = await post("/api/bots/memory", { id: "w-1" });
+    assert.notEqual(read.status, 200, "借链接跳出的读也要拒");
+  } finally {
+    close();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
