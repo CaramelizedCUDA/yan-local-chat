@@ -4,8 +4,8 @@
 // 桥接按请求即时拼（../server.js），改完刷新即生效；不落成文件——言离不开桥接，没有谁读一份落盘的产物，留着只会与源码对不上。
 // 单元测试（test/unit/harness.mjs）照同一份清单拼
 "use strict";
-const fs = require("fs");
-const path = require("path");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const ROOT = path.join(__dirname, "..");
 const SRC = path.join(ROOT, "src"),
@@ -46,15 +46,29 @@ const joinParts = (files, open, close = "") =>
       return `${open} ---- ${partName(file)} ----${close}\n${text.endsWith("\n") ? text : text + "\n"}`;
     })
     .join("\n");
+// 拼接结果的缓存：文件名、大小、修改时间（stamp）没变就交回上一份——页面带着 If-None-Match 再来时，
+// 不必把 2 MB 脚本重读一遍。交出去的是同一份对象，调用方只读；任一段改了，stamp 变，下次重建。
+let scriptCache = null,
+  styleCache = null;
 function bundleScript() {
   const prompts = partsOf(PROMPTS, ".js"),
     sources = partsOf(SRC, ".js"),
-    files = [...prompts, ...sources];
-  return { text: `${joinParts(prompts, "//")}\n${SCRIPT_HEAD}${joinParts(sources, "  //")}${SCRIPT_TAIL}`, stamp: stampOf(files), files };
+    files = [...prompts, ...sources],
+    stamp = stampOf(files);
+  if (scriptCache?.stamp === stamp) return scriptCache;
+  scriptCache = {
+    text: `${joinParts(prompts, "//")}\n${SCRIPT_HEAD}${joinParts(sources, "  //")}${SCRIPT_TAIL}`,
+    stamp,
+    files
+  };
+  return scriptCache;
 }
 function bundleStyles() {
-  const files = partsOf(STYLES, ".css");
-  return { text: joinParts(files, "/*", " */"), stamp: stampOf(files), files };
+  const files = partsOf(STYLES, ".css"),
+    stamp = stampOf(files);
+  if (styleCache?.stamp === stamp) return styleCache;
+  styleCache = { text: joinParts(files, "/*", " */"), stamp, files };
+  return styleCache;
 }
 // 单挑几份：游目摊开本机文档时包的那一页只要基础、正文与预览器那几节，不必背整套界面样式。
 // 名字写相对 styles/ 的路径；认不得的跳过（挪了文件不至于让整页没样式）
@@ -70,8 +84,11 @@ module.exports = {
   bundleScript,
   bundleStyles,
   stylesAt,
+  // 独立文档页借一段无闭包依赖的页面脚本，不带整份 support.js。
+  scriptAt: (/** @type {string} */ name) => fs.readFileSync(path.join(SRC, name), "utf8"),
   scriptParts: () => partsOf(SRC, ".js"),
-  promptParts: () => partsOf(PROMPTS, ".js"),
+  scriptStamp: () => stampOf([...partsOf(PROMPTS, ".js"), ...partsOf(SRC, ".js")]),
+  styleStamp: () => stampOf(partsOf(STYLES, ".css")),
   SCRIPT_HEAD,
   SCRIPT_TAIL
 };

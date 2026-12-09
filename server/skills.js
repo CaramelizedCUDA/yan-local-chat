@@ -8,6 +8,10 @@ const path = require("node:path");
 const { jsonRoute, errorText, sendJson, sendFile, openWithSystem } = require("./http.js");
 const { openPath, reveal } = require("./platform.js");
 const { WORK_SKIP, resolveInside, pathIsInside, relPath, describeFsError } = require("./work/paths.js");
+// 取仓库内随包发布的纯解析器；不加载用户存储根里的技能脚本。
+const { parseSkill } = require("../skills/skill-creator/scripts/frontmatter.cjs");
+const createLocks = require("./work/locks.js");
+const writeTextAtomic = require("./work/atomic.js");
 
 const SKILL_FILE = "SKILL.md";
 // 技能放在几层之内：拷进来的可能隔着一两层（某组/某技能/SKILL.md）
@@ -17,31 +21,11 @@ const SKILL_DEPTH = 3,
   SKILL_READ_LIMIT = 2 * 1024 * 1024,
   DESCRIPTION_LIMIT = 1024;
 
-// SKILL.md 头上那段 YAML 只认用得着的几种写法：key: 值、引号里的值、| 与 > 的块、缩进续行
-function parseSkill(text) {
-  const match = /^﻿?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-  if (!match) return { meta: {}, body: text.replace(/^﻿/, "") };
-  const meta = {},
-    lines = match[1].split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const kv = /^([A-Za-z][\w-]*):[ \t]*(.*)$/.exec(lines[i]);
-    if (!kv) continue;
-    let value = kv[2].trim();
-    if (/^[|>][+-]?$/.test(value)) {
-      const block = [];
-      while (i + 1 < lines.length && (/^\s/.test(lines[i + 1]) || !lines[i + 1].trim())) block.push(lines[++i].trim());
-      value = value[0] === "|" ? block.join("\n") : block.join(" ");
-    } else if (value[0] === '"') {
-      try {
-        value = JSON.parse(value);
-      } catch {
-        value = value.slice(1, -1);
-      }
-    } else if (value[0] === "'") value = value.slice(1, -1).replace(/''/g, "'");
-    else while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) value += ` ${lines[++i].trim()}`;
-    meta[kv[1]] = String(value).trim();
-  }
-  return { meta, body: text.slice(match[0].length) };
+// 主文件必须是普通文件：目录可以是人主动接入的链接，主文件本身不另经链接。
+async function skillMain(dir, sizeLimit = true) {
+  const file = path.join(dir, SKILL_FILE),
+    stat = await fs.promises.lstat(file).catch(() => null);
+  return stat?.isFile() && (!sizeLimit || stat.size <= SKILL_READ_LIMIT) ? file : null;
 }
 
 // 随言带来的几份（仓库 skills/）拷进技能目录后记在这里：人删了不再拷回，下一版新添的照拷
@@ -58,36 +42,69 @@ async function copyDir(from, to) {
   }
 }
 
-module.exports = function createSkills({ skillsHome, bundled = "" }) {
+module.exports = function createSkills({ skillsHome, bundled = "", route = jsonRoute }) {
   const failed = error => errorText(error, 300);
+  let active = 0;
+  const { lockFile } = createLocks();
+  const scopedWrite = handle =>
+    route(async body => {
+      active += 1;
+      let release;
+      try {
+        // 改名、删除与自带初始化会动目录；同一技能根的结构操作共用一把锁。
+        release = await lockFile(skillsHome());
+        return await handle(body);
+      } finally {
+        release?.();
+        active -= 1;
+      }
+    }, failed);
   // 随言带来的：每个技能目录头一回列技能时拷一次。没给过的才拷，同名的已在（人自己的、改过的）不动，只记作给过
   const seeding = new Map();
   function seedBundled(home) {
     if (!bundled) return;
-    const pending = seeding.get(home) || seed(home).catch(() => {});
-    seeding.set(home, pending);
-    return pending;
+    const pending = seeding.get(home);
+    if (pending) return pending;
+    const next = seed(home).catch(error => {
+      seeding.delete(home);
+      throw error;
+    });
+    seeding.set(home, next);
+    return next;
   }
   async function seed(home) {
-    const ledger = path.join(home, BUNDLED_LEDGER),
-      given = new Set((await fs.promises.readFile(ledger, "utf8").catch(() => "")).split(/\r?\n/).filter(Boolean)),
+    const ledger = path.join(home, BUNDLED_LEDGER);
+    const stat = await fs.promises.lstat(ledger).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (stat && !stat.isFile()) throw Error("技能登记文件不是普通文件");
+    const given = new Set((stat ? await fs.promises.readFile(ledger, "utf8") : "").split(/\r?\n/).filter(Boolean)),
       fresh = (await fs.promises.readdir(bundled, { withFileTypes: true }).catch(() => [])).filter(
         entry => entry.isDirectory() && !given.has(entry.name)
       );
     if (!fresh.length) return;
-    const have = new Set((await listSkills()).map(skill => skill.name.toLowerCase()));
+    const have = new Set((await listSkills(home, false)).map(skill => skill.name.toLowerCase()));
     for (const entry of fresh) {
       const to = path.join(home, entry.name);
-      if (!have.has(entry.name.toLowerCase()) && !(await fs.promises.stat(to).catch(() => null)))
-        await copyDir(path.join(bundled, entry.name), to);
+      if (!have.has(entry.name.toLowerCase()) && !(await fs.promises.lstat(to).catch(() => null))) {
+        const temporary = await fs.promises.mkdtemp(path.join(home, ".skill-"));
+        try {
+          await copyDir(path.join(bundled, entry.name), temporary);
+          // 复制期间若人已放进同名目录，不覆盖。
+          if (!(await fs.promises.lstat(to).catch(() => null))) await fs.promises.rename(temporary, to);
+        } finally {
+          await fs.promises.rm(temporary, { recursive: true, force: true });
+        }
+      }
       given.add(entry.name);
+      await writeTextAtomic(ledger, `${[...given].join("\n")}\n`, undefined, undefined);
     }
-    await fs.promises.writeFile(ledger, `${[...given].join("\n")}\n`);
   }
   // 链进来的技能目录也认（常见把仓库里的技能链进来），只是不再往下钻点开头的与 node_modules 之类
   async function findSkillDirs(dir, depth, out) {
     const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
-    if (entries.some(entry => entry.name === SKILL_FILE && !entry.isDirectory())) return void out.push(dir);
+    if (depth > 0 && (await skillMain(dir, false))) return void out.push(dir);
     if (depth >= SKILL_DEPTH) return;
     for (const entry of entries) {
       if (entry.name.startsWith(".") || WORK_SKIP.has(entry.name)) continue;
@@ -99,7 +116,9 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
   // 每层先列件、后进夹：附属多到截断时，SKILL.md 与顶层的参考不被深处的素材挤掉
   async function listFiles(root, dir, out) {
     const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries.sort((a, b) => Number(a.isDirectory()) - Number(b.isDirectory()))) {
+    for (const entry of entries.sort(
+      (a, b) => Number(b.name === SKILL_FILE) - Number(a.name === SKILL_FILE) || Number(a.isDirectory()) - Number(b.isDirectory())
+    )) {
       if (out.length >= SKILL_FILE_LIMIT) return;
       if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
@@ -108,24 +127,26 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
         continue;
       }
       const stat = await fs.promises.stat(full).catch(() => null);
-      if (stat) out.push({ path: relPath(root, full), size: stat.size, modifiedAt: stat.mtime.toISOString() });
+      if (stat?.isFile()) out.push({ path: relPath(root, full), size: stat.size, modifiedAt: stat.mtime.toISOString() });
     }
   }
   // 同名的（隔层拷进来两份）按目录次序先到的为准
-  async function listSkills() {
+  async function listSkills(home = skillsHome(), includeFiles = true) {
     const skills = [],
       seen = new Set(),
       dirs = [];
-    await findSkillDirs(skillsHome(), 0, dirs);
+    await findSkillDirs(home, 0, dirs);
     for (const skillDir of dirs.sort()) {
-      const text = await fs.promises.readFile(path.join(skillDir, SKILL_FILE), "utf8").catch(() => null);
+      const main = await skillMain(skillDir, false);
+      if (!main) continue;
+      const text = await fs.promises.readFile(main, "utf8").catch(() => null);
       if (text === null) continue;
       const { meta, body } = parseSkill(text),
         name = (meta.name || path.basename(skillDir)).trim();
       if (!name || seen.has(name.toLowerCase())) continue;
       seen.add(name.toLowerCase());
       const files = [];
-      await listFiles(skillDir, skillDir, files);
+      if (includeFiles) await listFiles(skillDir, skillDir, files);
       // 头上另认 Claude Code 的两项：disable-model-invocation 只凭人点名、不进模型的目录；user-invocable: false 不列进「＋」里供人点名
       skills.push({
         name,
@@ -140,22 +161,23 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
     }
     return skills;
   }
-  const handleList = jsonRoute(async () => {
+  const handleList = scopedWrite(async () => {
     const home = skillsHome();
     // 先建好：设置里指给人看、提示里告诉模型的目录，点开、拷进去都在
     await fs.promises.mkdir(home, { recursive: true }).catch(() => {});
-    await seedBundled(home);
-    return { home, skills: await listSkills() };
-  }, failed);
-  const handleOpen = jsonRoute(async () => {
+    // 内置复制失败不遮住人已有的技能；下次列表重新尝试。
+    await seedBundled(home)?.catch(() => {});
+    return { home, skills: await listSkills(home) };
+  });
+  const handleOpen = scopedWrite(async () => {
     const home = skillsHome();
     await fs.promises.mkdir(home, { recursive: true });
     openPath(home);
     return { opened: home };
-  }, failed);
+  });
   // 技能里的一项：dir 须是此刻列得出的某份技能，path 在它之内、不经链接出界（path 空即技能目录本身）
   async function skillItem(dir, raw) {
-    const skill = (await listSkills()).find(item => item.dir === String(dir || ""));
+    const skill = (await listSkills(skillsHome(), false)).find(item => item.dir === String(dir || ""));
     if (!skill) throw Error(`没有这份技能：${dir}`);
     const rel = String(raw || "").trim(),
       target = rel ? resolveInside(skill.dir, rel) : skill.dir,
@@ -166,7 +188,7 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
     return { skill, target, real, stat: await fs.promises.stat(real) };
   }
   // 读一件：SKILL.md 去掉头上那段（名字与说明目录里已给过）
-  const handleRead = jsonRoute(async body => {
+  const handleRead = route(async body => {
     const { skill, target, real, stat } = await skillItem(body.dir, String(body.path || "").trim() || SKILL_FILE);
     if (!stat.isFile()) throw Error(`不是文件：${body.path}`);
     if (stat.size > SKILL_READ_LIMIT) throw Error(`文件过大（${Math.round(stat.size / 1024)} KB）`);
@@ -186,7 +208,7 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
     }
   }
   // 以本机程序打开一件（脚本这类不在此跑，改在资源管理器里选中它），一夹就在资源管理器里打开
-  const handleOpenItem = jsonRoute(async body => {
+  const handleOpenItem = route(async body => {
     const { real, stat } = await skillItem(body.dir, body.path);
     if (stat.isDirectory()) openPath(real);
     else
@@ -199,16 +221,15 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
     return { opened: real };
   }, failed);
   // 某一份：dir 须在技能目录之内、真有 SKILL.md
-  async function ownSkillDir(dir) {
-    const home = skillsHome(),
-      target = path.resolve(String(dir || ""));
+  async function ownSkillDir(dir, home = skillsHome()) {
+    const target = path.resolve(String(dir || ""));
     const [realHome, realDir] = await Promise.all([fs.promises.realpath(home), fs.promises.realpath(target)]).catch(() => []);
     if (!realDir || realDir === realHome || !pathIsInside(realHome, realDir)) throw Error(`不在技能目录里：${dir}`);
-    if (!(await fs.promises.stat(path.join(realDir, SKILL_FILE)).catch(() => null))?.isFile()) throw Error(`没有这份技能：${dir}`);
+    if (!(await skillMain(realDir))) throw Error(`没有这份技能：${dir}`);
     return realDir;
   }
   // 存一份（新建或改）：名字即目录名；改名时目录跟着改。头上除名字与说明外别的几项（license 之类）原样留着
-  const handleSave = jsonRoute(async body => {
+  const handleSave = scopedWrite(async body => {
     const name = String(body.name || "").trim(),
       description = String(body.description || "")
         .replace(/\s+/g, " ")
@@ -218,55 +239,73 @@ module.exports = function createSkills({ skillsHome, bundled = "" }) {
     if (name.length > 64 || /[<>:"/\\|?*\x00-\x1f]/.test(name) || /^\.|[. ]$/.test(name))
       throw Error('名字里不能有 < > : " / \\ | ? *，不以点开头，不以点或空格结尾，至多 64 字');
     if (description.length > DESCRIPTION_LIMIT) throw Error(`何时用至多 ${DESCRIPTION_LIMIT} 字`);
-    await fs.promises.mkdir(skillsHome(), { recursive: true });
-    const home = await fs.promises.realpath(skillsHome()),
-      from = body.dir ? await ownSkillDir(body.dir) : "",
-      clash = (await listSkills()).find(skill => skill.name.toLowerCase() === name.toLowerCase());
+    const root = skillsHome();
+    await fs.promises.mkdir(root, { recursive: true });
+    const home = await fs.promises.realpath(root),
+      from = body.dir ? await ownSkillDir(body.dir, root) : "",
+      clash = (await listSkills(root, false)).find(skill => skill.name.toLowerCase() === name.toLowerCase());
     if (clash && (await fs.promises.realpath(clash.dir)) !== from) throw Error(`已有一份叫「${name}」`);
+    const old = from ? await fs.promises.readFile(path.join(from, SKILL_FILE), "utf8") : "",
+      head = /^﻿?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(old)?.[1] || "",
+      // 留下的几项：按「顶格的 key:」分段，name / description 连同它们的续行一并换掉
+      kept = head.split(/\r?\n(?=[A-Za-z][\w-]*:)/).filter(entry => entry.trim() && !/^(name|description):/.test(entry));
+    const file = `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n${kept.map(entry => `${entry}\n`).join("")}---\n\n${text.trim()}\n`;
+    const bytes = Buffer.byteLength(file, "utf8");
+    if (bytes > SKILL_READ_LIMIT) throw Error(`文件过大（${Math.round(bytes / 1024)} KB）`);
     let dir = from || path.join(home, name);
-    if (!from && (await fs.promises.stat(dir).catch(() => null))) throw Error(`目录已在：${dir}`);
+    if (!from) {
+      // 独占创建：失效链接和并发新建也不能被当作空目录。
+      try {
+        await fs.promises.mkdir(dir);
+      } catch (error) {
+        if (error.code === "EEXIST") throw Error(`目录已在：${dir}`);
+        throw error;
+      }
+    }
     // 改名：目录名原本就是旧名字的，跟着改；挪不动（别处占着、正被打开）就留在原处，名字照改
     if (from && path.basename(from) !== name && path.dirname(from) === home) {
       const to = path.join(home, name);
-      if (!(await fs.promises.stat(to).catch(() => null)))
+      if (!(await fs.promises.lstat(to).catch(() => null)))
         dir = await fs.promises.rename(from, to).then(
           () => to,
           () => from
         );
     }
-    const old = from ? await fs.promises.readFile(path.join(dir, SKILL_FILE), "utf8").catch(() => "") : "",
-      head = /^﻿?---\r?\n([\s\S]*?)\r?\n---/.exec(old)?.[1] || "",
-      // 留下的几项：按「顶格的 key:」分段，name / description 连同它们的续行一并换掉
-      kept = head.split(/\r?\n(?=[A-Za-z][\w-]*:)/).filter(entry => entry.trim() && !/^(name|description):/.test(entry));
-    const file = `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n${kept.map(entry => `${entry}\n`).join("")}---\n\n${text.trim()}\n`;
-    await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(path.join(dir, SKILL_FILE), file);
+    const main = path.join(dir, SKILL_FILE);
+    await writeTextAtomic(main, file, undefined, () =>
+      fs.promises.readFile(main, "utf8").then(
+        current => !!from && current === old,
+        error => !from && error.code === "ENOENT"
+      )
+    );
     return { dir };
-  }, failed);
+  });
   // 只凭点名与否：设置里点那一份的锦囊，就改 SKILL.md 头上 disable-model-invocation 那一行，别处一字不动
-  const handleManual = jsonRoute(async body => {
+  const handleManual = scopedWrite(async body => {
     const file = path.join(await ownSkillDir(body.dir), SKILL_FILE),
       text = await fs.promises.readFile(file, "utf8"),
       eol = text.includes("\r\n") ? "\r\n" : "\n",
-      head = /^(﻿?---\r?\n)([\s\S]*?)(\r?\n---)/.exec(text),
+      head = /^(﻿?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*)(?=\r?\n|$)/.exec(text),
       flag = "disable-model-invocation: true";
     let next;
     if (head) {
-      const lines = head[2].split(/\r?\n/).filter(line => !/^disable-model-invocation:/.test(line));
+      const lines = head[2].split(/\r?\n(?=[A-Za-z][\w-]*:)/).filter(entry => !/^disable-model-invocation:/.test(entry));
       if (body.manual) lines.push(flag);
       next = head[1] + lines.join(eol) + head[3] + text.slice(head[0].length);
     } else next = body.manual ? `---${eol}${flag}${eol}---${eol}${eol}${text}` : text;
-    if (next !== text) await fs.promises.writeFile(file, next);
+    if (next !== text)
+      await writeTextAtomic(file, next, undefined, () => fs.promises.readFile(file, "utf8").then(current => current === text));
     return { manual: !!body.manual };
-  }, failed);
+  });
   // 删一份：整个目录连同附带的脚本与参考（页面先问过人）
-  const handleRemove = jsonRoute(async body => {
+  const handleRemove = scopedWrite(async body => {
     const dir = await ownSkillDir(body.dir);
     await fs.promises.rm(dir, { recursive: true, force: true });
     return { removed: dir };
-  }, failed);
+  });
   return {
     parseSkill,
+    busy: () => active > 0,
     routes: {
       "POST /api/skills/list": handleList,
       "POST /api/skills/read": handleRead,

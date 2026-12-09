@@ -8,7 +8,7 @@ const http = require("node:http");
 const https = require("node:https");
 const { Readable } = require("node:stream");
 const zlib = require("node:zlib");
-const { jsonRoute } = require("./http.js");
+const { jsonRoute, requestSignal } = require("./http.js");
 const browser = require("./headless.js");
 
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
@@ -265,9 +265,13 @@ async function fetchPublicResponse(
         )
       )
         throw Error("带自定义认证请求头的请求不能跨来源跳转，请直接请求目标地址");
+      // 跨来源时正文也可能带凭据；只许跟随会丢掉正文的跳转。
+      const dropsBody = response.status === 303 || (method !== "GET" && method !== "HEAD" && [301, 302].includes(response.status));
+      if (next.origin !== current.origin && body && !["GET", "HEAD"].includes(method) && !dropsBody)
+        throw Error("带请求正文的请求不能跨来源跳转，请直接请求目标地址");
       current = next;
       // 303 与 POST 后的 301/302 按浏览器惯例改成 GET
-      if (response.status === 303 || (method !== "GET" && method !== "HEAD" && [301, 302].includes(response.status))) {
+      if (dropsBody) {
         method = "GET";
         body = null;
       }
@@ -431,7 +435,8 @@ const PAGE_CHARS = 24000,
   REFUSED = new Set([401, 403, 429, 503]);
 // 翻网页：先直接请求（轻）；被拒、或抽出的字寥寥而页里满是脚本（要跑脚本才出内容），再交给无头浏览器（server/headless.js）。
 // 长文按 offset 一段段读；PDF 原样交回页面，由页面那头的 pdf.js 抽字（与附件同一套）
-const handleFetch = jsonRoute(async body => {
+const handleFetch = jsonRoute(async (body, _req, res) => {
+  const signal = requestSignal(res);
   let url;
   try {
     url = new URL(String(body.url || "").trim());
@@ -466,7 +471,8 @@ const handleFetch = jsonRoute(async body => {
   if (!directOnly && (refused || (scripted && browser.available())))
     try {
       const shown = await browser.render(url.href, {
-          gate: allowPrivate ? target => assertPublicUrl(target, { allowPrivate: true }) : assertPublicUrl
+          gate: allowPrivate ? target => assertPublicUrl(target, { allowPrivate: true }) : assertPublicUrl,
+          signal
         }),
         text = htmlToText(shown.html);
       if (text.trim().length > full.trim().length) {
@@ -490,7 +496,7 @@ const handleFetch = jsonRoute(async body => {
 
 module.exports = {
   // 翻网页、调接口、取外链图都列为受信路由：地址由调用方给，开放给别的本机页面就等于替它往本机与内网发请求。
-  // 翻网页原先开放，能连本机与内网之后一并收进受信的一半（只受理本站页面，见 server.js 的 TRUSTED_PATHS）
+  // 翻网页原先开放，能连本机与内网之后一并收进受信的一半（只受理本站页面，见 server.js 的 dispatch）
   routes: { "POST /api/fetch": handleFetch, "POST /api/http": handleHttp, "POST /api/remote-image": handleImage },
   OUTBOUND_MARK,
   decodeEntities,

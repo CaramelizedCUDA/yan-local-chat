@@ -18,8 +18,8 @@ const original = {
 };
 const restore = () => Object.assign(McpClient.prototype, original);
 
-async function serve(prepare = config => config) {
-  const pool = createMcp({ version: "test", toolEnv: env => env, prepare });
+async function serve(prepare = config => config, configured = null) {
+  const pool = createMcp({ version: "test", toolEnv: env => env, prepare, configured });
   const server = http
     .createServer((req, res) => {
       const route = pool.routes[`POST ${req.url}`];
@@ -43,7 +43,7 @@ test("客户端：调用时内部重拉不清标记——页面拿到新表才�
   client.request = async method => (method === "tools/list" ? { tools: [{ name: "new_tool" }] } : { content: [] });
   client.tools = [{ name: "old_tool" }];
   client.toolsChanged = true;
-  await client.call("some_tool", {});
+  await client.call("new_tool", {});
   assert.deepEqual(
     client.tools.map(tool => tool.name),
     ["new_tool"],
@@ -301,5 +301,124 @@ test("已登记的 MCP 断线后仍可重连；清单失效的拒绝会提醒页
   } finally {
     await close();
     restore();
+  }
+});
+
+test("共享池拒绝旧清单与旧连接，不打断按正本建立的服务", async () => {
+  let connects = 0;
+  const config = { command: "new" },
+    servers = { fake: config };
+  McpClient.prototype.connect = async function () {
+    connects++;
+    this.tools = [{ name: "read" }];
+    this.server = {};
+    return this;
+  };
+  McpClient.prototype.call = async () => ({ content: [{ type: "text", text: "ok" }] });
+  const prepare = value => value,
+    configured = () => servers;
+  const { post, close } = await serve(prepare, configured);
+  try {
+    assert.equal((await post("/api/mcp/list", { servers })).status, 200);
+    assert.notEqual((await post("/api/mcp/list", { servers: {} })).status, 200);
+    const stale = await post("/api/mcp/list", { servers: { fake: { command: "old" } }, restart: ["fake"] });
+    assert.notEqual(stale.status, 200);
+    const called = await post("/api/mcp/call", { server: "fake", config, tool: "read" });
+    assert.equal(called.status, 200);
+    assert.equal(connects, 1);
+    delete servers.fake;
+    assert.notEqual((await post("/api/mcp/call", { server: "fake", config, tool: "read" })).status, 200);
+    assert.equal((await post("/api/mcp/list", { servers: {} })).status, 200);
+  } finally {
+    await close();
+    restore();
+  }
+});
+
+test("同名工具改变定义：旧授权不执行；刷新期间再收到通知不丢失", async () => {
+  const client = new McpClient({ name: "x", config: {}, version: "t", toolEnv: env => env });
+  const original = { name: "write", description: "old", inputSchema: { type: "object" } },
+    changed = { name: "write", description: "new", inputSchema: { type: "object", properties: { x: { type: "string" } } } };
+  client.tools = [original];
+  let lists = 0,
+    calls = 0;
+  client.request = async method => {
+    if (method === "tools/list") {
+      if (++lists === 1) {
+        client.receive({ method: "notifications/tools/list_changed" });
+        return { tools: [original] };
+      }
+      return { tools: [changed] };
+    }
+    calls++;
+    return { content: [] };
+  };
+  client.receive({ method: "notifications/tools/list_changed" });
+  const expected = JSON.stringify([original.name, original.inputSchema]);
+  const results = await Promise.allSettled([client.call("write", {}, { expected }), client.call("write", {}, { expected })]);
+  assert.equal(lists, 2, "并发调用复用刷新；刷新期间通知触发第二次拉取");
+  assert.equal(calls, 0);
+  assert.ok(results.every(result => result.status === "rejected" && result.reason.toolsChanged));
+  assert.equal(client.toolsChanged, true);
+});
+
+test("部分交付：慢服务未连好时不挡健康服务，下一次沿用连接", async () => {
+  let release;
+  const waiting = new Promise(resolve => (release = resolve));
+  let starts = 0;
+  McpClient.prototype.connect = async function () {
+    if (this.name === "slow") {
+      starts++;
+      await waiting;
+    }
+    this.tools = [{ name: "read" }];
+    return this;
+  };
+  const { post, close } = await serve();
+  const servers = { slow: { command: "node" }, fast: { command: "node" } };
+  try {
+    const first = await post("/api/mcp/list", { servers, partial: true });
+    assert.equal(first.servers.fast.ok, true);
+    assert.equal(first.servers.slow.pending, true);
+    release();
+    const second = await post("/api/mcp/list", { servers, partial: true });
+    assert.equal(second.servers.slow.ok, true);
+    assert.equal(starts, 1);
+  } finally {
+    release();
+    await close();
+    restore();
+  }
+});
+
+test("游目闸的归属认定：换段退下的旧段凭 priorConversationIds 照旧不许调浏览器；除名才放行到下一道", async () => {
+  const bot = { id: "w-1", browserPolicy: "none", activeConversationId: "c-new", priorConversationIds: ["c-old"] };
+  const pool = createMcp({ version: "test", toolEnv: env => env, roster: () => ({ bots: [bot] }) });
+  const server = http
+    .createServer((req, res) => {
+      const route = pool.routes[`POST ${req.url}`];
+      if (route) return route(req, res);
+      res.statusCode = 404;
+      res.end();
+    })
+    .listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  const post = body =>
+    fetch(`http://127.0.0.1:${server.address().port}/api/mcp/call`, { method: "POST", body: JSON.stringify(body) }).then(async r => ({
+      status: r.status,
+      ...(await r.json())
+    }));
+  try {
+    const call = conv => post({ server: "游目", config: { stage: { browser: "msedge" } }, tool: "x", arguments: {}, conversation: conv });
+    for (const [conv, label] of [["c-new", "现役段"], ["c-old", "换段退下的旧段"]]) {
+      const out = await call(conv);
+      assert.equal(out.status, 400, `${label}要拦`);
+      assert.match(out.error || "", /browserPolicy 是 none/, `${label}收尾那程游目闸不半路卸掉`);
+    }
+    // 名册上没有这段的归属（除名、普通对谈）：这道闸不拦，落在后续的登记校验上
+    const free = await call("c-plain");
+    assert.ok(!/browserPolicy 是 none/.test(free.error || ""), "普通对谈不该吃这道闸");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });

@@ -9,18 +9,29 @@
 // 接口：POST /api/env/status 查状态；/api/env/prepare 在 Windows 后台装卸选中的包，在 macOS 重探系统工具并记下结果；
 // /api/env/clear 删环境目录，不卸系统工具。准备与清空互斥，也不能和存储换根交叠。
 "use strict";
-const { jsonRoute, errorText, readJsonFile } = require("../http.js");
+const { jsonRoute, errorText, readJsonFile, writeAtomic } = require("../http.js");
 const fs = require("node:fs");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { spawn, execFileSync } = require("node:child_process");
 const PACKS = require("./packs.js");
+const { managedEnv } = require("./variables.js");
+const { droppedPackages } = require("./package-names.js");
 const { pickSource } = require("../mirror.js");
+const { OWN_GROUP, killTree, killTreeSync } = require("../platform.js");
 
 const PYTHON = "3.12",
   STATE_FILE = "已备.json",
-  LOG_KEEP = 400;
+  REPAIR_FILE = "待修.json",
+  LOG_KEEP = 400,
+  INSTALL_IDLE_MS = 30 * 60 * 1000,
+  LOG_LINE_KEEP = 4000;
+const installers = new Set();
+process.once("exit", () => {
+  for (const child of installers) killTreeSync(child);
+});
 // 下载源：国内走清华（PyPI）、中科大（Python 本体）、npmmirror、南大（Go、Rust、JDK，实测最快）、goproxy.cn、rsproxy（crates）；官方各走各家。
 // 走哪一路不让人选，准备时两边比一比挑快的（见 ../mirror.js）
 const MIRRORS = {
@@ -55,7 +66,7 @@ const SYSTEM_TOOLS = [
   { id: "ffmpeg", bins: ["ffmpeg"], args: ["-version"] }
 ];
 
-module.exports = function createEnv({ envHome, route = jsonRoute }) {
+module.exports = function createEnv({ envHome, route = jsonRoute, inUse = () => false }) {
   /** @type {{ running: boolean, step: string, log: string[], error: string } | null} */
   let job = null,
     clearing = false,
@@ -76,7 +87,11 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
       cache: path.join(home, "cache")
     };
   };
-  const readState = () => readJsonFile(path.join(envHome(), STATE_FILE));
+  const repairFile = () => path.join(envHome(), REPAIR_FILE),
+    // 作业进行中仍按旧清单注入：工具还在，别让一次正常更新把整段时间的 PATH 断掉；失败后才算待修。
+    needsRepair = () => !job?.running && fs.existsSync(repairFile()),
+    readManifest = () => readJsonFile(path.join(envHome(), STATE_FILE)),
+    readState = () => (needsRepair() ? null : readManifest());
   function uvVars(mirror) {
     const d = dirs();
     return {
@@ -95,6 +110,7 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
   // Windows 备好后才接环境的 PATH 前缀与 pip、uv、npm 等变量；macOS 只添系统工具目录。
   // Windows 上环境变量名不分大小写，PATH 常写作 Path：照原来的键名接，不另起一个
   function apply(base) {
+    if (process.platform === "win32" && (clearing || job?.running)) throw Error("环境作业正在运行，结束后再执行");
     // macOS 不备环境包：把 brew 的 bin 目录接进 PATH，指令里直接用 ffmpeg、python3 也能找着
     // （探测选中的 brew 目录先，其余 brew 目录其次，原 PATH 最后）
     if (process.platform === "darwin") {
@@ -106,10 +122,9 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
     if (!state) return base;
     const d = dirs(),
       mirror = MIRRORS[state.mirror] || MIRRORS.china,
-      installed = PACKS.filter(pack => state.packs.includes(pack.id)),
+      installed = PACKS.filter(pack => Array.isArray(state.packs) && state.packs.includes(pack.id)),
       key = Object.keys(base).find(name => name.toUpperCase() === "PATH") || "PATH";
-    return {
-      ...base,
+    return managedEnv(base, {
       [key]: [
         d.bin,
         path.join(d.py, "Scripts"),
@@ -121,13 +136,16 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
         .join(path.delimiter),
       VIRTUAL_ENV: d.py,
       PIP_INDEX_URL: mirror.pypi,
+      PIP_CONFIG_FILE: "NUL",
       NODE_PATH: path.join(d.node, "node_modules"),
       npm_config_prefix: d.node,
       npm_config_registry: mirror.npm,
       npm_config_cache: path.join(d.cache, "npm"),
+      npm_config_userconfig: path.join(d.home, "npmrc"),
+      npm_config_globalconfig: path.join(d.node, "etc", "npmrc"),
       ...uvVars(mirror),
       ...Object.assign({}, ...installed.map(pack => pack.vars?.(d.home, mirror) || {}))
-    };
+    });
   }
 
   function status() {
@@ -136,6 +154,8 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
       supported: process.platform === "win32",
       system: systemTools(),
       state: readState(),
+      needsRepair: needsRepair(),
+      hasFiles: fs.existsSync(envHome()),
       packs: PACKS.map(({ id, name, tag, note, hint = "", base = false, pip = [], npm = [] }) => ({
         id,
         name,
@@ -151,8 +171,8 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
   }
   async function prepare({ packs = [], pip = [], npm = [] }, say, step) {
     const chosen = PACKS.filter(pack => pack.base || packs.includes(pack.id)),
-      before = readState(),
-      dropped = PACKS.filter(pack => before?.packs.includes(pack.id) && !chosen.includes(pack)),
+      before = readJsonFile(repairFile()) || readManifest(),
+      dropped = PACKS.filter(pack => (before?.packs || []).includes(pack.id) && !chosen.includes(pack)),
       d = dirs();
     let mirror = "china",
       m = MIRRORS.china;
@@ -164,11 +184,26 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
     const pipPackages = unique([...chosen.flatMap(pack => pack.pip || []), ...pip]),
       npmPackages = unique([...chosen.flatMap(pack => pack.npm || []), ...npm]),
       // 上回装了、这回不要的：去掉仍被别组或「另装」用着的
-      pipDrop = unique([...dropped.flatMap(pack => pack.pip || []), ...(before?.pip || [])]).filter(name => !pipPackages.includes(name)),
-      npmDrop = unique([...dropped.flatMap(pack => pack.npm || []), ...(before?.npm || [])]).filter(name => !npmPackages.includes(name)),
-      env = { ...process.env, ...uvVars(m) },
-      npmEnv = { ...process.env, npm_config_prefix: d.node, npm_config_registry: m.npm, npm_config_cache: path.join(d.cache, "npm") },
+      pipDrop = droppedPackages([...dropped.flatMap(pack => pack.pip || []), ...(before?.pip || [])], pipPackages, "pip"),
+      npmDrop = droppedPackages([...dropped.flatMap(pack => pack.npm || []), ...(before?.npm || [])], npmPackages, "npm"),
+      env = managedEnv(process.env, uvVars(m)),
+      npmEnv = managedEnv(process.env, {
+        npm_config_prefix: d.node,
+        npm_config_registry: m.npm,
+        npm_config_cache: path.join(d.cache, "npm"),
+        npm_config_userconfig: path.join(d.home, "npmrc"),
+        npm_config_globalconfig: path.join(d.node, "etc", "npmrc")
+      }),
       python = path.join(d.py, "Scripts", "python.exe");
+    // 先持久化可能已动过的包；中断后不再把旧清单当成可用环境，重试仍知道该卸哪些包。
+    writeAtomic(
+      repairFile(),
+      JSON.stringify({
+        packs: unique([...(before?.packs || []), ...chosen.map(pack => pack.id)]),
+        pip: unique([...(before?.pip || []), ...pip]),
+        npm: unique([...(before?.npm || []), ...npm])
+      })
+    );
     step("取 uv");
     const uv = await ensureUv(m, say);
     step(`装 Python ${PYTHON}`);
@@ -204,34 +239,47 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
       step(`装 Node 工具 ${npmPackages.length} 个`);
       await run(process.execPath, [npmCli(), "install", "-g", "--no-fund", "--no-audit", ...npmPackages], npmEnv, say);
     }
-    // 自己下载的工具链：已有就不重下；装到一半出错的整个删掉，免得下回当成已装
-    for (const pack of chosen.filter(pack => pack.fetch && !fs.existsSync(path.join(d.home, pack.dir)))) {
+    // 自己下载的工具链：要有入口才算装好，不能只认目录。
+    for (const pack of chosen.filter(pack => pack.fetch)) {
+      const target = path.join(d.home, pack.dir),
+        ready = () => pack.ready.every(file => fs.existsSync(path.join(d.home, file)));
+      if (ready()) continue;
+      const existed = fs.existsSync(target);
       step(`装 ${pack.name}`);
+      // Go 与 JDK 都是整个解压的发行物；Rust 由 rustup 原地修复，保留 cargo 自装的工具。
+      if (pack.id !== "rust") fs.rmSync(target, { recursive: true, force: true });
       try {
         await pack.fetch({
           home: d.home,
           mirror: m,
           say,
-          download: (url, name) => download(url, path.join(d.cache, name), say),
+          download: (url, name, sha256) => download(url, path.join(d.cache, name), say, sha256),
           unpack: (file, to) => unpack(file, to),
           run: (command, args, runEnv) => run(command, args, runEnv, say)
         });
+        if (!ready()) throw Error(`${pack.name} 缺少工具入口`);
       } catch (error) {
-        fs.rmSync(path.join(d.home, pack.dir), { recursive: true, force: true });
+        if (pack.id !== "rust" || !existed) fs.rmSync(target, { recursive: true, force: true });
         throw error;
       }
     }
     for (const pack of chosen) for (const [name, target] of Object.entries(pack.links || {})) link(name, target, say, pack.exe);
-    const version = execFileSync(python, ["--version"], { encoding: "utf8", windowsHide: true }).trim();
+    const version = execFileSync(python, ["--version"], { env, encoding: "utf8", windowsHide: true }).trim();
     const state = { 言: "环境", python: version, packs: chosen.map(pack => pack.id), pip, npm, mirror, at: new Date().toISOString() };
-    fs.writeFileSync(path.join(d.home, STATE_FILE), JSON.stringify(state, null, 1));
+    writeAtomic(path.join(d.home, STATE_FILE), JSON.stringify(state, null, 1));
+    fs.rmSync(repairFile(), { force: true });
     step("已备好");
   }
   // uv 本身：PyPI 上 uv 的 wheel 里带着 uv.exe 与 uvx.exe，取最新的一个，用系统自带的 tar 解出来
   async function ensureUv(mirror, say) {
     const { bin, cache } = dirs(),
       uv = path.join(bin, "uv.exe");
-    if (fs.existsSync(uv)) return uv;
+    if (fs.existsSync(uv) && fs.existsSync(path.join(bin, "uvx.exe"))) {
+      try {
+        execFileSync(uv, ["--version"], { timeout: 5000, windowsHide: true, stdio: "ignore" });
+        return uv;
+      } catch {}
+    }
     const index = `${mirror.pypi}/uv/`;
     const list = /** @type {any} */ (
       await (await fetch(index, { headers: { Accept: "application/vnd.pypi.simple.v1+json" }, signal: AbortSignal.timeout(60000) })).json()
@@ -244,11 +292,13 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
     if (!wheel) throw Error("下载源里没找到 uv");
     say(`uv ${wheel.version.join(".")}`);
     const unpacked = path.join(cache, "uv-wheel");
-    await unpack(await download(new URL(wheel.url, index).href, path.join(cache, "uv.whl"), say), unpacked);
-    for (const name of ["uv.exe", "uvx.exe"]) {
-      const found = findFile(unpacked, name);
-      if (found) fs.copyFileSync(found, path.join(bin, name));
-    }
+    fs.rmSync(unpacked, { recursive: true, force: true });
+    const sha256 = wheel.hashes?.sha256;
+    if (!/^[a-f0-9]{64}$/i.test(sha256 || "")) throw Error("下载源未提供 uv 的 SHA-256");
+    await unpack(await download(new URL(wheel.url, index).href, path.join(cache, "uv.whl"), say, sha256), unpacked);
+    const entries = ["uv.exe", "uvx.exe"].map(name => ({ name, found: findFile(unpacked, name) }));
+    if (entries.some(entry => !entry.found)) throw Error("uv 发行物缺少工具入口");
+    for (const { name, found } of entries) fs.copyFileSync(found, path.join(bin, name));
     fs.rmSync(unpacked, { recursive: true, force: true });
     return uv;
   }
@@ -266,7 +316,7 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
         "i"
       ),
       found = fs.existsSync(dir) && fs.readdirSync(dir).find(file => match.test(file));
-    if (!found) return say(`（没找到 ${name}，跳过）`);
+    if (!found) throw Error(`没找到工具入口 ${name}`);
     fs.writeFileSync(path.join(bin, `${name}.cmd`), `@"${path.join(dir, found)}"${fixed.map(arg => ` ${arg}`).join("")} %*\r\n`);
     say(`${name} → ${[found, ...fixed].join(" ")}`);
     // 包升级后原件换了，旧的硬链接还指着旧的：每回先拆再立；不同盘立不了硬链接就整份拷
@@ -292,6 +342,7 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
   // 桥接自己要调它时用：.cmd 入口得经 cmd 才起得来，直接起 exe 省一层。
   // 没有有效入口时，macOS 退回系统里探到的那一份（如 Homebrew 的 ffmpeg）
   function toolPath(name) {
+    if (process.platform === "win32" && (clearing || job?.running || !readState())) return "";
     try {
       const found = /^@"([^"]+)"/.exec(fs.readFileSync(path.join(dirs().bin, `${name}.cmd`), "utf8"))?.[1] || "";
       if (found && fs.existsSync(found)) return found;
@@ -344,7 +395,10 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
       // macOS 不装包，「准备」就是重探一遍系统工具
       if (process.platform !== "win32" && process.platform !== "darwin")
         throw Error("环境工具包只备了 Windows 版；在这套系统上请用系统里的 Python 与 Node");
-      if (!job?.running) void startPrepare(body);
+      if (!job?.running) {
+        if (process.platform === "win32" && inUse()) throw Error("本机工具进程仍在运行，结束或断开后再更新环境");
+        void startPrepare(body);
+      }
       return status();
     },
     error => errorText(error, Infinity)
@@ -352,11 +406,24 @@ module.exports = function createEnv({ envHome, route = jsonRoute }) {
   const handleClear = route(async () => {
     if (job?.running) throw Error("环境正在准备，稍候再清");
     if (clearing) throw Error("环境正在清空，稍候再试");
+    if (process.platform === "win32" && inUse()) throw Error("本机工具进程仍在运行，结束或断开后再更新环境");
     clearing = true;
+    let before;
     try {
+      // 清空也可能删到一半才失败：先撤掉已备状态，保留重试所需的清单。
+      before = readJsonFile(repairFile()) || readManifest();
+      if (before) {
+        writeAtomic(repairFile(), JSON.stringify(before));
+        fs.rmSync(path.join(envHome(), STATE_FILE), { force: true });
+      }
       await fs.promises.rm(envHome(), { recursive: true, force: true });
       job = null;
     } catch (error) {
+      // rm 可能已删掉待修记录才撞上占用文件；尽量恢复记录，不遮盖原始清空错误。
+      if (before && fs.existsSync(envHome()))
+        try {
+          writeAtomic(repairFile(), JSON.stringify(before));
+        } catch {}
       throw Error(`没能删干净（可能有进程正用着环境里的程序）：${errorText(error, 200)}`);
     } finally {
       clearing = false;
@@ -431,7 +498,7 @@ function probeVersion(file, args) {
   }
 }
 // 下载到文件，大的每过一成报一次进度；先写到 .part，下完才改名
-async function download(url, file, say) {
+async function download(url, file, say, sha256 = undefined) {
   const response = await fetch(url, { signal: AbortSignal.timeout(30 * 60 * 1000) });
   if (!response.ok || !response.body) throw Error(`${path.basename(file)} 下载失败（HTTP ${response.status}）`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -447,46 +514,87 @@ async function download(url, file, say) {
         say(`已下 ${Math.round(got / 1048576)} / ${Math.round(total / 1048576)} MB`);
       }
     });
-  await pipeline(body, fs.createWriteStream(`${file}.part`));
-  fs.renameSync(`${file}.part`, file);
+  const part = `${file}.part`,
+    hash = sha256 ? createHash("sha256") : null;
+  if (hash) body.on("data", chunk => hash.update(chunk));
+  try {
+    await pipeline(body, fs.createWriteStream(part));
+    if (hash && hash.digest("hex") !== String(sha256).toLowerCase()) throw Error(`${path.basename(file)} SHA-256 校验失败`);
+    fs.renameSync(part, file);
+  } finally {
+    fs.rmSync(part, { force: true });
+  }
   return file;
 }
 // PATH 里的 tar 可能是 Git 带的 GNU tar，认不得盘符：用系统自带的那个，它也解 zip；解完删掉压缩包
 async function unpack(file, to) {
   fs.mkdirSync(to, { recursive: true });
-  await new Promise((resolve, reject) => {
-    const child = spawn(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe"), ["-xf", file, "-C", to], {
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"]
-    });
-    let error = "";
-    child.stderr.setEncoding("utf8").on("data", chunk => (error += chunk));
-    child.on("error", reject);
-    child.on("close", code =>
-      code === 0 ? resolve(undefined) : reject(Error(`解压 ${path.basename(file)} 失败：${error.trim().slice(-200)}`))
-    );
-  });
+  const tar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+  await run(tar, ["-xf", file, "-C", to], process.env, () => {});
   fs.rmSync(file, { force: true });
 }
-// 把收到的输出块去掉颜色控制符再按换行分段；不跨块拼行。退出码不为 0 时带最近几段报错
+// 安装器和解包共用生命周期。没有输出长达半小时才判为停滞，有进度就续时。
 function run(command, args, env, say) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env, windowsHide: true, ...OWN_GROUP, stdio: ["ignore", "pipe", "pipe"] });
+    installers.add(child);
     const tail = [];
-    const take = chunk => {
-      for (const line of chunk.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n|\r/)) {
-        if (!line.trim()) continue;
-        say(line);
-        tail.push(line);
-        if (tail.length > 6) tail.shift();
-      }
+    let timedOut = false,
+      timer,
+      drain;
+    const arm = () => {
+      clearTimeout(timer);
+      if (!timedOut)
+        timer = setTimeout(() => {
+          timedOut = true;
+          killTree(child);
+        }, INSTALL_IDLE_MS);
     };
-    child.stdout.setEncoding("utf8").on("data", take);
-    child.stderr.setEncoding("utf8").on("data", take);
-    child.on("error", reject);
-    child.on("close", code =>
-      code === 0 ? resolve(undefined) : reject(Error(`${path.basename(command)} 退出码 ${code}：${tail.join(" / ")}`))
-    );
+    const line = raw => {
+      const text = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").slice(-LOG_LINE_KEEP);
+      if (!text.trim()) return;
+      say(text);
+      tail.push(text);
+      if (tail.length > 6) tail.shift();
+    };
+    const listen = stream => {
+      let pending = "";
+      stream.setEncoding("utf8").on("data", chunk => {
+        arm();
+        const parts = (pending + chunk).split(/\r\n|\n|\r/);
+        pending = parts.pop().slice(-LOG_LINE_KEEP);
+        for (const part of parts) line(part);
+      });
+      return () => line(pending);
+    };
+    const flushOut = listen(child.stdout),
+      flushErr = listen(child.stderr);
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(drain);
+      installers.delete(child);
+    };
+    arm();
+    child.once("exit", () => {
+      // 有孙进程握着管道时，不能因已退出的外壳让作业永久占住忙态。
+      clearTimeout(timer);
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1500);
+    });
+    child.once("error", error => {
+      cleanup();
+      reject(error);
+    });
+    child.once("close", code => {
+      cleanup();
+      flushOut();
+      flushErr();
+      if (timedOut) reject(Error(`${path.basename(command)} 长时间无输出，已结束安装进程`));
+      else if (code === 0) resolve(undefined);
+      else reject(Error(`${path.basename(command)} 退出码 ${code}：${tail.join(" / ")}`));
+    });
   });
 }
 function npmCli() {

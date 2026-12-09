@@ -13,9 +13,16 @@ for (const cancel of [true, false])
     const parent = fs.realpathSync(os.tmpdir()),
       root = fs.mkdtempSync(path.join(parent, "yan-bg-delivery-"));
     const work = createWork({ archiveHome: () => root, workHome: () => root, toolEnv: env => env });
-    const server = http.createServer((req, res) =>
-      (req.url === "/watch" ? work.routes["POST /api/work/watch"] : work.routes["POST /api/work/run"])(req, res)
-    );
+    const server = http.createServer((req, res) => {
+      // 后台首报可能比慢机器上的 PowerShell 起进程还早。取消用例刻意扣住响应，
+      // 直到真实客户端断线；否则测到的只是 CI 负载，并非「编号尚未交付」。
+      if (cancel && req.url !== "/watch") {
+        res.end = function () {
+          return this;
+        };
+      }
+      return (req.url === "/watch" ? work.routes["POST /api/work/watch"] : work.routes["POST /api/work/run"])(req, res);
+    });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const controller = new AbortController();
     let report;
@@ -32,7 +39,7 @@ for (const cancel of [true, false])
       });
       if (cancel) {
         const caught = request.catch(error => error);
-        for (let i = 0; i < 50 && !fs.existsSync(path.join(root, "ready.txt")); i++) await sleep(50);
+        for (let i = 0; i < 100 && !fs.existsSync(path.join(root, "ready.txt")); i++) await sleep(50);
         assert.ok(fs.existsSync(path.join(root, "ready.txt")));
         controller.abort();
         assert.equal((await caught).name, "AbortError");
@@ -61,7 +68,9 @@ for (const cancel of [true, false])
       await new Promise(resolve => server.close(resolve));
       if (path.dirname(fs.realpathSync(root)) !== parent || !path.basename(root).startsWith("yan-bg-delivery-"))
         throw Error("测试清理越界");
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      // 取消那一路拿不到编号，没法凭 watch 等它退：那条命令写完还要收尾，目录可能仍被它
+      // 占着作当前目录（Windows 上就是 EPERM/EBUSY），重试到它退出为止，不拿固定等待当判据
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
     }
   });
 
@@ -83,7 +92,7 @@ test("后台完成回报未写完即断开，重连仍能领取退出码", { tim
   t.after(async () => {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
   });
   const post = (route, body) =>
     fetch(`http://127.0.0.1:${server.address().port}${route}`, {
@@ -98,4 +107,42 @@ test("后台完成回报未写完即断开，重连仍能领取退出码", { tim
   assert.equal(done.exitCode, 0);
   assert.equal(done.reported, undefined);
   assert.equal((await post("/watch", identity)).reported, true);
+});
+
+test("前台转后台的编号写出途中断开：进程不会成为孤儿", { timeout: 15000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yan-fg-handoff-"));
+  const work = createWork({ archiveHome: () => root, workHome: () => root, toolEnv: env => env });
+  let handoff;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/run")
+      res.end = function (body) {
+        handoff = JSON.parse(body);
+        this.destroy();
+        return this;
+      };
+    return work.routes[req.url === "/run" ? "POST /api/work/run" : "POST /api/work/watch"](req, res);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const post = (route, body) =>
+    fetch(`http://127.0.0.1:${server.address().port}${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(res => res.json());
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+  });
+  const command =
+    process.platform === "win32"
+      ? "Start-Sleep -Milliseconds 4000; Set-Content result.txt written"
+      : "sleep 4; printf written > result.txt";
+  await assert.rejects(post("/run", { workdir: root, command, ticket: "test-ticket", timeout: 1 }));
+  assert.equal(handoff.handedOff, "waited");
+  assert.ok(handoff.running && handoff.id);
+  const report = await post("/watch", { id: handoff.id, key: handoff.key });
+  assert.equal(report.lost, true, "未交付的后台编号应撤掉");
+  await sleep(4500);
+  assert.equal(fs.existsSync(path.join(root, "result.txt")), false, "孤儿进程不应再产生副作用");
 });

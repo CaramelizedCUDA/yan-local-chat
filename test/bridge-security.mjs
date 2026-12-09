@@ -1,5 +1,5 @@
 // 桥接安全检查：Origin 门禁、工作目录必须完整限定、链接不能越出工作目录；卷宗接口不能越出卷宗目录、网页按纯文本给；沙箱在桥接这头守
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
 import http from "node:http";
 const PORT = Number(process.env.YAN_PORT || 8797),
   BASE = `http://127.0.0.1:${PORT}`;
@@ -63,6 +63,15 @@ for (let i = 0; i < 40; i++) {
   const webview = await post("/api/work/prepare", { workdir: WORK }, { Origin: "vscode-webview://untrusted-extension" });
   check("extension webviews are not implicitly trusted", webview.status === 403, String(webview.status));
 }
+// 引导会给出存储根、工作目录与 Shell：本站页面与本机脚本照旧拿得到，别的本机端口开的页面拿不到
+{
+  const crossPort = await fetch(`${BASE}/api/bootstrap`, { headers: { Origin: "http://127.0.0.1:9999" } });
+  check("another local port cannot read the bootstrap", crossPort.status === 403, String(crossPort.status));
+  await crossPort.body?.cancel();
+  const own = await fetch(`${BASE}/api/bootstrap`);
+  check("local scripts still get the bootstrap", own.status === 200, String(own.status));
+  await own.body?.cancel();
+}
 const openBus = (page, origin) =>
   new Promise(resolve => {
     const events = [];
@@ -84,24 +93,31 @@ const openBus = (page, origin) =>
   const foreign = await openBus("foreign-page-1", "https://evil.example");
   check("foreign origin cannot open the bus", foreign.status === 403, String(foreign.status));
   foreign.close();
+  // 别的本机端口开的页面与本站不是一回事：流开不了，也借不了总线（引导会给出存储根，检索与总线都要占用桥接的资源）
   const other = "http://localhost:5173",
-    bus = await openBus("other-port-page", other);
-  check("another local port may open the bus", bus.status === 200, String(bus.status));
-  const sent = await post(
-    "/api/bus/send",
-    { page: "other-port-page", id: "w1", path: "/api/work/prepare", body: JSON.stringify({ workdir: WORK }) },
-    { Origin: other }
-  );
+    crossPort = await openBus("other-port-page", other);
+  check("another local port cannot open the bus", crossPort.status === 403, String(crossPort.status));
+  crossPort.close();
+  const own = `http://127.0.0.1:${PORT}`,
+    bus = await openBus("own-page-1", own);
+  check("a page on the bridge's own port opens the bus", bus.status === 200, String(bus.status));
+  const sent = await post("/api/bus/send", { page: "own-page-1", id: "w1", path: "/api/store/config/load", body: "{}" }, { Origin: own });
   await new Promise(r => setTimeout(r, 300));
   const head = bus.events.find(event => event.id === "w1" && event.t === "head");
   check(
-    "bus keeps the work gate of the original origin",
-    sent.status === 202 && head?.status === 403,
+    "the bus runs a request for its own page",
+    sent.status === 202 && head?.status === 200,
     JSON.stringify({ sent: sent.status, head })
   );
-  const nested = await post("/api/bus/send", { page: "other-port-page", id: "w2", path: "/api/bus/send", body: "{}" }, { Origin: other });
+  const crossSend = await post(
+    "/api/bus/send",
+    { page: "own-page-1", id: "w2", path: "/api/store/config/load", body: "{}" },
+    { Origin: other }
+  );
+  check("another local port cannot send through the bus", crossSend.status === 403, String(crossSend.status));
+  const nested = await post("/api/bus/send", { page: "own-page-1", id: "w3", path: "/api/bus/send", body: "{}" }, { Origin: own });
   check("bus cannot be sent into itself", nested.status === 400, String(nested.status));
-  const unknown = await post("/api/bus/send", { page: "no-such-page-1", id: "w3", path: "/api/bootstrap", body: "{}" });
+  const unknown = await post("/api/bus/send", { page: "no-such-page-1", id: "w4", path: "/api/bootstrap", body: "{}" });
   check("sending to a page without a stream is refused", unknown.status === 409, String(unknown.status));
   bus.close();
 }
@@ -335,11 +351,7 @@ check(
   `${r.status} ${r.data?.error}`
 );
 r = await post("/api/archive/clean", { root: workdir, id: "../escape" });
-check(
-  "archive clean strips path characters from the id",
-  r.status === 200 && existsSync(`${OUTSIDE}/secret.txt`),
-  `${r.status} ${r.data?.error}`
-);
+check("archive clean rejects invalid scratch ids", r.status === 400 && existsSync(`${OUTSIDE}/secret.txt`), `${r.status} ${r.data?.error}`);
 // ---- 工具定义过多不再静默截断
 r = await post("/api/chat", {
   profile: { source: "custom", baseUrl: "http://127.0.0.1:9/v1", model: "x", apiKey: "k" },
@@ -681,6 +693,20 @@ check("screen: a harmless command passes", r.status === 200 && r.data.why === nu
     backups.length > 0 && JSON.parse(readFileSync(`${backupDir}/${backups[0]}`, "utf8")).profiles?.[0]?.id === "p",
     JSON.stringify(backups)
   );
+  // 正本与快照里都是明文 Key：POSIX 上只给本人读写（Windows 没有这套权限位，靠账户隔离，跳过这几条）
+  if (!win) {
+    const modeOf = file => (existsSync(file) ? (statSync(file).mode & 0o777).toString(8) : "缺");
+    check(
+      "the config itself is readable by its owner only",
+      modeOf(`${TMP}/security/.yan/配置.json`) === "600",
+      modeOf(`${TMP}/security/.yan/配置.json`)
+    );
+    check(
+      "a snapshot and its directory are readable by its owner only",
+      backups.length > 0 && modeOf(`${backupDir}/${backups[0]}`) === "600" && modeOf(backupDir) === "700",
+      `${modeOf(backupDir)}/${backups.length ? modeOf(`${backupDir}/${backups[0]}`) : "缺"}`
+    );
+  }
 }
 // ---- 删除记录：别处删了的对话，迟到的旧保存不让它复活；删后又真存了（在里头说话、从备份导回）的照存
 {

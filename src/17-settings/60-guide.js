@@ -104,7 +104,7 @@ const GUIDE = [
       {
         h: t("行 · 执事"),
         body: t("欢迎页点「目录」签，择一工作目录，此段对话便是执事：检索、读懂、修改、运行、验证，每一步皆记于行迹。"),
-        note: t("执事只在此目录内动手。若需触及目录之外，先于设置 → 工具看清沙箱与可及范围。")
+        note: t("工作目录是指令与文件工具的落脚处。能否越出目录，由档位和设置 → 工具中的选项决定。")
       },
       {
         h: t("请示与计划"),
@@ -139,9 +139,9 @@ const GUIDE = [
         note: t("指令规则是静态筛查。macOS 的问而后行在沙箱开启、系统支持时另限写盘；MCP 服务不受这层指令沙箱约束。")
       },
       {
-        h: t("可及范围与轮次"),
+        h: t("文件工具可及范围"),
         body: t(
-          "未开沙箱时，文件工具能否越出目录由设置 → 工具的「可及范围」定：**全盘**可指向任何绝对路径，**目录内**一律不出；指令不受此限。「工具轮次上限」限一答（帮手另计）最多调几轮工具，同一轮并发的几次只算一轮，到顶即收回工具请模型收尾。"
+          "**全盘**允许文件工具以绝对路径访问目录外，**目录内**只及工作目录或卷宗。沙箱开启时，问而后行固定为目录内；其余情况沿用已选范围。这一项不限制指令。"
         )
       },
       {
@@ -163,9 +163,9 @@ const GUIDE = [
       {
         h: t("卷宗"),
         body: t(
-          "侧栏的「卷宗」即存储位置里的 `卷宗/` 目录。拖入，或在附件上按「藏」收存；需随消息送出时，从「＋」中选「卷宗」。页上可新建夹、就地改名（亦可按 F2），条子拖到夹上即移入；删夹则连同其中一并删去。"
+          "侧栏的「卷宗」即存储位置里的 `卷宗/` 目录。拖入文件，或把附件拖到侧栏「卷宗」收存；需随消息送出时，从「＋」中选「卷宗」，亦可把卷宗文件拖到侧栏对话。页上可新建夹、就地改名（亦可按 F2），条子拖到夹上即移入；删夹则连同其中一并删去。"
         ),
-        note: t("卷宗里的文档对每段对话皆可读，模型用到时方才取回；设置 → 工具中可关闭。")
+        note: t("卷宗里的文档对每段对话皆可读，模型用到时方才取回。")
       },
       {
         h: t("成品"),
@@ -444,7 +444,7 @@ const GUIDE = [
       {
         h: t("观与操"),
         body: t(
-          "正文右上自页顶垂下一幅立轴，点之即开游目：画面可点、可滚、可打字，标签与浏览器同步，执事换到哪一页便跟到哪一页；网页弹的提示框、要选文件的窗也画在画面上，可直接作答。执事在网页上点哪儿、键入何处，那里落一笔朱；地址行右端「执事」两字，指之浮出它近几步。"
+          "正文右上自页顶垂下一幅立轴，点之即开游目：画面可点、可滚、可打字，标签与浏览器同步，执事换到哪一页便跟到哪一页；网页弹的提示框、要选文件的窗也画在画面上，可直接作答。执事在网页上点哪儿、键入何处，那里落一笔朱。"
         ),
         note: t("游目收着时，立轴卷着是浏览器未开，展开是开着，轻摆是执事正在用。旁注开着时游目暂让，收起旁注即回。")
       },
@@ -595,7 +595,7 @@ const guideText = text =>
 function guideSettingsHtml() {
   const index = GUIDE.findIndex(topic => topic.id === guideTopic);
   if (index < 0)
-    return `<div id="guidePage"><div class="settings-head">${brushIcon("guide", "settings-mark")}<h2>${t(`文档`)}</h2><span class="settings-meta">v${escapeHtml(bootstrap.version || APP_VERSION)}</span></div><div class="guide-toc">${GUIDE.map(
+    return `<div id="guidePage"><div class="settings-head">${brushIcon("guide", "settings-mark")}<h2>${t(`文档`)}</h2></div><div class="guide-toc">${GUIDE.map(
       (topic, i) =>
         `<button type="button" class="guide-row" data-guide="${topic.id}"><span class="guide-juan">${t`卷${chineseNumber(i + 1)}`}</span><span class="guide-title">${escapeHtml(topic.title)}</span><span class="guide-lead-line" aria-hidden="true"></span><span class="guide-gist">${escapeHtml(topic.lead)}</span></button>`
     ).join("")}</div></div>`;

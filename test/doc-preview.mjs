@@ -1,7 +1,8 @@
-// 文档预览：docx / xlsx / pptx 按结构抽成 Markdown 再画——标题、加粗、列表、表格照原样，xlsx 一张表一页签，pptx 一页一张卡；
+// 文档预览：docx / xlsx / pptx 按结构抽成 Markdown 再画——标题、加粗、列表、表格照原样，xlsx 一张表一页签，pptx 按页翻看；
 // 认不得的格式给「以本机程序打开」。样本在这里现拼（只放解析要读的几份 XML，其中一份备注故意未压完）
 import { mkdirSync, writeFileSync } from "node:fs";
 import { crc32, deflateRawSync } from "node:zlib";
+import { pathToFileURL } from "node:url";
 import { connect, check, sleep, PAGE, ARCHIVE } from "./lib.mjs";
 const { send, evalJs, waitFor, shot, close } = await connect();
 
@@ -108,23 +109,33 @@ writeFileSync(
     "xl/worksheets/sheet2.xml": `<worksheet ${S}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>说明文字</t></is></c></row></sheetData></worksheet>`
   })
 );
-// pptx：两页，第一页有标题占位与两级要点
+// pptx：4:3，含自由排版文本框、显式标题和不同类型的列表
 const P = `xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`,
   shape = (ph, paragraphs) =>
     `<p:sp><p:nvSpPr><p:nvPr>${ph ? `<p:ph type="${ph}"/>` : ""}</p:nvPr></p:nvSpPr><p:txBody>${paragraphs.map(([text, lvl]) => `<a:p>${lvl ? `<a:pPr lvl="${lvl}"/>` : ""}<a:r><a:t>${text}</a:t></a:r></a:p>`).join("")}</p:txBody></p:sp>`;
+const floatBox = (x, y, size, text, bold = false) =>
+  `<p:sp><p:spPr><a:xfrm><a:off x="${x}" y="${y}"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="${size}" b="${Number(bold)}"/><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+// 页顶最大的是列表，旁边较小的「小结」才是标题。
+const topList = `<p:sp><p:spPr><a:xfrm><a:off x="4700000" y="880000"/></a:xfrm></p:spPr><p:txBody><a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="7"/></a:pPr><a:r><a:rPr sz="3600"/><a:t>核对输入</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:rPr sz="3600"/><a:t>记录结果</a:t></a:r></a:p></p:txBody></p:sp>`;
+// 最先适用的根级 Choice 保留图；局部 d 是标准 DrawingML 的另一个前缀。
+const wrappedPic = `<mc:AlternateContent xmlns:u="urn:yan:test:unsupported"><mc:Choice Requires="p u">${shape("", [["根未知分支"]])}</mc:Choice><mc:Choice xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main" Requires="p d"><p:pic><p:nvPicPr><p:cNvPr id="3" name="图" descr="拟合直线"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/></p:blipFill></p:pic></mc:Choice><mc:Choice Requires="a">${shape("", [["根第二适用分支"]])}</mc:Choice><mc:Fallback>${shape("", [["根备用分支"]])}</mc:Fallback></mc:AlternateContent>`;
+// 组内没有适用的 Choice，要走 Fallback，并继续按组内坐标排序。
+const wrappedGroupText = `<mc:AlternateContent><mc:Choice xmlns:u="urn:yan:test:unsupported" Requires="u">${shape("", [["组未知分支"]])}</mc:Choice><mc:Fallback>${floatBox(0, 600000, 1600, "组内说明")}${floatBox(0, 30000, 1600, "组内题")}</mc:Fallback></mc:AlternateContent>`;
+const fenceTexts = ["```", "反引号之后的文本框", "~~~", "波浪号之后的文本框"];
+const fenceBoxes = fenceTexts.map(text => shape("", [[text]])).join("");
 writeFileSync(
   `${ARCHIVE}/讲义.pptx`,
   zip(
     {
-      "ppt/presentation.xml": `<p:presentation ${P} xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>${[2, 1, 3, 4].map(i => `<p:sldId id="${255 + i}" rel:id="rId${i}"/>`).join("")}</p:sldIdLst></p:presentation>`,
+      "ppt/presentation.xml": `<p:presentation ${P} xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>${[2, 1, 3, 4].map(i => `<p:sldId id="${255 + i}" rel:id="rId${i}"/>`).join("")}</p:sldIdLst><p:sldSz cx="9600000" cy="7200000"/></p:presentation>`,
       "ppt/_rels/presentation.xml.rels": rels(Object.fromEntries([1, 2, 3, 4].map(i => [`rId${i}`, ["slide", `slides/slide${i}.xml`]]))),
       "ppt/slides/slide5.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["不在清单里的页"]])}</p:spTree></p:cSld></p:sld>`,
-      "ppt/slides/slide1.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["线性回归"]])}${shape("", [["从最小二乘说起"], ["几何直观", 1]])}</p:spTree></p:cSld></p:sld>`,
-      "ppt/slides/slide2.xml": `<p:sld ${P} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree>${shape("title", [["小结"]])}${shape("", [["推导闭式解"]])}<p:pic><p:nvPicPr><p:cNvPr id="3" name="图" descr="拟合直线"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`,
+      "ppt/slides/slide1.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["线性回归"]])}${shape("body", [["从最小二乘说起"], ["几何直观", 1]])}</p:spTree></p:cSld></p:sld>`,
+      "ppt/slides/slide2.xml": `<p:sld ${P} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>${floatBox(4700000, 2400000, 1600, "右栏说明")}${floatBox(0, 6800000, 1100, "页脚")}${floatBox(0, 300000, 900, "页眉")}${floatBox(500000, 900000, 3200, "小结")}${topList}${floatBox(500000, 2440000, 1700, "推导闭式解", true)}<p:grpSp><p:grpSpPr><a:xfrm><a:off x="500000" y="3200000"/><a:chExt cx="2000000" cy="2000000"/></a:xfrm></p:grpSpPr>${wrappedGroupText}</p:grpSp>${wrappedPic}</p:spTree></p:cSld></p:sld>`,
       // 第三页是有序的步骤：第一条从第 5 步起（接着上一页数），第二条降一层
       "ppt/slides/slide3.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["步骤"]])}<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="5"/></a:pPr><a:r><a:t>先归一化</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>补充</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>再拟合</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>## 这是正文</a:t></a:r><a:br/><a:r><a:t>不是新的一页</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
       // 字母和罗马数字：不是十进制列表，Markdown 原生不能表达其 marker，渲染时改用 ol[type]。
-      "ppt/slides/slide4.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["编号类型"]])}<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:pPr><a:buAutoNum type="alphaLcPeriod" startAt="3"/></a:pPr><a:r><a:t>第三项</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="alphaLcPeriod"/></a:pPr><a:r><a:t>第四项</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buAutoNum type="romanUcPeriod" startAt="4"/></a:pPr><a:r><a:t>子步骤四</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="romanLcPeriod" startAt="2"/></a:pPr><a:r><a:t>罗马二</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="alphaUcPeriod"/></a:pPr><a:r><a:t>大写甲</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>分段说明</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buAutoNum type="alphaLcPeriod" startAt="2"/></a:pPr><a:r><a:t>说明下的子项</a:t></a:r></a:p></p:txBody></p:sp>${shape("", [["另一个文字框"]])}</p:spTree></p:cSld></p:sld>`,
+      "ppt/slides/slide4.xml": `<p:sld ${P}><p:cSld><p:spTree>${shape("title", [["编号类型"]])}<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:pPr><a:buAutoNum type="alphaLcPeriod" startAt="3"/></a:pPr><a:r><a:t>第三项</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="alphaLcPeriod"/></a:pPr><a:r><a:t>第四项</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buAutoNum type="romanUcPeriod" startAt="4"/></a:pPr><a:r><a:t>子步骤四</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="romanLcPeriod" startAt="2"/></a:pPr><a:r><a:t>罗马二</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="alphaUcPeriod"/></a:pPr><a:r><a:t>大写甲</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>分段说明</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buAutoNum type="alphaLcPeriod" startAt="2"/></a:pPr><a:r><a:t>说明下的子项</a:t></a:r></a:p></p:txBody></p:sp>${shape("", [["另一个文字框"]])}${fenceBoxes}</p:spTree></p:cSld></p:sld>`,
       "ppt/slides/_rels/slide1.xml.rels": rels({ rId5: ["notesSlide", "../notesSlides/notesSlide1.xml"] }),
       // 备注那份里除了讲话者的话，还有页码与整页缩略图两个占位符，都不该混进正文
       "ppt/notesSlides/notesSlide1.xml": `<p:notes ${P}><p:cSld><p:spTree>${shape("sldImg", [])}${shape("body", [["讲慢一些，这里停一下"], ["先给直觉，再给公式"]])}${shape("sldNum", [["12"]])}</p:spTree></p:cSld></p:notes>`,
@@ -139,6 +150,37 @@ writeFileSync(
     },
     "ppt/notesSlides/notesSlide3.xml"
   )
+);
+// pptx 画布：每块都有坐标的一页。预览照画面位置摆字，不再把六个阶段的数字与标签拼成三段。
+// 16:9，标题 40 磅、正文 18 磅、一个圆、一条带箭头的横线、一张图——位置与字号都照原件的比例量。
+const CANVAS_SLIDE = `<p:sld ${P} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="080D1D"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="标题"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1219200" y="685800"/><a:ext cx="6096000" cy="1371600"/></a:xfrm><a:prstGeom prst="rect"/><a:noFill/></p:spPr><p:txBody><a:bodyPr anchor="ctr"/><a:p><a:r><a:rPr sz="4000" b="1"><a:solidFill><a:srgbClr val="F4F7FF"/></a:solidFill></a:rPr><a:t>版式标题</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="正文"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1219200" y="2743200"/><a:ext cx="6096000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"/><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="A3B4CF"/></a:solidFill></a:rPr><a:t>正文一行</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="圆"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="8000000" y="2743200"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="ellipse"/><a:solidFill><a:srgbClr val="172641"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="A78BFA"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="箭头"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="5000000"/><a:ext cx="4000000" cy="0"/></a:xfrm><a:prstGeom prst="line"/><a:noFill/><a:ln w="19050"><a:solidFill><a:srgbClr val="4DEBE4"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></p:spPr></p:sp><p:pic><p:nvPicPr><p:cNvPr id="6" name="图" descr="示意"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/></p:blipFill><p:spPr><a:xfrm><a:off x="6000000" y="5000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr></p:pic></p:spTree></p:cSld></p:sld>`;
+writeFileSync(
+  `${ARCHIVE}/版式.pptx`,
+  zip({
+    "ppt/presentation.xml": `<p:presentation ${P} xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" rel:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`,
+    "ppt/_rels/presentation.xml.rels": rels({ rId1: ["slide", "slides/slide1.xml"] }),
+    "ppt/slides/slide1.xml": CANVAS_SLIDE,
+    "ppt/slides/_rels/slide1.xml.rels": rels({ rId2: ["image", "../media/image1.png"] }),
+    "ppt/media/image1.png": PNG
+  })
+);
+// 母版与版式：字号写在一级级继承里（母版 txStyles 标题 32 磅、正文 18 磅），页上只写位置。
+// 正文还带 normAutofit（缩到 92.5%、行距压 20%），另有一个 wrap="none" 的框——不读这些，字就偏大、行也松。
+const MASTER = `xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`,
+  r32 = `${MASTER} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`;
+writeFileSync(
+  `${ARCHIVE}/母版.pptx`,
+  zip({
+    "ppt/presentation.xml": `<p:presentation ${P} xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" rel:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>`,
+    "ppt/_rels/presentation.xml.rels": rels({ rId1: ["slide", "slides/slide1.xml"] }),
+    "ppt/slides/slide1.xml": `<p:sld ${r32}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="标题"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>母版里定的标题</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="正文"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="1828800"/></a:xfrm></p:spPr><p:txBody><a:bodyPr><a:normAutofit fontScale="92500" lnSpcReduction="20000"/></a:bodyPr><a:p><a:r><a:t>正文照母版 18 磅</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="不折行"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="3657600"/><a:ext cx="914400" cy="457200"/></a:xfrm></p:spPr><p:txBody><a:bodyPr wrap="none"><a:spAutoFit/></a:bodyPr><a:p><a:r><a:rPr sz="1800"/><a:t>这一行比框长也不折</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="图"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="5486400" y="4572000"/><a:ext cx="2286000" cy="1143000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId2"/></a:graphicData></a:graphic></p:graphicFrame><p:sp><p:nvSpPr><p:cNvPr id="7" name="编号"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="5943600"/><a:ext cx="3657600" cy="457200"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:pPr marL="457200"><a:buAutoNum type="alphaLcPeriod" startAt="3"/></a:pPr><a:r><a:rPr sz="1600"/><a:t>字母第三项</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="8" name="表"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="5029200" y="5486400"/><a:ext cx="3657600" cy="914400"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="1828800"/><a:gridCol w="1828800"/></a:tblGrid><a:tr h="457200"><a:tc><a:txBody><a:p><a:r><a:rPr sz="1200"/><a:t>格一</a:t></a:r></a:p><a:p><a:r><a:rPr sz="1200"/><a:t>续行</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:rPr sz="1200"/><a:t>格二</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>`,
+    "ppt/slides/_rels/slide1.xml.rels": rels({ rId1: ["slideLayout", "../slideLayouts/slideLayout1.xml"] }),
+    // 版式只给正文的位置；标题的框与字号都在母版里
+    "ppt/slideLayouts/slideLayout1.xml": `<p:sldLayout ${MASTER}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="标题"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="正文"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="1828800"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>`,
+    "ppt/slideLayouts/_rels/slideLayout1.xml.rels": rels({ rId1: ["slideMaster", "../slideMasters/slideMaster1.xml"] }),
+    "ppt/slideMasters/slideMaster1.xml": `<p:sldMaster ${MASTER}><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"0A0B0C\"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="标题"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr anchor="b"/></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="正文"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="4525963"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/></p:txBody></p:sp></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr algn="l"><a:defRPr sz="3200"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr><a:defRPr sz="1600"/></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>`,
+    "ppt/slideMasters/_rels/slideMaster1.xml.rels": rels({ rId1: ["theme", "../theme/theme1.xml"] })
+  })
 );
 // ipynb：Markdown 格、代码格、代码格的三种输出（stdout、结果、报错）与一张图；本体是 JSON，抽出来该是可读的 Markdown
 writeFileSync(
@@ -205,6 +247,8 @@ const closeViewer = () => evalJs(`document.querySelector("#fileViewerClose").cli
 
 await open("报告.docx");
 await shot("doc-preview-docx.png");
+const wordBorder = await evalJs(`getComputedStyle(document.querySelector("#fileViewerStage .markdown td")).borderLeftWidth`);
+check("Word 的普通文档表格仍用三线表", wordBorder === "0px");
 const docx = JSON.parse(
   await evalJs(
     `(s => JSON.stringify({ firstBold: s.querySelector("p strong")?.textContent, h1: s.querySelector("h1")?.textContent, inline: [...s.querySelectorAll("p")].find(p => p.textContent.startsWith("控糖"))?.querySelector("strong")?.textContent, list: [...s.querySelectorAll("ul li")].map(li => li.textContent), ordered: [...s.querySelectorAll("ol li")].map(li => li.textContent), lists: s.querySelectorAll("ul").length, digits: [...s.querySelectorAll("p")].some(p => p.textContent === "1. 不是列表，只是以数字起头"), img: [...s.querySelectorAll("img")].map(i => i.alt + "|" + i.src.slice(0, 14) + "|" + i.naturalWidth), emf: s.textContent.includes("[图片 image2.emf 预览不了]"), table: [...s.querySelectorAll("table td")].map(td => td.textContent).join(","), open: !!s.querySelector("[data-viewer-open]") }))(document.querySelector("#fileViewerStage"))`
@@ -249,6 +293,11 @@ await closeViewer();
 
 await open("数据.xlsx");
 await shot("doc-preview-xlsx.png");
+const workbookGrid = await evalJs(`(() => {
+  const cell = document.querySelector("#fileViewerStage .viewer-sheet td"), css = getComputedStyle(cell);
+  return css.borderLeftStyle === "solid" && css.borderRightWidth === "1px" && css.borderBottomWidth === "1px";
+})()`);
+check("工作簿网格有横竖边界", workbookGrid);
 const sheet = JSON.parse(
   await evalJs(
     `(s => JSON.stringify({ tabs: [...s.querySelectorAll("[data-viewer-tab]")].map(b => b.textContent), head: [...s.querySelectorAll('[data-viewer-panel="0"] th')].map(n => n.textContent), rows: [...s.querySelectorAll('[data-viewer-panel="0"] tbody tr')].map(tr => [...tr.querySelectorAll("td")].map(td => td.textContent)), second: s.querySelector('[data-viewer-panel="1"]').classList.contains("hidden"), img: [...s.querySelectorAll('[data-viewer-panel="0"] img')].map(i => i.parentElement.textContent + "|" + i.src.slice(0, 14)) }))(document.querySelector("#fileViewerStage"))`
@@ -286,6 +335,87 @@ await closeViewer();
 
 await open("讲义.pptx");
 await shot("doc-preview-pptx.png");
+const slideState = () =>
+  evalJs(`(() => {
+  const deck = document.querySelector(".file-viewer-slides");
+  const visible = [...deck.querySelectorAll(".viewer-slide")].filter(s => s.getClientRects().length);
+  const page = visible[0].getBoundingClientRect(), nav = deck.querySelector(".viewer-slide-nav").getBoundingClientRect();
+  return { current: visible.map(s => s.querySelector("h2")?.textContent), ratio: page.width / page.height,
+    below: nav.top >= page.bottom, count: deck.querySelector("[data-viewer-slide-count]").textContent,
+    end: deck.querySelector('[data-viewer-slide-step="1"]').getAttribute("aria-disabled") };
+})()`);
+const first = await slideState();
+check(
+  "pptx shows only one centered slide at its 4:3 ratio, with navigation below",
+  first.current.join() === "第 1 页 · 小结" && Math.abs(first.ratio - 4 / 3) < 0.02 && first.below && first.count === "1 / 4",
+  JSON.stringify(first)
+);
+await evalJs(`document.querySelector('[data-viewer-slide="2"]').click(); true`);
+check("pptx page numbers jump directly to a slide", (await slideState()).count === "3 / 4");
+const dotsJumped = await evalJs(
+  `(() => { const marks = [...document.querySelectorAll(".viewer-slide-strip [data-viewer-slide]")]; return JSON.stringify({ d: marks.map(m => m.style.getPropertyValue("--d")).join(","), current: marks.findIndex(m => m.getAttribute("aria-current") === "page"), near: getComputedStyle(marks[2], "::before").width, far: getComputedStyle(marks[0], "::before").width, farFade: getComputedStyle(marks[0], "::before").opacity, nearFill: getComputedStyle(marks[2], "::before").backgroundColor }); })()`
+);
+check(
+  "页码是一排朱点：随换页重记明暗，离当前越远越淡、越小",
+  JSON.parse(dotsJumped).d === "2,1,0,1" &&
+    JSON.parse(dotsJumped).current === 2 &&
+    JSON.parse(dotsJumped).near === "8px" &&
+    JSON.parse(dotsJumped).far === "6px" &&
+    Number(JSON.parse(dotsJumped).farFade) < 1 &&
+    JSON.parse(dotsJumped).nearFill !== "rgba(0, 0, 0, 0)",
+  dotsJumped
+);
+await send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowRight" });
+await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight" });
+check("pptx keyboard navigation reaches the last slide and doesn't wrap", (await slideState()).end === "true");
+await evalJs(`document.querySelector('[data-viewer-slide-step="1"]').click(); true`);
+check("pptx next button at the end does not wrap", (await slideState()).count === "4 / 4");
+await evalJs(`document.querySelector('[data-viewer-slide-step="-1"]').click(); true`);
+check("pptx previous button changes the page", (await slideState()).count === "3 / 4");
+await evalJs(`document.querySelector('[data-viewer-slide="0"]').click(); true`);
+check(
+  "抽取说明不再赘述：顶栏只留截断话，打开原件是一枚笔意小画，纸面那份留给独立文档页",
+  await evalJs(`(() => {
+    const head = document.querySelector("#fileViewerNote"),
+      onPaper = document.querySelector("#fileViewerStage .file-viewer-note"),
+      cta = document.querySelector("#fileViewerOpen"),
+      nav = document.querySelector(".viewer-slide-nav");
+    return (
+      !!head && head.textContent.trim() === "" &&
+      !!onPaper && getComputedStyle(onPaper).visibility === "hidden" && onPaper.getBoundingClientRect().height === 0 &&
+      onPaper.textContent.includes("本机按") && !!onPaper.querySelector("[data-viewer-open]") &&
+      document.querySelector(".file-viewer-slides").outerHTML.includes('class="file-viewer-note moved"') &&
+      !!cta && cta.textContent.trim() === "" && !!cta.querySelector("svg.brush path") &&
+      !document.querySelector("#fileViewerDownload") &&
+      getComputedStyle(nav).borderTopWidth === "0px" && getComputedStyle(nav).backgroundColor === "rgba(0, 0, 0, 0)"
+    );
+  })()`),
+  await evalJs(
+    `(() => {
+      const head = document.querySelector("#fileViewerNote"),
+        onPaper = document.querySelector("#fileViewerStage .file-viewer-note"),
+        cta = document.querySelector("#fileViewerOpen"),
+        nav = document.querySelector(".viewer-slide-nav"),
+        dots = [...document.querySelectorAll(".viewer-slide-strip [data-viewer-slide]")];
+      return JSON.stringify({
+        headText: head?.textContent || "",
+        paperFound: !!onPaper,
+        paperText: onPaper?.textContent.slice(0, 24) || "",
+        paperVis: onPaper ? getComputedStyle(onPaper).visibility : "",
+        paperH: onPaper ? onPaper.getBoundingClientRect().height : -1,
+        deckNote: document.querySelector(".file-viewer-slides").outerHTML.includes('class="file-viewer-note moved"'),
+        ctaText: cta?.textContent.trim() ?? "no cta",
+        ctaBrush: !!cta?.querySelector("svg.brush path"),
+        oldCta: !!document.querySelector("#fileViewerDownload"),
+        navBorder: getComputedStyle(nav).borderTopWidth,
+        navBg: getComputedStyle(nav).backgroundColor,
+        dotsText: dots.map(d => d.textContent.trim()).join(""),
+        dotsFill: dots[0] ? getComputedStyle(dots[0], "::before").backgroundColor : ""
+      });
+    })()`
+  )
+);
+const deckHtml = await evalJs(`document.querySelector(".file-viewer-slides").outerHTML`);
 const slides = JSON.parse(
   await evalJs(
     `JSON.stringify([...document.querySelectorAll("#fileViewerStage .viewer-slide")].map(s => s.querySelector("h2")?.textContent + "|" + [...s.querySelectorAll("li")].map(li => li.firstChild.textContent.trim()).join("/") + [...s.querySelectorAll("img")].map(i => "|" + i.alt + ":" + i.src.slice(0, 14)).join("")))`
@@ -294,8 +424,40 @@ const slides = JSON.parse(
 check(
   "pptx follows presentation order, skips unused slides, keeps headings, levels and pictures",
   slides.join("#") ===
-    "第 1 页 · 小结|推导闭式解|拟合直线:data:image/png#第 2 页 · 线性回归|从最小二乘说起/几何直观#第 3 页 · 步骤|先归一化/补充/再拟合#第 4 页 · 编号类型|第三项/第四项/子步骤四/罗马二/大写甲/说明下的子项/另一个文字框",
+    "第 1 页 · 小结|核对输入/记录结果|拟合直线:data:image/png#第 2 页 · 线性回归|从最小二乘说起/几何直观#第 3 页 · 步骤|先归一化/补充/再拟合#第 4 页 · 编号类型|第三项/第四项/子步骤四/罗马二/大写甲/说明下的子项",
   JSON.stringify(slides)
+);
+check(
+  "pptx: freeform title, reading order and grouped text; ordinary text boxes are not bullets",
+  await evalJs(
+    `(s => [...s.querySelectorAll(':scope > p')].map(p => p.textContent).slice(0, 6).join("|") === "页眉|推导闭式解|右栏说明|组内题|组内说明|页脚" && s.querySelector("p strong")?.textContent === "推导闭式解")(document.querySelector("#fileViewerStage .viewer-slide"))`
+  )
+);
+check(
+  "pptx: root AlternateContent uses the first supported Choice; the group uses Fallback only",
+  await evalJs(`(s => {
+    const pics = [...s.querySelectorAll("img")];
+    const paragraphs = [...s.querySelectorAll(":scope > p")].map(p => p.textContent);
+    return pics.length === 1 && pics[0].alt === "拟合直线" && pics[0].getAttribute("src")?.startsWith("data:image/png") &&
+      ["组内题", "组内说明"].every(text => paragraphs.filter(p => p === text).length === 1) &&
+      !/根未知分支|根第二适用分支|根备用分支|组未知分支/.test(s.textContent);
+  })(document.querySelector("#fileViewerStage .viewer-slide"))`)
+);
+check(
+  "pptx: the large freeform list at the top keeps its numbering; the smaller text is the title",
+  await evalJs(`(s => {
+    const list = s.querySelector(':scope > ol[start="7"]');
+    return s.querySelector("h2")?.textContent === "第 1 页 · 小结" &&
+      !!list && [...list.querySelectorAll(":scope > li")].map(li => li.textContent.trim()).join("|") === "核对输入|记录结果";
+  })(document.querySelector("#fileViewerStage .viewer-slide"))`)
+);
+check(
+  "pptx: literal backtick and tilde fences and the following text boxes stay separate paragraphs",
+  await evalJs(`(s => {
+    const last = [...s.querySelectorAll(".viewer-slide")].at(-1);
+    const paragraphs = [...last.querySelectorAll(":scope > p")].map(p => p.textContent);
+    return !last.querySelector("pre") && JSON.stringify(paragraphs.slice(-4)) === JSON.stringify(${JSON.stringify(fenceTexts)});
+  })(document.querySelector("#fileViewerStage"))`)
 );
 check(
   "pptx 里 PowerPoint 自动编号的那些要点也认得出是有序的（buAutoNum）",
@@ -345,6 +507,130 @@ check(
       !!last.querySelector('ol[type="A"] > li') &&
       [...last.querySelectorAll(':scope > p')].find(p => p.textContent === "分段说明")?.nextElementSibling?.matches('ol[type="a"][start="2"]');
   })(document.querySelector("#fileViewerStage"))`)
+);
+await closeViewer();
+
+await open("版式.pptx");
+const side = JSON.parse(
+  await evalJs(`(() => {
+  const page = document.querySelector(".file-viewer-slides .viewer-slide"),
+    r = page.getBoundingClientRect(),
+    at = e => { const b = e.getBoundingClientRect(); return { l: +((b.left - r.left) / r.width).toFixed(3), t: +((b.top - r.top) / r.height).toFixed(3), w: +(b.width / r.width).toFixed(3), h: +(b.height / r.height).toFixed(3) }; },
+    texts = [...page.querySelectorAll(".pv-text")],
+    paper = page.querySelector(".pv-page"),
+    circle = page.querySelector(".pv-shape"),
+    line = page.querySelector(".pv-line");
+  return JSON.stringify({ cls: page.className, bg: getComputedStyle(paper).backgroundColor, heads: page.querySelectorAll("h1,h2,h3").length,
+    texts: texts.map(e => ({ text: e.textContent, fs: +(parseFloat(getComputedStyle(e.querySelector("span")).fontSize) / r.width).toFixed(4), ...at(e) })),
+    circle: circle && { ...at(circle), radius: getComputedStyle(circle).borderRadius, fill: getComputedStyle(circle).backgroundColor },
+    line: line && { ...at(line), tail: line.hasAttribute("data-tail"), color: getComputedStyle(line).borderTopColor },
+    img: page.querySelector(".pv-img")?.getAttribute("src")?.slice(0, 14) });
+})()`)
+);
+check(
+  "pptx 有坐标的一页按画面位置摆字：不拼段落、不丢标题，底色随原件",
+  side.cls.includes("viewer-slide-canvas") &&
+    side.heads === 0 &&
+    side.texts.length === 2 &&
+    side.bg === "rgb(8, 13, 29)" &&
+    side.texts.map(t => t.text).join("/") === "版式标题/正文一行",
+  JSON.stringify(side)
+);
+check(
+  "pptx 画布：字落在原来的位置，字号照原件的比例（40 磅与 18 磅 vs 纸宽 960 磅）",
+  Math.abs(side.texts[0].l - 0.1) < 0.01 &&
+    Math.abs(side.texts[0].t - 0.1) < 0.01 &&
+    Math.abs(side.texts[0].w - 0.5) < 0.01 &&
+    Math.abs(side.texts[0].fs - 40 / 960) < 0.002 &&
+    Math.abs(side.texts[1].fs - 18 / 960) < 0.002,
+  JSON.stringify(side.texts)
+);
+check(
+  "pptx 画布：圆与连线照原坐标，填充、描边与箭头都在；图仍从原件取",
+  Math.abs(side.circle.l - 0.656) < 0.01 &&
+    Math.abs(side.circle.t - 0.4) < 0.01 &&
+    side.circle.radius === "50%" &&
+    side.circle.fill === "rgb(23, 38, 65)" &&
+    Math.abs(side.line.t - 0.729) < 0.01 &&
+    Math.abs(side.line.w - 0.328) < 0.01 &&
+    side.line.tail &&
+    side.img === "data:image/png",
+  JSON.stringify(side)
+);
+await open("母版.pptx");
+const inherited = JSON.parse(
+  await evalJs(`(() => {
+  const page = document.querySelector(".file-viewer-slides .viewer-slide"),
+    r = page.getBoundingClientRect(),
+    paper = page.querySelector(".pv-page"),
+    texts = [...page.querySelectorAll(".pv-text")],
+    box = e => { const b = e.getBoundingClientRect(); return { l: +((b.left - r.left) / r.width).toFixed(3), t: +((b.top - r.top) / r.height).toFixed(3), w: +(b.width / r.width).toFixed(3), h: +(b.height / r.height).toFixed(3) }; },
+    first = texts[0],
+    span = first && first.querySelector("span"),
+    bodySpan = texts[1] && texts[1].querySelector("span"),
+    para = texts[1] && texts[1].querySelector("p");
+  return JSON.stringify({
+    texts: texts.map(e => e.textContent),
+    titleFs: span ? +(parseFloat(getComputedStyle(span).fontSize) / r.width).toFixed(4) : 0,
+    titleColor: span ? getComputedStyle(span).color : "",
+    titleBox: first && box(first),
+    titleAnchor: first && getComputedStyle(first).justifyContent,
+    bodyFs: bodySpan ? +(parseFloat(getComputedStyle(bodySpan).fontSize) / r.width).toFixed(4) : 0,
+    lineRatio: para && bodySpan ? +(parseFloat(getComputedStyle(para).lineHeight) / parseFloat(getComputedStyle(bodySpan).fontSize)).toFixed(2) : 0,
+    nowrap: texts[2] ? getComputedStyle(texts[2]).whiteSpace : "",
+    blank: page.querySelector(".pv-blank") && { text: page.querySelector(".pv-blank").textContent, ...box(page.querySelector(".pv-blank")) },
+    bg: paper ? getComputedStyle(paper).backgroundColor : "",
+    paperStyle: paper ? paper.getAttribute("style") : "",
+    pad: first ? [getComputedStyle(first).paddingTop, getComputedStyle(first).paddingLeft].map(v => parseFloat(v)) : [],
+    numbered: texts.map(e => e.textContent).find(t => t.includes("字母第三项")) || "",
+    numberedLeft: (() => { const e = texts.find(t => t.textContent.includes("字母第三项")); return e ? +((e.getBoundingClientRect().left - r.left) / r.width).toFixed(3) : -1; })(),
+    cells: [...page.querySelectorAll(".pv-table td")].map(td => td.textContent)
+  });
+})()`)
+);
+check(
+  "pptx 画布：页上没写的位置与字号从版式、母版与 txStyles 继承（标题 32 磅、按母版底部对齐、颜色也照母版）",
+  Math.abs(inherited.titleFs - 32 / 720) < 0.002 &&
+    Math.abs(inherited.titleBox.l - 0.05) < 0.01 &&
+    Math.abs(inherited.titleBox.t - 0.04) < 0.01 &&
+    Math.abs(inherited.titleBox.h - 0.167) < 0.01 &&
+    (inherited.titleAnchor === "flex-end" || inherited.titleAnchor === "flow-end") &&
+    inherited.titleColor === "rgb(17, 34, 51)",
+  JSON.stringify(inherited)
+);
+check(
+  "pptx 画布：normAutofit 的缩字与压行距照原件（18 磅 × 92.5%，行距压两成）",
+  Math.abs(inherited.bodyFs - (18 * 0.925) / 720) < 0.002 && Math.abs(inherited.lineRatio - 1.04) < 0.03,
+  JSON.stringify(inherited)
+);
+check("pptx 画布：wrap=none 的框照一行排出去，不在框里折断", inherited.nowrap === "pre", JSON.stringify(inherited));
+check(
+  "pptx 画布：页上没写底色时从版式、母版继承",
+  inherited.bg === "rgb(10, 11, 12)",
+  JSON.stringify({ bg: inherited.bg, dbg: inherited.dbg })
+);
+check(
+  "pptx 画布：内边距按上右下左（左右比上下宽，别把次序弄反）",
+  inherited.pad[1] > inherited.pad[0] * 1.5,
+  JSON.stringify(inherited.pad)
+);
+check(
+  "pptx 画布：自动编号照 startAt 与类型（字母第三项写作 c.），段左缩进按原件折算",
+  /^c\s*字母第三项/.test(inherited.numbered) && Math.abs(inherited.numberedLeft - 0.05) < 0.02,
+  JSON.stringify({ numbered: inherited.numbered, left: inherited.numberedLeft })
+);
+check(
+  "pptx 画布：一格里的两段拼成一行，不落成逗号",
+  inherited.cells[0] === "格一续行" && inherited.cells[1] === "格二",
+  JSON.stringify(inherited.cells)
+);
+check(
+  "pptx 画布：画不出的图表留一块虚线框，位置照原框，不当作没这一块",
+  !!inherited.blank &&
+    inherited.blank.text === "图表" &&
+    Math.abs(inherited.blank.l - 0.6) < 0.01 &&
+    Math.abs(inherited.blank.t - 0.667) < 0.01,
+  JSON.stringify(inherited.blank)
 );
 await closeViewer();
 
@@ -399,4 +685,22 @@ check(
   JSON.stringify(plain)
 );
 await closeViewer();
+// 游目将同一份预览正文包进带 CSP 的 file: 页面；实际导航后再点页条，防止只验了 markup。
+const docPage = await evalJs(
+  `fetch('/api/stage/docpage', { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ name:"讲义.pptx", url:${JSON.stringify(pathToFileURL(`${ARCHIVE}/讲义.pptx`).href)}, body:${JSON.stringify(deckHtml)} }) }).then(r => r.json())`
+);
+if (docPage.url) {
+  await send("Page.navigate", { url: docPage.url });
+  await waitFor(`location.protocol === 'file:' && document.readyState === 'complete' && !!document.querySelector('.viewer-slide')`);
+  await evalJs(`document.querySelector('[data-viewer-slide-step="1"]').click(); true`);
+  const standAlone = await slideState();
+  check(
+    "pptx standalone docpage uses the same pager under its local-file CSP, and still carries the note on the paper",
+    standAlone.current.join() === "第 2 页 · 线性回归" &&
+      standAlone.below &&
+      !!(await evalJs(`document.querySelector(".file-viewer-note a")?.href`)) &&
+      (await evalJs(`getComputedStyle(document.querySelector(".file-viewer-note")).visibility !== "hidden"`)),
+    JSON.stringify(standAlone)
+  );
+} else check("pptx standalone docpage is generated", false, JSON.stringify(docPage));
 close();

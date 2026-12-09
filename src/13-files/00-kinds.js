@@ -1,8 +1,8 @@
-// 言 · 文件 · 种类：一种文件一份登记——卷宗的件图与筛选、预览器怎么看、附件当不当文字读、文档的正文怎么抽，都照这张表认
+// 言 · 文件 · 种类：一种文件一份登记——卷宗的件图、预览器怎么看、附件当不当文字读、文档的正文怎么抽，都照这张表认
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
 // 一份登记：
 //   exts     认哪些扩展名
-//   group    大类：image / audio / video / text / file——卷宗页按它筛，image 点开进看图，text 的当文字读（附件原样带给模型）
+//   group    大类：image / audio / video / text / file——image 点开进看图，text 的当文字读（附件原样带给模型）
 //   figure   卷宗里的件图（见 10-archive.js 的 FIGURE_MARKS）
 //   view     预览器怎么看：image / pdf / audio / video / html / table / markdown / doc / text；不给即预览不了（见 20-viewer.js）
 //   extract  正文怎么抽：pdf 交给 pdf.js，zip 是 Office / ODF 一类压缩包里的 XML，ipynb 是笔记本那份 JSON（见 30-extract.js）
@@ -56,7 +56,20 @@ const FILE_KINDS = [
       "conf",
       "properties",
       "env",
-      "lock"
+      "lock",
+      "gitignore",
+      "gitattributes",
+      "gitmodules",
+      "prettierignore",
+      "eslintignore",
+      "dockerignore",
+      "editorconfig",
+      "npmrc",
+      "nvmrc",
+      "prettierrc",
+      "eslintrc",
+      "babelrc",
+      "command"
     ].concat([
       // 前端
       "js",
@@ -145,15 +158,35 @@ const FILE_KINDS = [
 /** @type {FileKind} 认不出的 */
 const OTHER_FILE = { name: "other", exts: [], group: "file", figure: "other" };
 const FILE_KIND_BY_EXT = new Map(FILE_KINDS.flatMap(kind => kind.exts.map(ext => /** @type {[string, FileKind]} */ ([ext, kind]))));
+const TEXT_BASENAMES = new Set([
+  "license",
+  "copying",
+  "notice",
+  "authors",
+  "changelog",
+  "dockerfile",
+  "makefile",
+  "procfile",
+  "rakefile",
+  "gemfile",
+  "cname"
+]);
 function fileExtension(name) {
-  return String(name || "")
-    .split(".")
-    .pop()
-    .toLowerCase();
+  const base = String(name || "")
+    .split(/[\\/]/)
+    .pop();
+  return base.includes(".") ? base.split(".").pop().toLowerCase() : "";
 }
 /** @returns {FileKind} */
 function fileKind(name) {
-  return FILE_KIND_BY_EXT.get(fileExtension(name)) || OTHER_FILE;
+  const ext = fileExtension(name);
+  if (ext) return FILE_KIND_BY_EXT.get(ext) || OTHER_FILE;
+  const base = String(name || "")
+    .split(/[\\/]/)
+    .pop()
+    .toLowerCase();
+  if (TEXT_BASENAMES.has(base)) return FILE_KIND_BY_EXT.get("txt") || OTHER_FILE;
+  return OTHER_FILE;
 }
 // 当不当文字读：浏览器报的类型（拖进来、选进来的文件带着）认得出的，或扩展名在表里属文字一类的
 const TEXT_MIMES = [

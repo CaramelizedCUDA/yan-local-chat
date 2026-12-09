@@ -14,11 +14,14 @@ function section(file, from, to) {
 }
 const downloads = [
   section("03-ui-utils.js", "function downloadHref(", "// 把正文里的某条消息滚到视口"),
+  section("03-ui-utils.js", "function localISO(", "// 汉字数字"),
+  section("01-store/90-open.js", "async function storeBridge(", "async function switchStoreRoot("),
   section("13-files/00-ingest.js", "async function downloadAttachment("),
   section("13-files/15-refs.js", "function localFileUrl(", "/** 一答的正文"),
   section("13-files/20-viewer.js", "function skillFileUrl(", "async function viewerReader("),
   section("13-files/20-viewer.js", "function downloadViewerFile(", "async function fileViewerBody("),
-  section("17-settings/20-backup.js", "async function exportData(", "// 附件 id 对应的名字")
+  section("01-store/50-attachments.js", "function* messageAttachments(", "function attachmentIds("),
+  section("17-settings/20-backup.js", "async function exportData(", "// 大备份里附件数组的读法")
 ].join("\n");
 
 function setup(overrides = {}) {
@@ -63,6 +66,7 @@ function setup(overrides = {}) {
     AbortSignal,
     t: (text, ...values) => (typeof text === "string" ? text : text.reduce((s, part, i) => s + part + (values[i] ?? ""), "")),
     toast: message => notices.push(message),
+    bootstrap: { store: { root: "A" } },
     bridge: async () => ({ has: [] }),
     getAttachment: async () => null,
     attachmentBlob: file => new Blob([file.data]),
@@ -98,12 +102,45 @@ test("磁盘附件留空 download，由服务端给原名，不回收同源 URL"
     bridge: async (path, body) => {
       assert.equal(path, "/api/files/has");
       assert.equal(body.ids[0], "附件 &1");
+      assert.equal(body.root, "A");
       return { has: ["附件 &1"] };
     },
     getAttachment: () => assert.fail("磁盘原件不读进页面")
   });
   await run.context.downloadAttachment("附件 &1");
   assert.deepEqual(run.clicks, [{ href: `/api/files/raw?id=${encodeURIComponent("附件 &1")}&download=1`, name: "" }]);
+  run.noRecycle();
+});
+
+test("附件探测跨过换根时不下载旧原件或读取浏览器暂存", async () => {
+  const gate = Promise.withResolvers(),
+    run = setup({
+      bridge: () => gate.promise,
+      getAttachment: () => assert.fail("换根后不应读取旧附件")
+    });
+  const pending = run.context.downloadAttachment("old");
+  run.context.bootstrap.store = { root: "B" };
+  gate.resolve({ has: ["old"] });
+  await pending;
+  assert.deepEqual(run.clicks, []);
+  run.noRecycle();
+});
+
+test("浏览器暂存读取期间换根不触发下载", async () => {
+  const gate = Promise.withResolvers(),
+    entered = Promise.withResolvers(),
+    run = setup({
+      getAttachment: () => {
+        entered.resolve();
+        return gate.promise;
+      }
+    });
+  const pending = run.context.downloadAttachment("old");
+  await entered.promise;
+  run.context.bootstrap.store = { root: "B" };
+  gate.resolve({ name: "old.txt", data: "old" });
+  await pending;
+  assert.deepEqual(run.clicks, []);
   run.noRecycle();
 });
 
@@ -152,7 +189,8 @@ test("技能文件保留末段文件名或空名，不回收服务端 URL", () =
 for (const includeFiles of [false, true])
   test(`备份${includeFiles ? "含原件时逐件拼 Blob" : "不含原件时保持缩进 JSON"}，命名与一秒回收不变`, async () => {
     const store = {
-      conversations: [{ id: "chat", messages: [{ role: "user", content: "hello" }] }],
+      conversations: [{ id: "chat", messages: [{ role: "user", content: "hello", attachments: [{ id: "a", name: "原件.bin" }] }] }],
+      drafts: { chat: { text: "draft", attachments: [{ id: "b", name: "图.png" }] } },
       settings: {
         mcpServers: { tool: { command: "tool", env: { TOKEN: "secret" }, headers: { Authorization: "secret" } } },
         dutyReview: { apiKey: "secret", model: "review" },
@@ -169,11 +207,12 @@ for (const includeFiles of [false, true])
       uncached = [];
     const run = setup({
       store,
-      warmConversation: async c => warmed.push(c.id),
+      trailCopies: c => (warmed.push(c.id), { copy: c, messages: c.messages }),
+      warmTrails: async () => 0,
       everyMessage: c => c.messages,
       warmMessages: new Set(),
       now: () => "export-time",
-      attachmentKeepIds: () => records.map(record => record.id),
+      allSteps: m => m.steps || [],
       getAttachment: async id => records.find(record => record.id === id),
       uncacheAttachment: id => uncached.push(id)
     });

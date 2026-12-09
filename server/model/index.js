@@ -10,7 +10,7 @@
 //   needsBaseUrl              是否要填 Base URL（ChatGPT 订阅不用）
 const { Readable } = require("node:stream");
 const { finished } = require("node:stream/promises");
-const { sendJson, readJson, requestSignal, stamp } = require("../http.js");
+const { sendJson, readJson, jsonRoute, requestSignal, stamp, LARGE_REQUEST_LIMIT } = require("../http.js");
 const { readLimitedBytes, ERROR_BODY_LIMIT } = require("../web.js");
 const fetchUpstream = require("./upstream.js");
 const openai = require("./openai.js");
@@ -152,9 +152,9 @@ async function eventBody(response, provider) {
   );
 }
 
-/** @param {{ home: () => string }} options 存储根（ChatGPT 订阅的登录凭证放在那里） */
-module.exports = function createModel({ home }) {
-  const chatgpt = require("./chatgpt.js")({ home });
+/** @param {{ home: () => string, route?: typeof jsonRoute }} options 存储根（ChatGPT 订阅的登录凭证放在那里） */
+module.exports = function createModel({ home, route = jsonRoute }) {
+  const chatgpt = require("./chatgpt.js")({ home, route });
   // 硅基流动是 OpenAI 兼容的，设置里单列一档只为标出名字、填好地址；它与别家不同的几处在 openai.js 里按 api 认
   const PROVIDERS = { openai, siliconflow: openai, anthropic: anthropic.provider, chatgpt: chatgpt.provider };
   // 接口类型由页面定好了送来（设置里选的，旧配置没写的页面按地址认）；没写的当 OpenAI 兼容
@@ -175,11 +175,12 @@ module.exports = function createModel({ home }) {
     return { config, provider };
   }
   // 列模型；接口没给出列表（不是 { data } 或 { models } 的样子）回 null。kind 为 image 时列画图的（专司里的生图）
-  async function listModels(provider, config, kind = "") {
-    if (provider.models) return provider.models(config);
+  async function listModels(provider, config, kind = "", signal = null) {
+    if (provider.models) return provider.models(config, signal);
     const response = await fetchUpstream(provider.modelsUrl(config, kind), {
       headers: await provider.headers(config),
-      signal: AbortSignal.timeout(20000)
+      // 页面关了或点了别处，这一趟不该再占到超时；与生图、对话同一口径
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
     });
     if (!response.ok) throw Error(await upstreamError(response));
     // 模型列表按上限读：接口回一份超大（或源源不断）的 JSON，整份进内存一样能撑死桥接
@@ -190,29 +191,21 @@ module.exports = function createModel({ home }) {
     return list && list.map(item => (typeof item === "string" ? item : item?.id || item?.name)).filter(Boolean);
   }
 
-  async function handleTest(req, res) {
-    const started = Date.now();
-    try {
-      const { config, provider } = resolveProfile((await readJson(req)).profile, true);
-      const list = await listModels(provider, config);
-      sendJson(res, 200, { ok: true, latencyMs: Date.now() - started, modelFound: !list || list.includes(config.model) });
-    } catch (error) {
-      sendJson(res, 400, { error: String(error.message || error).slice(0, 500) });
-    }
-  }
-  async function handleModels(req, res) {
-    try {
-      const body = await readJson(req),
-        { config, provider } = resolveProfile(body.profile, false);
-      sendJson(res, 200, { models: (await listModels(provider, config, String(body.kind || ""))) || [] });
-    } catch (error) {
-      sendJson(res, 400, { error: String(error.message || error).slice(0, 500) });
-    }
-  }
+  const handleTest = jsonRoute(async (body, req, res) => {
+    const started = Date.now(),
+      { config, provider } = resolveProfile(body.profile, true),
+      list = await listModels(provider, config, "", requestSignal(res));
+    return { ok: true, latencyMs: Date.now() - started, modelFound: !list || list.includes(config.model) };
+  });
+  const handleModels = jsonRoute(async (body, req, res) => {
+    const { config, provider } = resolveProfile(body.profile, false);
+    return { models: (await listModels(provider, config, String(body.kind || ""), requestSignal(res))) || [] };
+  });
   async function handleChat(req, res) {
     const meter = { model: "", opened: 0, last: 0, bytes: 0, finish: "" };
     try {
-      const body = await readJson(req),
+      // 大模型请求会绕开总线直连：保留 32 MB 预算，其余接口仍用默认上限。
+      const body = await readJson(req, LARGE_REQUEST_LIMIT),
         { config, provider } = resolveProfile(body.profile, true);
       meter.model = config.model;
       if (!Array.isArray(body.messages) || !body.messages.length) throw Error("消息不能为空");
@@ -231,8 +224,6 @@ module.exports = function createModel({ home }) {
       if (Array.isArray(body.tools) && body.tools.length) {
         if (body.tools.length > TOOLS_LIMIT) throw Error(`工具定义过多：${body.tools.length} 件，一次最多 ${TOOLS_LIMIT} 件`);
         payload.tools = body.tools;
-        // 轮次到顶：工具照带、只禁再调（各家的写法由登记里的 request 换）
-        if (body.toolChoice === "none") payload.tool_choice = "none";
       }
       // 思考档位：页面只送 reasoning_effort，各家怎么换算（预算、enable_thinking……）由登记里的 request 定
       if (body.reasoning_effort) payload.reasoning_effort = String(body.reasoning_effort);
@@ -330,6 +321,7 @@ module.exports = function createModel({ home }) {
   }
   // 全归受信的一半：地址由调用方给，开放给别的本机页面就等于替它往内网发请求、把回话读回去；ChatGPT 的登录与退出还碰本机凭证
   return {
+    resetAccountScope: chatgpt.resetAccountScope,
     routes: {
       "POST /api/test": handleTest,
       "POST /api/models": handleModels,

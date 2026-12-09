@@ -53,12 +53,25 @@ function syncParts(host, parts, animate = false) {
     stale.remove();
   }
 }
+/** 真实 DOM 节点可按部件就地对齐；单测里的轻桩（只接 innerHTML）退回整段比较写入。 @param {Element | null | undefined} host */
+function canSyncDom(host) {
+  return !!(host && "children" in host && typeof host.insertBefore === "function" && partTemplate?.content);
+}
+/** @param {Element | null | undefined} host @param {Part[]} parts @param {boolean} [animate] */
+function syncList(host, parts, animate = false) {
+  if (!host) return false;
+  if (!canSyncDom(host)) return setHtmlIfChanged(host, parts.map(part => part.html()).join(""));
+  renderedHtml.delete(host);
+  syncParts(host, parts, animate);
+  return true;
+}
 
 // 页上这条回复（正文或旁注里）照它此刻的样子重画；不在页上就不画。返回画到的那一条
 /** @param {Message} message @param {{ steps?: boolean }} [options] */
 function paintMessage(message, options = {}) {
   const article = document.querySelector(`[data-message="${CSS.escape(message.id)}"]`);
-  if (article?.classList.contains("assistant")) paintAssistant(/** @type {HTMLElement} */ (article), message, options);
+  if (article?.classList.contains("assistant") && !article.classList.contains("compacted"))
+    paintAssistant(/** @type {HTMLElement} */ (article), message, options);
   return article;
 }
 /** @param {Message} message */
@@ -131,8 +144,9 @@ function paintBlock(block, message, o) {
   // 执事的行迹在前：思绪各归各轮；做完后最后一轮的思绪落在行迹之后。对谈里思绪在前、行迹是折起的注脚
   if (work) {
     parts.push(stack);
-    const tail = reasoning.slice(trailReasoningBase(message), rcut);
-    if (!streaming && tail.trim()) parts.push(thoughtPart("tail-thought", tail, false, message));
+    const base = trailReasoningBase(message),
+      tail = reasoning.slice(base, rcut);
+    if (!streaming && tail.trim()) parts.push(thoughtPart("tail-thought", tail, false, message, base === 0));
   } else {
     if (reasoning.trim() || unreadThought(message))
       parts.push(thoughtPart("reasoning", reasoning, reasoningLive({ ...source, content: visible }), message));
@@ -156,7 +170,7 @@ function paintBlock(block, message, o) {
       thought = reasoning.slice(rcut),
       after = content.slice(cut).trim();
     parts.push({ key: "coda", sig: line, html: () => line });
-    if (thought.trim()) parts.push(thoughtPart("coda-thought", thought, false, message));
+    if (thought.trim()) parts.push(thoughtPart("coda-thought", thought, false, message, rcut === 0));
     if (after)
       parts.push({
         key: "coda-said",
@@ -217,18 +231,20 @@ function draftingLabel(source) {
 }
 // 思绪块（正文区里的那一块）：开合记在消息上——用户亲手开合过的就不替他动；写完了收起（收尾时不看读者在不在看）
 /** @param {Message} message */
-function thoughtPart(key, text, live, message) {
+function thoughtPart(key, text, live, message, first = key === "reasoning") {
   const streaming = message.status === "streaming",
-    unread = unreadThought(message);
+    unread = unreadThought(message),
+    open = (first ? message.firstThoughtOpen : undefined) ?? (message.reasoningTouched ? !!message.reasoningOpen : undefined);
   return {
     key,
-    sig: `${streaming}|${live}|${unread}|${text}`,
+    sig: `${compactTrail()}|${streaming}|${live}|${unread}|${first}|${text}`,
     enter: true,
     html: () =>
-      `<details class="reasoning"${(message.reasoningTouched ? message.reasoningOpen : live) ? " open" : ""} data-state="${live ? "live" : "done"}"><summary>${t(`思绪`)}</summary><div class="reasoning-body"></div></details>`,
+      `<details class="reasoning"${(open ?? (live && !compactTrail())) ? " open" : ""} data-state="${live ? "live" : "done"}"><summary>${t(`思绪`)}</summary><div class="reasoning-body"></div></details>`,
     paint: el => {
       el.toggleAttribute("data-cold-reasoning", unread);
-      paintThought(el, text, live, { touched: !!message.reasoningTouched, force: !streaming });
+      el.toggleAttribute("data-first-thought", first);
+      paintThought(el, text, live, { touched: open !== undefined, force: !streaming });
     }
   };
 }
@@ -246,7 +262,9 @@ function paintThought(details, text, live, { touched = false, force = false } = 
   }
   details.dataset.state = live ? "live" : "done";
   if (touched) return;
-  if (live) settleDetails(details, true);
+  if (compactTrail()) {
+    if (details.open || details._motionTarget === true) setProcessDetails(details, false);
+  } else if (live) settleDetails(details, true);
   else if (details.open) settleDetails(details, false, null, force);
 }
 /**
@@ -348,6 +366,7 @@ function paintStack(stack, message, source, view, created) {
       visible: view.visible,
       fresh: view.fresh,
       merge: true,
+      firstThoughtOpen: message.firstThoughtOpen,
       steps,
       animate: view.animate,
       seen
@@ -437,7 +456,7 @@ function syncStepRun(list, run, seen, animate) {
   if (!el) {
     list.insertAdjacentHTML(
       "beforeend",
-      `<details class="tool-run" data-step-id="${escapeHtml(id)}"><summary class="tool-step" data-tool="${escapeHtml(first.name)}" data-status="done"><div class="tool-step-head"><span class="tool-label"></span><span class="tool-title"></span><span class="tool-meta"></span>${stepStateHtml("done")}</div></summary><div class="tool-steps"></div></details>`
+      `<details class="tool-run" data-step-id="${escapeHtml(id)}"><summary class="tool-step" data-tool="${escapeHtml(first.name)}" data-status="done"><div class="tool-step-head">${trailLabelHtml(first.name, first.label ? t(first.label) : toolLabel(first.name))}<span class="tool-title"></span><span class="tool-meta"></span>${stepStateHtml("done")}</div></summary><div class="tool-steps"></div></details>`
     );
     el = /** @type {HTMLElement} */ (list.lastElementChild);
     if (animate) el.classList.add("is-new");
@@ -446,7 +465,9 @@ function syncStepRun(list, run, seen, animate) {
     count = files ? t`${run.length} 件` : t`${run.length} 回`,
     head = el.querySelector(":scope > summary > .tool-step-head"),
     title = String(first.title || stepArgsTitle(first));
-  head.querySelector(".tool-label").textContent = first.label ? t(first.label) : toolLabel(first.name);
+  const label = first.label ? t(first.label) : toolLabel(first.name),
+    labelText = head.querySelector(".trail-kind-text");
+  if (labelText.textContent !== label) labelText.textContent = label;
   head.querySelector(".tool-title").innerHTML =
     `${escapeHtml(title)}<span class="tool-run-more">${files ? t` 等 ${run.length} 件` : t` 等 ${run.length} 回`}</span>`;
   head.querySelector(".tool-title").title = title;
@@ -463,7 +484,7 @@ function syncStepRun(list, run, seen, animate) {
  * 主答的行迹与差遣面板里帮手的时间线都画在这里（helper：各轮的步骤折成一行，末尾那一轮的思绪写完也留在原处）
  * @param {Element} body
  * @param {Message|SubAgent} source
- * @param {{ live: boolean, visible: string, fresh?: any[], merge?: boolean, helper?: boolean, steps: boolean, animate: boolean, seen: Map<string, any> }} o
+ * @param {{ live: boolean, visible: string, fresh?: any[], merge?: boolean, firstThoughtOpen?: boolean, helper?: boolean, steps: boolean, animate: boolean, seen: Map<string, any> }} o
  *   merge：进行中那一轮还没开口、只是接着想时，思绪续进上一组那一块（「想一阵 → 调工具 → 再想」是同一段思路，不另起一枚签）
  */
 function paintTimeline(body, source, o) {
@@ -491,6 +512,7 @@ function paintTimeline(body, source, o) {
             at: group.at,
             thought: ownCopy(reasoning.slice(group.rfrom, tip && merged ? undefined : group.rat).trim()),
             thinking: tip && merged && thinking,
+            firstThought: !o.helper && group.rfrom === 0 && group.rat > 0,
             note: ownCopy(
               String(source.content || "")
                 .slice(group.from, group.at)
@@ -523,11 +545,12 @@ function paintTimeline(body, source, o) {
 /**
  * 一组：思绪、说的话、各步；末尾进行中的那一组另有正拟的调用、帮手的「正在凝神」
  * @param {Element} el
- * @param {{ tail?: boolean, at?: number, thought: string, thinking: boolean, note: string, steps?: Step[], drafting?: string, idle?: boolean }} g
+ * @param {{ tail?: boolean, at?: number, thought: string, thinking: boolean, note: string, steps?: Step[], drafting?: string, idle?: boolean, firstThought?: boolean }} g
  * @param {Message|SubAgent} source
  */
 function paintTrailGroup(el, g, source, o) {
-  const tail = !!g.tail;
+  const tail = !!g.tail,
+    open = g.firstThought ? o.firstThoughtOpen : undefined;
   el.classList.toggle("trail-live", tail && !o.helper);
   el.classList.toggle("sub-tail", tail && !!o.helper);
   if (tail) delete el.dataset.at;
@@ -537,12 +560,15 @@ function paintTrailGroup(el, g, source, o) {
   if (g.thought)
     parts.push({
       key: "thought",
-      sig: `${o.live}|${g.thinking}|${g.thought}`,
+      sig: `${compactTrail()}|${o.live}|${g.thinking}|${!!g.firstThought}|${g.thought}`,
       enter: tail,
       html: () =>
-        `<details class="reasoning trail-reasoning"${g.thinking ? " open" : ""} data-state="${g.thinking ? "live" : "done"}"><summary>${t(`思绪`)}</summary><div class="reasoning-body"></div></details>`,
+        `<details class="reasoning trail-reasoning"${(open ?? (g.thinking && !compactTrail())) ? " open" : ""} data-state="${g.thinking ? "live" : "done"}"><summary>${t(`思绪`)}</summary><div class="reasoning-body"></div></details>`,
       // 写着的时候读者停在这块上就先不收；整段写完了不再等
-      paint: node => paintThought(node, g.thought, g.thinking, { touched: !!node.dataset.touched, force: !o.live })
+      paint: node => {
+        node.toggleAttribute("data-first-thought", !!g.firstThought);
+        paintThought(node, g.thought, g.thinking, { touched: open !== undefined || !!node.dataset.touched, force: !o.live });
+      }
     });
   // 说的话：进行中那一轮的按流式画（已收尾的段落缓存）；各组的与帮手正说着的整段画
   const streamingNote = tail && !o.helper;

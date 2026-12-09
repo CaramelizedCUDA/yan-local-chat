@@ -1,15 +1,9 @@
 // 言 · 桥接 · 执事的文字：文本文件的编码认读与写回、PowerShell 的编码指令与 CLIXML 报错还原、截尾、数行、对不上时找最像的一段。纯函数
 "use strict";
 const { isUtf8 } = require("node:buffer");
-const fs = require("node:fs");
-const path = require("node:path");
 const { decodeEntities } = require("../web.js");
-
-// 切行与行比法都与页面共用（src/15-tools/05-line-ops.js）：页面将普通脚本拼进闭包，这里整段读进去取函数
-/** @type {{ splitLines: (text: string) => string[], lcsOps: (a: string[], b: string[]) => Array<[string, string]> }} */
-const { splitLines, lcsOps } = new Function(
-  `"use strict";\n${fs.readFileSync(path.join(__dirname, "../../src/15-tools/05-line-ops.js"), "utf8")}\nreturn { splitLines, lcsOps };`
-)();
+// 切行与行比法都与页面共用（src/15-tools/05-line-ops.js）：那一份末尾按 CommonJS 导出，页面拼接时没有 module，跳过导出
+const { splitLines, lcsOps } = require("../../src/15-tools/05-line-ops.js");
 
 function tail(text, limit) {
   return text.length > limit ? `…（前面 ${text.length - limit} 字已省略）\n${text.slice(-limit)}` : text;
@@ -58,7 +52,9 @@ function decodeText(buffer) {
     else if (char >= "\u0800") good++;
     else if (char > "\u007f") good += 0.5;
   }
-  if (bad < good) return { text, encoding: "utf-8" };
+  // 整篇 ASCII、只夹一个坏字节（下载截断、别的工具写坏）：没有好字可比，仍按 UTF-8 读，不整篇当 GBK 转码。
+  // 真 GBK 的一个汉字按 UTF-8 解通常出两个以上 U+FFFD，不会落进这一条
+  if (bad < good || (good === 0 && bad === 1)) return { text, encoding: "utf-8" };
   return { text: new TextDecoder("gb18030").decode(buffer), encoding: "gbk" };
 }
 // 按原来的编码写回；GBK 编不回去（Node 只会编 UTF-8 / UTF-16），给 null，由调用者拒绝

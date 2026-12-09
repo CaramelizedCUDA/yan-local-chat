@@ -41,7 +41,103 @@ function closeSettings() {
   }
   render();
 }
+// 版本与更新：检查只问正式发布；下载与安装都经桥接（见 server/update.js 与 server/update-runner.js）
+function renderReleaseFooter() {
+  const nav = $(".settings-nav");
+  let host = $("#releaseFooter");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "releaseFooter";
+    host.className = "settings-release";
+    host.innerHTML = `<div class="settings-release-row"><span id="releaseVersion"></span><button type="button" id="releaseCheck">${brushIcon("reload")}<span>${t("检查更新")}</span></button></div><div id="releaseStatus" role="status" aria-live="polite"></div>`;
+    nav.append(host);
+    const button = $("#releaseCheck"),
+      label = button.querySelector("span"),
+      status = $("#releaseStatus");
+    // waiting：查到的正式版；downloaded：已经收进存储根的包；phase 防连点
+    let waiting = null,
+      downloaded = null,
+      phase = "idle";
+    // 图标说这一步做什么：查是一笔回转的圆相，下与装都落在那一笔下载上（字已说明是下载还是安装）
+    const setIcon = name => {
+      const icon = button.querySelector("svg.brush");
+      if (icon) icon.outerHTML = brushIcon(name);
+    };
+    const show = (text, fresh = false) => {
+      status.textContent = text;
+      status.title = text; // 一行放不下时省略，悬停看全文
+      status.classList.toggle("has-update", fresh);
+    };
+    const settle = () => {
+      button.disabled = false;
+      button.classList.remove("checking");
+      label.textContent = downloaded ? t("安装并重启") : waiting ? t("下载更新") : t("检查更新");
+      setIcon(waiting || downloaded ? "download" : "reload");
+    };
+    const check = async () => {
+      phase = "checking";
+      button.disabled = true;
+      button.classList.add("checking");
+      label.textContent = t("检查中");
+      show("");
+      try {
+        const result = await bridge("/api/update/check", {}, AbortSignal.timeout(35000));
+        if (result.status === "available") {
+          waiting = result;
+          show(t`发现新版本 v${result.version}`, true);
+        } else if (result.status === "current") show(t("已是最新版本"));
+        else show(t("当前平台暂无发布包"));
+      } catch {
+        show(t("检查更新失败"));
+      }
+      phase = "idle";
+      settle();
+    };
+    const download = async () => {
+      phase = "downloading";
+      button.disabled = true;
+      button.classList.add("checking");
+      label.textContent = t("下载中");
+      show(t`正在下载 v${waiting.version}`);
+      try {
+        downloaded = await bridge(
+          "/api/update/download",
+          { version: waiting.version, url: waiting.url },
+          AbortSignal.timeout(15 * 60 * 1000)
+        );
+        show(t`已下载 v${downloaded.version}，可安装`, true);
+      } catch (error) {
+        show(error.message || t("下载更新失败"));
+      }
+      phase = "idle";
+      settle();
+    };
+    const install = async () => {
+      phase = "installing";
+      button.disabled = true;
+      button.classList.add("checking");
+      label.textContent = t("安装中");
+      try {
+        await bridge("/api/update/install", { version: downloaded.version }, AbortSignal.timeout(30000));
+        show(t("正在退出并安装，稍后重新打开"));
+        return; // 桥接要退出了，按钮不再恢复
+      } catch (error) {
+        show(error.message || t("安装失败"));
+      }
+      phase = "idle";
+      settle();
+    };
+    button.addEventListener("click", () => {
+      if (phase !== "idle") return;
+      if (downloaded) void install();
+      else if (waiting) void download();
+      else void check();
+    });
+  }
+  $("#releaseVersion").textContent = `v${bootstrap.version || APP_VERSION}`;
+}
 function renderSettings() {
+  renderReleaseFooter();
   if (!SETTINGS_TABS[settingsTab]) settingsTab = "general";
   const [html, bind, lead] = SETTINGS_TABS[settingsTab];
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === settingsTab));
@@ -121,10 +217,34 @@ function generalSettingsHtml() {
     store.settings.notify === true
   )}${storageSettingsHtml()}<div class="setting-row"><div class="setting-copy"><strong>${t(`本机数据`)}</strong><small>${t`${store.conversations.length} 段对话 · ${libraryTotal()} 件卷宗 · 配置 ${storageSize()} · 附件原件 ${formatFileSize(usedAttachmentBytes())}`}</small></div><div class="setting-actions"><label class="check"><input id="exportFiles" type="checkbox">${t(`含附件原件`)}</label><button id="exportData" class="outline-btn">${t(`导出备份`)}</button><button id="importData" class="outline-btn">${t(`导入备份`)}</button></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`清空所有对话`)}</strong><small>${t(`模型配置、个性化与卷宗将保留`)}</small></div><button id="clearAll" class="danger-btn">${t(`清空对话`)}</button></div>`;
 }
-// 工具：沙箱、三档指令权限、可及范围、卷宗可读、轮次上限——模型能动手的边界都在这一栏
+// 工具：沙箱、三档指令权限、可及范围——模型能动手的边界都在这一栏
 function toolsSettingsHtml() {
   const policy = normalizeCommandPolicy(store.settings.commandPolicyDefault);
-  return `<h2>${t(`工具`)}</h2><div class="setting-row"><div class="setting-copy"><strong>${t(`沙箱`)}</strong><small>${t(`改动不出目录，不碰机密，不动系统`)}</small></div><div class="segmented"><button data-setting="sandbox" data-value="true" class="${store.settings.sandbox !== false ? "active" : ""}">${t(`开`)}</button><button data-setting="sandbox" data-value="false" class="${store.settings.sandbox === false ? "active" : ""}">${t(`关`)}</button></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`指令权限`)}</strong><small>${t(`新对话的默认档位`)}</small></div><div class="segmented"><button data-setting="commandPolicyDefault" data-value="ask" class="${policy === "ask" ? "active" : ""}">${t(`问而后行`)}</button><button data-setting="commandPolicyDefault" data-value="review" class="${policy === "review" ? "active" : ""}">${t(`审而后行`)}</button><button data-setting="commandPolicyDefault" data-value="auto" class="${policy === "auto" ? "active" : ""}">${t(`径行`)}</button></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`文件工具可及范围`)}</strong><small>${t(`沙箱下问而后行，恒限目录内`)}</small></div><div class="segmented"><button data-setting="toolReach" data-value="anywhere" class="${store.settings.toolReach !== "inside" ? "active" : ""}">${t(`全盘`)}</button><button data-setting="toolReach" data-value="inside" class="${store.settings.toolReach === "inside" ? "active" : ""}">${t(`目录内`)}</button></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`卷宗对模型可读`)}</strong><small>${t(`模型可翻阅卷宗里的文档`)}</small></div><div class="segmented"><button data-setting="archiveRead" data-value="true" class="${store.settings.archiveRead !== false ? "active" : ""}">${t(`开`)}</button><button data-setting="archiveRead" data-value="false" class="${store.settings.archiveRead === false ? "active" : ""}">${t(`关`)}</button></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`工具轮次上限`)}</strong><small>${t(`留空不限`)}</small></div><div class="setting-actions"><label class="setting-inline">${t(`一答`)}<input id="settingToolRounds" class="field field-num" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="${t(`不限`)}" value="${roundLimitText(toolRoundLimit())}"></label><label class="setting-inline">${t(`帮手`)}<input id="settingSubRounds" class="field field-num" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="${t(`不限`)}" value="${roundLimitText(subRoundLimit())}"></label></div></div><div class="setting-row"><div class="setting-copy"><strong>${t(`联网检索`)}</strong><small id="searchStatus">${t(`经本机桥接`)}</small></div><button id="testSearch" class="outline-btn" type="button">${t(`测试联网`)}</button></div>`;
+  return `<h2>${t(`工具`)}</h2>${segmentRow(
+    t("沙箱"),
+    sandboxed() ? t("按对话档位筛查指令，过滤机密环境变量") : t("指令权限仍生效"),
+    "sandbox",
+    [
+      [true, t("开")],
+      [false, t("关")]
+    ],
+    sandboxed()
+  )}${segmentRow(
+    t("指令权限"),
+    t("新对话的默认档位"),
+    "commandPolicyDefault",
+    Object.entries(COMMAND_POLICY_META).map(([value, [label]]) => [value, label]),
+    policy
+  )}${segmentRow(
+    t("文件工具可及范围"),
+    strictSandbox(policy) ? t("默认档位仅及目录内；审而后行与径行按此项") : t("仅限文件工具，不影响指令"),
+    "toolReach",
+    [
+      ["anywhere", t("全盘")],
+      ["inside", t("目录内")]
+    ],
+    roamAllowed() ? "anywhere" : "inside"
+  )}<div class="setting-row"><div class="setting-copy"><strong>${t(`联网检索`)}</strong><small id="searchStatus">${t(`经本机桥接`)}</small></div><button id="testSearch" class="outline-btn" type="button">${t(`测试联网`)}</button></div>`;
 }
 function appearanceSettingsHtml() {
   const s = store.settings;
@@ -148,12 +268,22 @@ function appearanceSettingsHtml() {
       ["off", t("关")]
     ],
     s.inkMotion || "on"
+  )}${segmentRow(
+    t("简约模式"),
+    t("默认收起思绪与各步骤的详情"),
+    "compactTrail",
+    [
+      [true, t("开")],
+      [false, t("关")]
+    ],
+    s.compactTrail === true
   )}${fontRow(s.font)}<div class="setting-row"><div class="setting-copy"><strong>${t(`印色`)}</strong><small>${t(`界面中的点睛之色`)}</small></div><div class="segmented accent-segmented">${["#9b5540", "#536d62", "#5c6386", "#75644f"].map(v => `<button data-setting="accent" data-value="${v}" class="${s.accent === v ? "active" : ""}" style="color:${v}">●</button>`).join("")}</div></div>`;
 }
 // 字体一行：每个钮用自己那种字写自己的名字，一眼看出气质
 function fontRow(active = "mixed") {
   const items = [
     ["mixed", t("混排")],
+    ["latin", t("罗马")],
     ["sans", t("黑体")],
     ["serif", t("宋体")],
     ["kai", t("楷体")],
@@ -193,6 +323,8 @@ function bindGeneralSettings() {
       let data;
       try {
         await settleConfig();
+        await flushUsage();
+        if (usageUnsent()) throw Error(t("用量尚未记下，请稍后再换存储位置"));
         // 还没拿到磁盘回执的旧根对话先保全；接用已有根后活对象就不再属于本页。
         await keepChatSpills(collectChatSpills()).catch(() => {
           throw Error(t("本机对话存储失败，请先导出备份"));
@@ -204,7 +336,6 @@ function bindGeneralSettings() {
       if (!data.moved) return;
       await switchStoreRoot(data);
       void refreshEnv();
-      archiveEntries = null;
       await refreshArchive();
       renderSettings();
       toast(
@@ -263,19 +394,8 @@ function bindGeneralSettings() {
     toast(t("所有对话已清空"));
   });
 }
-// 工具：轮次上限、测试联网
+// 工具：测试联网
 function bindToolSettings() {
-  for (const [id, key, fallback] of [
-    ["#settingToolRounds", "toolRounds", DEFAULT_TOOL_ROUNDS],
-    ["#settingSubRounds", "subRounds", DEFAULT_SUB_ROUNDS]
-  ])
-    $(id)?.addEventListener("input", e => {
-      // 留空记作 0：不限
-      const text = e.target.value.trim(),
-        value = Math.floor(Number(text));
-      store.settings[key] = !text ? 0 : value >= 1 ? value : fallback;
-      saveStoreSoon();
-    });
   // 测试联网：检索走的是桥接，与哪个模型无关，放在工具一栏
   $("#testSearch")?.addEventListener("click", async () => {
     const status = $("#searchStatus");
@@ -317,9 +437,10 @@ function bindSettingRows() {
           return;
         }
         if (key === "notify") return void setNotify(value === "true");
-        store.settings[key] = ["autoTitle", "archiveRead", "sandbox", "stageFit"].includes(key) ? value === "true" : value;
+        store.settings[key] = ["autoTitle", "sandbox", "stageFit", "compactTrail"].includes(key) ? value === "true" : value;
         saveStore();
         applyAppearance();
+        if (key === "compactTrail") refreshTrailAppearance();
         renderSettings();
       })
   );

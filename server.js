@@ -18,6 +18,7 @@ function currentBundler() {
   return bundler;
 }
 const { sendJson, stamp } = require("./server/http.js");
+const createIdleTracker = require("./server/lifecycle.js");
 const { openUrl, systemProxy } = require("./server/platform.js");
 const { hideFromTaskbar } = require("./server/taskbar.js");
 // 出网跟代理走：环境变量里设了就用它，没设再看系统代理；只交给 Node 的 fetch 与 http 全局代理，不写进 process.env——
@@ -77,11 +78,12 @@ function securityHeaders(req, res) {
   res.setHeader("Referrer-Policy", "no-referrer");
   // 主页面另许连本机的 ws：看台直连模型所用浏览器的调试口（见 server/stage.js）。
   // preview.html 只允许被本站（主页面）嵌入，且只有它需要执行 blob: 脚本；否则任意网站都能把它 iframe 进去并注入脚本读取 localStorage
+  // frame-src 另放本机任意端口：工作区、卷宗与正文链接里的本机网页由各自那一份预览来源（见 server/work/preview.js）出，端口当场取的
   res.setHeader(
     "Content-Security-Policy",
     isPreview
       ? "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
-      : `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:*; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
+      : `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:*; frame-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
   );
 }
 // 能调桥接的页面：本机来源。别的网站连模型转发、列模型也不许借道——那等于让任意网页经桥接往局域网里发请求。
@@ -139,7 +141,11 @@ function bridgeStale() {
 function handleBootstrap(req, res) {
   sendJson(res, 200, {
     version: APP_VERSION,
+    // 更新执行器据此认得「这一轮真正启动的桥接」：启动器（open / 言.exe）未必就是它
+    pid: process.pid,
+    startedAt: STARTED_AT,
     stale: bridgeStale(),
+    bundle: createHash("sha1").update(currentBundler().scriptStamp()).digest("base64url").slice(0, 12),
     // store：存储根的位置，fresh 是这个根还没立起来（页面据此把旧数据迁进来）
     store: STORE.describe(),
     work: {
@@ -156,17 +162,32 @@ function handleBootstrap(req, res) {
 // 存储根（默认 ~/.yan）：对话正作答、后台指令在跑、环境正准备或清空时不换
 // （这些模块要用 STORE 的路径才能建，等换位置那一下再问它们）
 const STORE = require("./server/store.js")({
+  acquire: require("./server/root-lock.js"),
   working: () => CHATS.working(),
   background: () => WORK.backgroundRunning(),
   environment: () => ENV.busy(),
-  beforeMove: () => USAGE.flush(),
+  beforeMove: () => {
+    if (SKILLS.busy()) throw Error("有技能作业还在跑，等它结束再换");
+    if (CHECKPOINTS.busy()) throw Error("有检查点作业还在跑，等它结束再换");
+    USAGE.flush();
+    // 游目这类 MCP 服务的 cwd、浏览器配置目录、下载目录都在准备那一刻按旧根拼死，连接复用也不看根。
+    // 拷贝前先收掉：进程放开 profile，下一次取工具清单按新根重新 prepare；否则浏览器照旧写旧根，
+    // 用户照提示删掉旧处后，登录态与下载随之丢掉
+    MCP.closeAll();
+  },
   onMove: () => {
+    MODEL.resetAccountScope();
     ENV.resetJob();
     TIMERS.sync();
   }
 });
 // Windows 接存储根里的 环境/；macOS 接探到的系统工具目录。两路都给指令与本机 MCP 进程用
-const ENV = require("./server/env/index.js")({ envHome: () => STORE.paths().env, route: STORE.scopedRoute });
+const ENV = require("./server/env/index.js")({
+  envHome: () => STORE.paths().env,
+  route: STORE.scopedRoute,
+  // 后台指令同样咬住环境里的程序；本机 MCP（含游目）不在这里拦——它是常用路径，且换环境时由桥接自己断开重连。
+  inUse: () => WORK.shellRunning() || WORK.backgroundRunning() || VIDEO.busy()
+});
 // 视频换壳：浏览器认不得的封装（如扩展名写作 mp4 的 MPEG-TS），预览时借环境入口或 macOS 探到的 ffmpeg 换进 MP4（见 server/video.js）
 const VIDEO = require("./server/video.js")({
   cacheHome: () => path.join(STORE.paths().env, "cache", "视频"),
@@ -177,18 +198,23 @@ const WORK = require("./server/work/index.js")({
   workHome: () => STORE.paths().work,
   storeRoot: () => STORE.paths().root,
   toolEnv: ENV.apply,
-  playable: VIDEO.playable
+  playable: VIDEO.playable,
+  bridgePort: PORT,
+  scratchBusy: () => CHATS.working() > 0 || WORK.backgroundRunning(),
+  // 名册写护栏按真本查档位：BOTS 在下面才装配，请求时才取，不在此刻求值
+  roster: () => BOTS.load()
 });
 // 技能：照 Claude Code 的 SKILL.md 写法，只认存储根/技能一处（见 server/skills.js）；随言带来的几份在 skills/，头一回列技能时拷进去
 // （YAN_BUILTIN_SKILLS 给空串即不带，测试桥接用）
 const SKILLS = require("./server/skills.js")({
   skillsHome: () => STORE.paths().skills,
-  bundled: process.env.YAN_BUILTIN_SKILLS ?? path.join(ROOT, "skills")
+  bundled: process.env.YAN_BUILTIN_SKILLS ?? path.join(ROOT, "skills"),
+  route: STORE.scopedRoute
 });
 const CHATS = require("./server/chats.js")({
   chatsHome: () => STORE.paths().chats,
   // 对话接口的 root 原指对话目录；页面另报存储根，旧脚本仍可显式指定目录。
-  route: (handle, describe) => STORE.scopedRoute(handle, describe, "storeRoot"),
+  route: (handle, describe, limit) => STORE.scopedRoute(handle, describe, { rootKey: "storeRoot", limit }),
   // 对话删了，它各答的检查点跟着删（见下）
   onDelete: id => CHECKPOINTS.dropConversation(id)
 });
@@ -196,15 +222,49 @@ const CHATS = require("./server/chats.js")({
 const CHECKPOINTS = require("./server/checkpoints.js")({
   home: () => path.join(STORE.paths().root, "检查点"),
   deleted: id => CHATS.deleted(id),
-  skip: () => [STORE.paths().root]
+  skip: () => [STORE.paths().root],
+  route: (handle, describe) => STORE.scopedRoute(handle, describe, { rootKey: "storeRoot" })
 });
 // 候 · 等时刻：模型约好的时刻由桥接记着，到点落进 存储根/候/ 再交给页面（见 server/timers.js）
 const TIMERS = require("./server/timers.js")({
   home: () => path.join(STORE.paths().root, "候"),
   known: CHATS.exists,
-  route: STORE.scopedRoute
+  // 名册位的约照 botId 路由：发射这一刻现读名册真本，换段后自动跟到新段（BOTS 在下行装配，闭包到点才叫）
+  resolveBot: botId => {
+    try {
+      return String(
+        BOTS.load().bots.find(item => item && item.id === botId && item.status === "active")?.activeConversationId || ""
+      );
+    } catch {
+      return "";
+    }
+  },
+  route: STORE.scopedRoute,
+  start: false
 });
-const FILES = require("./server/files.js")({ filesHome: () => STORE.paths().files, playable: VIDEO.playable, route: STORE.scopedRoute });
+const FILES = require("./server/files.js")({
+  filesHome: () => STORE.paths().files,
+  playable: VIDEO.playable,
+  route: STORE.scopedRoute,
+  referenced: () => new Set([...CHATS.attachmentRefs(), ...STORE.draftAttachmentRefs()])
+});
+// Bot 名册：存储根里的 bots.json 与每只 Bot 的独立记忆（见 server/bots.js）
+const BOTS = require("./server/bots.js")({ home: () => STORE.paths().root, route: STORE.scopedRoute });
+// 磁盘信箱：跨 Bot 指令的持久队列，落在 存储根/mail-queue/（见 server/mail.js）
+// 信箱投递也按 botId 现解析收件会话（与候同尺）：寄件页的名册镜像陈旧时，信仍落到名册当前指的段
+const MAIL = require("./server/mail.js")({
+  home: () => path.join(STORE.paths().root, "mail-queue"),
+  route: STORE.scopedRoute,
+  resolveBot: botId => {
+    try {
+      return String(
+        BOTS.load().bots.find(item => item && item.id === botId && item.status === "active")?.activeConversationId || ""
+      );
+    } catch {
+      return "";
+    }
+  }
+});
 const STAGE_LIB = require("./server/stage.js");
 // 检索与翻网页用的无头浏览器（直接请求被拦、网页要跑脚本时才起，见 server/headless.js）：配置目录只是 Cookie 与缓存，不算用户的东西，
 // 放系统临时目录、不进存储根（也不进 环境/：清空环境时它若开着，删到一半就卡住）；按端口各一份，测试的桥接不与常开的那个共用
@@ -213,41 +273,52 @@ require("./server/headless.js").configure({ home: () => path.join(os.tmpdir(), `
 const MCP = require("./server/mcp/index.js")({
   version: APP_VERSION,
   toolEnv: ENV.apply,
+  // 已落盘的设置是共享服务池的正本。旧页提交的工具清单不得替换它。
+  configured: () => {
+    const file = STORE.paths().config;
+    if (!fs.existsSync(file)) return {};
+    const settings = require("./server/http.js").parseJsonText(fs.readFileSync(file, "utf8")).settings || {};
+    const servers = Object.fromEntries(Object.entries(settings.mcpServers || {}).filter(([, config]) => config && !config.disabled));
+    if (settings.stage?.enabled) servers["游目"] = { stage: { browser: settings.stage.browser || "msedge" } };
+    return servers;
+  },
   // 游目自己的浏览器拼成整条；起 Playwright 的 MCP 时补齐游目要的接法（调试口、放行来源、窗口挪到屏幕外，并不占任务栏），见 server/stage.js
-  prepare: config => STAGE_LIB.prepareMcp(config, { root: STORE.paths().root, bridgePort: PORT, offscreen: hideFromTaskbar })
+  prepare: config => STAGE_LIB.prepareMcp(config, { root: STORE.paths().root, bridgePort: PORT, offscreen: hideFromTaskbar }),
+  // 名册 browserPolicy 的桥接侧执行闸按真本查归属（请求时才取，与执事的写护栏同一个懒法）
+  roster: () => BOTS.load()
 });
 // 看台：替页面问出模型所用浏览器的调试地址，其余页面直连（见 server/stage.js）
 const STAGE = STAGE_LIB({ root: () => STORE.paths().root });
 // 总线：长请求的响应从页面的一条事件流回去，不再一个请求占一条浏览器连接（见 server/bus.js）
-// --exit-with-page（言.exe 这样起）：桥接没有窗口可关，最后一页关掉、过了刷新与重开浏览器的工夫还没人连回来，就自己退出。
-// 后台指令还在跑的等它跑完：页面关着时它照跑，页面再开便报到；约好的时刻记在磁盘上，桥接再起时补叫，不必守着
-let leaving = null;
-const BUS = require("./server/bus.js")({
-  dispatch,
-  onPages: count => {
-    if (!process.argv.includes("--exit-with-page")) return;
-    clearInterval(leaving);
-    if (!count)
-      leaving = setInterval(() => {
-        if (WORK.backgroundRunning()) return;
-        console.log(`${stamp()} 页面都已关闭，桥接退出`);
-        process.exit(0);
-      }, 30000);
+const BUS = require("./server/bus.js")({ dispatch });
+// 模型转发：测试连接、列模型、对话；各家接口的差异都在 server/model/ 的登记表里（ChatGPT 订阅的登录凭证随存储根）
+const MODEL = require("./server/model/index.js")({ home: () => STORE.paths().root, route: STORE.scopedRoute });
+// 用量簿：按日记各类花了多少，给设置里的用量卡看（见 server/usage.js）
+const USAGE = require("./server/usage.js")({ file: () => path.join(STORE.paths().root, "用量.json"), route: STORE.scopedRoute });
+// 更新：只查正式 Release、下载便携包；安装交给一份临时 Node 起的执行器（见 server/update.js 与 server/update-runner.js）
+const UPDATE = require("./server/update.js").routes({
+  version: APP_VERSION,
+  port: PORT,
+  storeRoot: () => STORE.paths().root,
+  busy: () => {
+    if (CHATS.working()) return "有对话正在作答，等答完再更新";
+    if (WORK.backgroundRunning()) return "有后台指令在跑，等它结束再更新";
+    if (ENV.busy()) return "环境正在准备或清空，等它结束再更新";
+    if (SKILLS.busy()) return "有技能作业还在跑，等它结束再更新";
+    if (CHECKPOINTS.busy()) return "有检查点作业还在跑，等它结束再更新";
+    return "";
   }
 });
-// 模型转发：测试连接、列模型、对话；各家接口的差异都在 server/model/ 的登记表里（ChatGPT 订阅的登录凭证随存储根）
-const MODEL = require("./server/model/index.js")({ home: () => STORE.paths().root });
-// 用量簿：按日记各类花了多少，给设置里的用量卡看（见 server/usage.js）
-const USAGE = require("./server/usage.js")({ file: () => path.join(STORE.paths().root, "用量.json") });
 
-// 接口表：「方法 路径」→ 处理函数。受信的那一半能碰本机磁盘与本机服务（执事、卷宗、对话目录、存储、附件、模型转发，
-// 以及能打本机与内网的翻网页、http_request），只受理本站页面与本机脚本；另一半只有引导、总线与只取公网内容的检索。
+// 接口表：「方法 路径」→ 处理函数。OPEN_ROUTES 是不必按方法、参数细判的那一半（引导、总线、只取公网内容的检索、更新检查），
+// TRUSTED_ROUTES 那一半能碰本机磁盘与本机服务（执事、卷宗、对话目录、存储、附件、模型转发，以及能打本机与内网的翻网页、http_request）。
+// 两半的来源门禁一样，见 dispatch：只认本站页面（桥接此刻的端口）与本机脚本，别的本机端口开的页面一律不认。
 // 总线转交的请求仍由分发器照原门禁处理
 const OPEN_ROUTES = {
     "GET /api/bootstrap": handleBootstrap,
-    ...WEB.openRoutes,
     ...SEARCH.openRoutes,
-    ...BUS.routes
+    ...BUS.routes,
+    ...UPDATE.openRoutes
   },
   TRUSTED_ROUTES = {
     ...WEB.routes,
@@ -257,15 +328,17 @@ const OPEN_ROUTES = {
     ...TIMERS.routes,
     ...CHECKPOINTS.routes,
     ...STORE.routes,
+    ...BOTS.routes,
+    ...MAIL.routes,
     ...FILES.routes,
     ...MCP.routes,
     ...ENV.routes,
     ...STAGE.routes,
     ...MODEL.routes,
-    ...USAGE.routes
+    ...USAGE.routes,
+    ...UPDATE.routes
   };
 const ROUTES = new Map(Object.entries({ ...OPEN_ROUTES, ...TRUSTED_ROUTES }));
-const TRUSTED_PATHS = new Set(Object.keys(TRUSTED_ROUTES).map(key => key.split(" ")[1]));
 
 const NOT_FOUND_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>此页不存在 · 言</title><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fbfaf6;color:#292724;font-family:"Noto Serif SC","Songti SC","STSong",serif}@media(prefers-color-scheme:dark){body{background:#1e1c19;color:#e6e1d6}}main{text-align:center;letter-spacing:.06em}.seal{display:inline-grid;place-items:center;width:34px;height:34px;border:1px solid #9b5540;color:#9b5540;font-size:18px;transform:rotate(-3deg)}h1{margin:18px 0 8px;font-weight:500;font-size:24px}p{margin:0 0 22px;opacity:.6;font-size:13px}a{color:#9b5540;text-decoration:none;font-size:13px;border-bottom:1px solid currentColor}</style></head><body><main><span class="seal">空</span><h1>此页不存在</h1><p>所寻之处并无一字</p><a href="/">回到案前</a></main></body></html>`;
 // 页面脚本与样式由多段源文件拼成：按请求即时拼接（ETag 取各段的大小与修改时间），src/ 改一段、刷新即生效；不落成文件
@@ -273,6 +346,8 @@ const BUNDLES = {
   "/support.js": { build: () => currentBundler().bundleScript(), type: "application/javascript; charset=utf-8" },
   "/app.css": { build: () => currentBundler().bundleStyles(), type: "text/css; charset=utf-8" }
 };
+// ETag 与响应体跟着拼接结果的版本戳走：304 命中时连哈希与 Buffer 都不必重算（拼接本身已按戳缓存，见 server/build.js）
+const BUNDLE_CACHE = new Map();
 // web/ 整片按站点根开放：子目录里的字体、图片与根上那几件一样是公开资源，加一件只需放进去；
 // vendor/ 是随页面分发的纯前端资源，i18n/ 是界面的译文表，都在仓库根下的原位置；提示词随页面脚本拼进 /support.js。
 const PAGE_DIR = path.join(ROOT, "web");
@@ -299,17 +374,24 @@ function serveBundle(req, res, urlPath) {
   if (!entry) return false;
   const bundle = entry.build();
   if (!bundle.files.length) return false;
-  // 版本戳是各段的名字、大小、修改时间连成的一长串：整串取指纹，不能只截开头——后面哪段改了，开头照旧
-  const etag = `W/"${createHash("sha1").update(bundle.stamp).digest("base64url")}-${bundle.text.length.toString(16)}"`;
-  const headers = { "Content-Type": entry.type, "Cache-Control": "no-cache", ETag: etag };
-  if (req.headers["if-none-match"] === etag) {
+  let cached = BUNDLE_CACHE.get(urlPath);
+  if (cached?.stamp !== bundle.stamp) {
+    // 版本戳是各段的名字、大小、修改时间连成的一长串：整串取指纹，不能只截开头——后面哪段改了，开头照旧
+    cached = {
+      stamp: bundle.stamp,
+      etag: `W/"${createHash("sha1").update(bundle.stamp).digest("base64url")}-${bundle.text.length.toString(16)}"`,
+      body: Buffer.from(bundle.text, "utf8")
+    };
+    BUNDLE_CACHE.set(urlPath, cached);
+  }
+  const headers = { "Content-Type": entry.type, "Cache-Control": "no-cache", ETag: cached.etag };
+  if (req.headers["if-none-match"] === cached.etag) {
     res.writeHead(304, headers);
     res.end();
     return true;
   }
-  const body = Buffer.from(bundle.text, "utf8");
-  res.writeHead(200, { ...headers, "Content-Length": body.length });
-  res.end(req.method === "HEAD" ? undefined : body);
+  res.writeHead(200, { ...headers, "Content-Length": cached.body.length });
+  res.end(req.method === "HEAD" ? undefined : cached.body);
   return true;
 }
 function sendNotFound(res) {
@@ -369,10 +451,11 @@ async function dispatch(req, res) {
     const urlPath = new URL(req.url, `http://${HOST}`).pathname;
     if (urlPath.startsWith("/api/") && req.headers[WEB.OUTBOUND_MARK] !== undefined)
       return sendJson(res, 403, { error: "桥接不受理自己转出的请求" });
-    if (urlPath.startsWith("/api/") && req.headers.origin && !allowedOrigin(req.headers.origin))
-      return sendJson(res, 403, { error: "此页面无权调用本机桥接" });
-    if (TRUSTED_PATHS.has(urlPath) && !trustedWorkRequest(req))
-      return sendJson(res, 403, { error: "此页面无权调用本机执事接口，请从桥接地址打开「言」" });
+    // 来源门禁对 /api/ 一视同仁：别的本机端口开的页面同样不认。引导会给出存储根与工作目录，
+    // 检索要占用公网出口与无头浏览器，总线会让页面丢开普通连接——这些都不该由一个不相干的页面来花。
+    if (urlPath.startsWith("/api/") && !trustedWorkRequest(req))
+      return sendJson(res, 403, { error: "此页面无权调用本机桥接，请从桥接地址打开「言」" });
+    // 工作区网页的静态地址不归桥接：每一份预览由自己那个本机来源（随机端口）出（见 server/work/preview.js）
     corsHeaders(req, res);
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -387,7 +470,13 @@ async function dispatch(req, res) {
     else res.end();
   }
 }
-const server = http.createServer(dispatch);
+// 总线只是传输方式：退回普通 HTTP 的页面也要保活，在途请求（包括 SSE）未结束不能退出。
+const idle = createIdleTracker();
+const exitWithPage = process.argv.includes("--exit-with-page");
+const server = http.createServer((req, res) => {
+  if (exitWithPage && trustedHost(req)) idle.track(res);
+  void dispatch(req, res);
+});
 server.on("error", async (/** @type {NodeJS.ErrnoException} */ error) => {
   if (error.code === "EADDRINUSE") {
     const address = `http://${HOST}:${PORT}`;
@@ -399,10 +488,16 @@ server.on("error", async (/** @type {NodeJS.ErrnoException} */ error) => {
     );
     if (running?.work) {
       const version = typeof running.version === "string" ? running.version : "";
-      if (version && version === APP_VERSION) {
+      if (version && version === APP_VERSION && STORE.sameRoot(running.store?.root)) {
         console.log(`言已在运行：${address}`);
         if (OPEN_PAGE) openUrl(address);
         process.exit(0);
+      }
+      if (version && version === APP_VERSION) {
+        console.error(
+          "端口上已有同版言，但存储位置不同或未知。请先退出旧桥接，或选择另一端口。\nSame version, but a different or unknown storage location. Quit the old bridge or choose another port."
+        );
+        process.exit(1);
       }
       console.error(
         `端口 ${PORT} 上已有言的桥接（${version || "版本未知"}），与本次启动的版本（${APP_VERSION || "未知"}）不符。请先退出正在运行的桥接，再重试。\n` +
@@ -427,11 +522,28 @@ process.on("unhandledRejection", error => console.error(`${stamp()} 桥接内部
 // 接住这几个信号走一遍正常退出，exit 里的收尾（见 server/work/shell.js）才会执行
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(signal, () => process.exit(signal === "SIGINT" ? 130 : 0));
 server.listen(PORT, HOST, () => {
+  try {
+    STORE.claimRoot();
+    process.on("exit", STORE.releaseRoot);
+    TIMERS.sync();
+  } catch (error) {
+    console.error(String(error.message || error));
+    process.exit(1);
+  }
   const address = `http://${HOST}:${PORT}`;
   console.log(
     `\n  言 · 本机桥接${APP_VERSION ? `  v${APP_VERSION}` : ""}\n  页面    ${address}\n  存储    ${STORE.paths().root}\n${PROXY ? `  代理    ${PROXY.replace(/\/\/[^@/]*@/, "//")}\n` : ""}`
   );
   console.log("  请保持此窗口开启；关闭后页面刷新、模型转发、联网与执事都会停止。按 Ctrl+C 退出。");
   console.log("  此窗口不会显示 API Key。\n");
+  if (exitWithPage) {
+    idle.touch();
+    setInterval(() => {
+      if (!idle.idle() || WORK.backgroundRunning() || CHATS.working() || ENV.busy() || SKILLS.busy() || CHECKPOINTS.busy()) return;
+      USAGE.flush();
+      console.log(`${stamp()} 页面都已关闭，桥接退出`);
+      process.exit(0);
+    }, 1000).unref();
+  }
   if (OPEN_PAGE) openUrl(address);
 });

@@ -139,7 +139,7 @@ test("配置只在缓存、附件只在 IndexedDB 时分别按浏览器暂存算
   const f = setup(t, { attachments: [file("a1")], remote: deny("/api/store/config/save", "/api/files/put") });
   await f.run();
   assert.match(f.notes.at(-1), /已写入存储目录：1 段对话；已在此浏览器暂存：1 件附件原件、配置/);
-  assert.ok(f.saved.has("attachments:a1"));
+  assert.deepEqual(f.saved.get('attachments:@["test","a1"]'), { ...file("a1"), id: '@["test","a1"]' });
 });
 
 test("配置缓存失败也照实说只留在本页", async t => {
@@ -213,4 +213,19 @@ test("导入附件遇到桥接换根，停止而不跨根写入或回退暂存",
   );
   assert.equal(f.notes.at(-1), "导入期间存储位置已变化，请检查已保存的内容");
   assert.equal(f.saved.size, 0);
+});
+
+test("导出冷行迹期间换根，不生成混入新根的备份", async () => {
+  const f = load([
+    "exportData",
+    `setup: () => {
+      bootstrap.store = { root: "A" };
+      store.conversations = [{ id: "c1", messages: [{ id: "a1", role: "assistant", status: "complete", content: "x", cold: { key: "k1" } }] }];
+      warmTrails = async () => { bootstrap.store = { root: "B" }; return 1; };
+      downloadHref = () => { throw Error("不应下载"); };
+      toast = () => {};
+    }`
+  ]);
+  f.setup();
+  await f.exportData(true);
 });

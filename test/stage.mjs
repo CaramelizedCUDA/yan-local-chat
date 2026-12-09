@@ -3,7 +3,7 @@
 // 模型换页跟过去、网页的提示框画在画面上、前后按历史走、旁注开着时让位且停收画面、收起后入口回来、拖宽窄有界
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { connect, check, sleep, PAGE, TMP, MODEL_DEBUG } from "./lib.mjs";
+import { connect, check, sleep, PAGE, TMP, MODEL_DEBUG, ARCHIVE } from "./lib.mjs";
 const { send, evalJs, waitFor, shot, close } = await connect();
 // 附件里的图：落了盘的原件照同源地址画，只暂存在浏览器里的才编成 data: URL。断言认「画出来了」，不认取图走哪条路
 const drawnImage = `(el => {
@@ -17,7 +17,7 @@ const bail = () => {
   } catch {}
   process.exit(1);
 };
-// 浏览器的配置目录与收藏：配置里一个停用的「浏览器」服务只为带出 --user-data-dir（真的 playwright 这里不起）
+// 浏览器的配置目录与收藏：配置里一个启用的测试服务只为带出 --user-data-dir（不启动真的 playwright）
 const PROFILE = `${TMP}/stage-profile`;
 const markPage = "data:text/html;charset=utf-8," + encodeURIComponent("<title>收藏页</title>");
 mkdirSync(`${PROFILE}/Default`, { recursive: true });
@@ -35,7 +35,7 @@ const CONFIG = `${TMP}/stage.json`;
 const writeConfig = port =>
   writeFileSync(CONFIG, JSON.stringify({ browser: { launchOptions: { args: [`--remote-debugging-port=${port}`] } } }));
 writeConfig(1);
-const mcpServers = { 浏览器: { command: "node", args: ["cli.js", "--config", CONFIG, "--user-data-dir", PROFILE], disabled: true } };
+const mcpServers = { 浏览器: { command: "node", args: ["-e", "process.exit(0)", "--", "--config", CONFIG, "--user-data-dir", PROFILE] } };
 await send("Page.navigate", { url: PAGE + "preview.html" });
 await sleep(600);
 await evalJs(
@@ -80,12 +80,17 @@ for (const { targetId: id, type } of (await browserSend("Target.getTargets")).ta
   if (type === "page" && id !== targetId) await browserSend("Target.closeTarget", { targetId: id });
 await sleep(800);
 
-check("no pin before the browser is found", await evalJs(`document.querySelector("#stagePin").classList.contains("hidden")`));
+await waitFor(`!document.querySelector("#stagePin").classList.contains("hidden")`);
+check(
+  "workspace entry is available before the browser is found",
+  await evalJs(`!document.querySelector("#stagePin").classList.contains("hidden")`)
+);
 writeConfig(new URL(MODEL_DEBUG).port);
 await evalJs(`__yanStage.locate().then(() => true)`);
 await waitFor(`!document.querySelector("#stagePin").classList.contains("hidden")`, 8000);
 check("pin appears once the browser is found", true);
-check("tabs mirror the browser", await evalJs(`[...__yanStage.state.tabs.values()].some(t => t.title === "看台测试")`));
+await waitFor(`__yanStage.state.tabs.get(${JSON.stringify(targetId)})?.title === "看台测试"`, 8000);
+check("tabs mirror the browser", await evalJs(`__yanStage.state.tabs.get(${JSON.stringify(targetId)})?.title === "看台测试"`));
 
 // 点入口开看台
 await evalJs(`document.querySelector("#stagePin").click(); true`);
@@ -845,16 +850,44 @@ check(
   await evalJs(`__yanStage.state.session !== "" && document.querySelector("#stagePin").classList.contains("hidden")`)
 );
 
-// ＋：新开一页，看台跟过去，地址栏等着输网址。
+// ＋：新开一页，看台跟过去；那一页是游目自己画的，光标落在它的搜索线上，像地址栏一样等着输入。
 // 这段放在最后：它要在同一窗口里切换标签，切完不再让后续检查依赖看台的会话
 const before = await evalJs(`__yanStage.state.tabs.size`);
 await evalJs(`document.querySelector("#stageNewTab").click(); true`);
 await waitFor(`__yanStage.state.tabs.size === ${before + 1}`, 5000).catch(() => {});
 const fresh = await evalJs(`__yanStage.state.current`);
+const freshPage = () =>
+  evalJs(
+    `JSON.stringify({ open: !document.querySelector("#stageNewPage").classList.contains("hidden"), size: [document.querySelector("#stageNewArt").clientWidth, document.querySelector("#stageNewArt").clientHeight], focused: document.activeElement === document.querySelector("#stageNewQuery"), url: __yanStage.state.tabs.get(${JSON.stringify(fresh)})?.url })`
+  );
 check(
   "＋ opens a new tab and the stage follows it",
   (await evalJs(`__yanStage.state.tabs.size === ${before + 1} && __yanStage.state.current !== ${JSON.stringify(targetId)}`)) &&
-    (await evalJs(`document.activeElement === document.querySelector("#stageUrl")`))
+    (await evalJs(`!document.querySelector("#stageNewPage").classList.contains("hidden")`)),
+  await freshPage()
+);
+// 真标签仍是空白页，画的这张只在宿主里
+check(
+  "the new page is drawn by the stage, and the cursor waits in it",
+  (await evalJs(`__yanStage.state.tabs.get(${JSON.stringify(fresh)})?.url === "about:blank"`)) &&
+    (await evalJs(`document.activeElement === document.querySelector("#stageNewQuery")`)),
+  await freshPage()
+);
+// 在那一页上输一个网址回车：就在这一页开走，画收起
+await evalJs(
+  `(() => { const input = document.querySelector("#stageNewQuery"); input.value = "127.0.0.1:8799/preview.html"; document.querySelector("#stageNewSearch").requestSubmit(); return true; })()`
+);
+const arrived = await waitFor(
+  `(t => t && t.url === "http://127.0.0.1:8799/preview.html")(__yanStage.state.tabs.get(${JSON.stringify(fresh)}))`,
+  10000
+).then(
+  () => true,
+  () => false
+);
+check(
+  "a word typed in the new page opens right there",
+  arrived && (await evalJs(`document.querySelector("#stageNewPage").classList.contains("hidden")`)),
+  await freshPage()
 );
 // 前提：模型页与 fresh 同窗。跨窗口时浏览器对「前台」的排序在无头 macOS 上不可靠，断言也就无从谈起
 const windowOf = async id => (await browserSend("Browser.getWindowForTarget", { targetId: id })).windowId;
@@ -989,6 +1022,127 @@ check(
 );
 await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
 check("screencast stops when closed", await evalJs(`__yanStage.state.session === ""`));
+// 工作区与浏览器各占一面，切换不改网页；点件进全屏预览，显式从地址栏开 md 仍可览 / 源。
+await evalJs(`document.querySelector("#stagePin").click(); true`);
+const workDir = `${ARCHIVE}/工作区-舞台`;
+mkdirSync(workDir, { recursive: true });
+writeFileSync(`${workDir}/笔记.md`, "# 笔记\n\n这一层只在工作区里看。\n");
+const browserChrome = await evalJs(
+  `(() => { const head = document.querySelector(".stage-head"), wide = document.querySelector("#stageWide"), close = document.querySelector("#stageClose"); return { height: head.offsetHeight, wide: wide.offsetLeft, close: close.offsetLeft, row: document.querySelector("#stageNav").offsetHeight }; })()`
+);
+await evalJs(`document.querySelector("#stageWorkBtn").click(); true`);
+const workFolder = `document.querySelector('[data-work-dir="${workDir}"]')`;
+await waitFor(`!!${workFolder}`);
+await evalJs(`${workFolder}.click(); true`);
+await waitFor(`[...document.querySelectorAll("#workStrips .work-row strong")].some(el => el.textContent === "笔记.md")`, 8000).catch(
+  () => {}
+);
+check(
+  "the workspace lists the bound folder",
+  await evalJs(`[...document.querySelectorAll("#workStrips .work-row strong")].some(el => el.textContent === "笔记.md")`)
+);
+check(
+  "the workspace path names the folder",
+  await evalJs(`document.querySelector('#workStrips [data-work-dir$="/工作区-舞台"]')?.getAttribute("aria-expanded") === "true"`)
+);
+await waitFor(`!__yanStage.state.session`);
+check(
+  "workspace fills the stage and browser streaming stops while tabs remain",
+  await evalJs(
+    `(() => { const w = document.querySelector("#stageWork"), b = document.querySelector(".stage-body"); return document.querySelector("#stageBrowser").classList.contains("hidden") && Math.abs(w.getBoundingClientRect().width - b.getBoundingClientRect().width) < 1 && !!document.querySelector("[data-stage-tab]") && !document.querySelector('[data-stage-tab][aria-selected="true"]'); })()`
+  )
+);
+check(
+  "workspace shares the browser chrome and omits an empty file tab bar",
+  await evalJs(
+    `(() => { const head = document.querySelector(".stage-head"), wide = document.querySelector("#stageWide"), close = document.querySelector("#stageClose"), bar = document.querySelector(".work-bar"), tabs = document.querySelector(".work-tabbar"), browser = ${JSON.stringify(browserChrome)}; return head.offsetHeight === browser.height && wide.offsetLeft === browser.wide && close.offsetLeft === browser.close && bar.offsetHeight === browser.row && parseFloat(getComputedStyle(head).borderBottomWidth) === 1 && getComputedStyle(tabs).display === "none"; })()`
+  )
+);
+const savedTab = await evalJs(`__yanStage.state.current`);
+const savedUrl = await evalJs(`__yanStage.state.tabs.get(__yanStage.state.current)?.url || ""`);
+await evalJs(`document.querySelector('[data-stage-tab="' + __yanStage.state.current + '"]').click(); true`);
+await waitFor(`!!__yanStage.state.session`);
+check(
+  "clicking even the current browser tab switches to its unchanged page",
+  await evalJs(
+    `document.querySelector("#stageWork").classList.contains("hidden") && !document.querySelector("#stageBrowser").classList.contains("hidden") && __yanStage.state.current === ${JSON.stringify(savedTab)} && __yanStage.state.tabs.get(__yanStage.state.current)?.url === ${JSON.stringify(savedUrl)}`
+  )
+);
+await evalJs(`document.querySelector("#stageWorkBtn").click(); true`);
+await waitFor(
+  `!__yanStage.state.session && document.querySelector('#workStrips [data-work-dir$="/工作区-舞台"]')?.getAttribute("aria-expanded") === "true"`
+);
+const beforeWorkFile = await evalJs(`__yanStage.state.tabs.get(__yanStage.state.current)?.url || ""`);
+// 等文件出现并在同一次求值中打开：目录异步重画不会让点击落在已移除的行上。
+await waitFor(
+  `(() => { const row = document.querySelector('#workStrips [data-work-file$="/笔记.md"]'); if (!row) return false; row.click(); return true; })()`
+);
+await waitFor(`document.querySelector("#fileViewerStage h1")?.textContent === "笔记"`);
+check(
+  "opening a file restores the tab bar aligned with the explorer path",
+  await evalJs(
+    `(() => { const bar = document.querySelector(".work-bar").getBoundingClientRect(), tabs = document.querySelector(".work-tabbar").getBoundingClientRect(); return tabs.height > 0 && Math.abs(bar.top - tabs.top) < 1 && Math.abs(bar.bottom - tabs.bottom) < 1; })()`
+  )
+);
+check(
+  "workspace file opens in the stage panel, not over the page",
+  await evalJs(
+    `(() => { const v = document.querySelector("#fileViewer"), p = document.querySelector("#workContent"), r = v.getBoundingClientRect(), q = p.getBoundingClientRect(); return !v.classList.contains("hidden") && v.classList.contains("in-stage") && Math.abs(r.width - q.width) <= 2 && Math.abs(r.height - q.height) < 1 && r.left >= q.left - 1 && r.top >= q.top - 1 && r.width < innerWidth && __yanStage.state.tabs.get(__yanStage.state.current)?.url === ${JSON.stringify(beforeWorkFile)}; })()`
+  )
+);
+await evalJs(`document.querySelector("#fileViewerClose").click(); true`);
+await waitFor(
+  `document.querySelector("#fileViewer").classList.contains("hidden") && !document.querySelector("#fileViewer").classList.contains("in-stage")`
+);
+check(
+  "closing the preview returns to the same folder",
+  await evalJs(`document.querySelector('#workStrips [data-work-dir$="/工作区-舞台"]')?.getAttribute("aria-expanded") === "true"`)
+);
+// 切回浏览器后，地址栏仍可显式打开本机文档，保留浏览器独有的览 / 源。
+await evalJs(`document.querySelector("#stageWorkBtn").click(); true`);
+await waitFor(`!!__yanStage.state.session`);
+await evalJs(
+  `(() => { document.querySelector("#stageAddr").click(); const input = document.querySelector("#stageUrl"); input.value = ${JSON.stringify(`${workDir}/笔记.md`)}; input.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true})); return true; })()`
+);
+await waitFor(`(__yanStage.state.tabs.get(__yanStage.state.current)?.url || "").includes("view-")`, 25000).catch(() => {});
+const workDocUrl = await evalJs(`__yanStage.state.tabs.get(__yanStage.state.current)?.url || ""`);
+check("explicit address navigation opens the laid-out md in the browser", workDocUrl.includes("view-"), workDocUrl);
+check(
+  "explicit browser navigation leaves the workspace hidden",
+  await evalJs(`document.querySelector("#stageWork").classList.contains("hidden")`)
+);
+check(
+  "the address row writes the original, not the laid-out page",
+  await evalJs(`document.querySelector("#stageAddr").textContent.includes("笔记.md")`)
+);
+check(
+  "preview / source hangs left of the bookmark, preview on",
+  await evalJs(
+    `!document.querySelector("#stageDocMode").classList.contains("hidden") && document.querySelector('#stageDocMode [data-stage-doc="preview"]').getAttribute("aria-pressed") === "true" && !document.querySelector("#stageMarks").classList.contains("hidden")`
+  )
+);
+await evalJs(`document.querySelector('#stageDocMode [data-stage-doc="source"]').click(); true`);
+await waitFor(`decodeURIComponent(__yanStage.state.tabs.get(__yanStage.state.current)?.url || "").endsWith("笔记.md")`, 20000).catch(
+  () => {}
+);
+check(
+  "source flips to the original file, not to another laid-out page",
+  await evalJs(`decodeURIComponent(__yanStage.state.tabs.get(__yanStage.state.current)?.url || "").endsWith("笔记.md")`),
+  await evalJs(`__yanStage.state.tabs.get(__yanStage.state.current)?.url`)
+);
+check(
+  "the pair says source is on",
+  await evalJs(`document.querySelector('#stageDocMode [data-stage-doc="source"]').getAttribute("aria-pressed") === "true"`)
+);
+writeFileSync(`${workDir}/笔记.md`, "# 改过的笔记\n");
+await evalJs(`document.querySelector('#stageDocMode [data-stage-doc="preview"]').click(); true`);
+await waitFor(`(__yanStage.state.tabs.get(__yanStage.state.current)?.url || "").includes("view-")`, 20000).catch(() => {});
+check(
+  "preview regenerates the laid-out page after an external edit",
+  await evalJs(
+    `(__yanStage.state.tabs.get(__yanStage.state.current)?.url || "").includes("view-") && __yanStage.state.tabs.get(__yanStage.state.current)?.url !== ${JSON.stringify(workDocUrl)}`
+  )
+);
 await browserSend("Target.closeTarget", { targetId });
 await waitFor(`!__yanStage.state.tabs.has(${JSON.stringify(targetId)})`);
 check("closed page leaves the tabs", true);

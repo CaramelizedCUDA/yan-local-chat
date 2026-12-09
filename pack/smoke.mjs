@@ -83,7 +83,7 @@ const fail = text => {
   process.exit(1);
 };
 
-// 向系统要一个当下空闲的端口再让它走：和 8787 上的言、和测试用的几个口都不撞
+// 向系统要一个当下空闲的端口再让它走：和 18787 上的言、和测试用的几个口都不撞
 const freePort = () =>
   new Promise((resolve, reject) => {
     const server = net.createServer();

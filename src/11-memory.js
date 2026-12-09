@@ -4,8 +4,7 @@
 // 关于用户的话，按类各成一份全文（偏好、言的开发……），跨对话都带着。一类一份而非一条一事：一条条记时，模型多半另起一条、
 // 不去改旧的，越记越碎、越重复；一类一份，要记就得把那一类整份写过，旧的自然并进去。存的仍是 items（一类一项：id、类名、全文），
 // 同名的两项读入时并成一项（见 normalizeMemory）。
-// 整份放进系统提示：每一问现取，同一答内固定；只有内容变了才影响提示缓存。记多少不设上限，不按时间遗忘、不记出处。
-const MEMORY_UNSORTED = "未分类";
+// 各类仍存全文；有翻记忆工具时按条带标题与开头，每一问现取，同一答内固定。旧无标题正文照样可读。
 /** 设置页「记忆」里选着的那一类；null 或已没了即最近动过的那一类 */
 let memoryCategoryOpen = null;
 /** 设置页右栏正改着这一类的全文 */
@@ -15,6 +14,8 @@ let memoryEditing = false;
  * @param {Conversation} [conversation]
  */
 function memoryOn(conversation) {
+  // 名册位不用用户的记忆：它们的经验记在自己的 memoryRef（recollect），既不污染用户的录，也不被别人的事扰
+  if (conversation && botOf(conversation)) return false;
   const preset = conversation ? presetOf(conversation) : null;
   return store.settings.memoryEnabled !== false && (!preset?.tools || preset.tools.includes("memory"));
 }
@@ -27,14 +28,6 @@ function memoryId() {
     id = "m" + Math.random().toString(36).slice(2, 7);
   } while (store.memory.items.some(item => item.id === id));
   return id;
-}
-function cleanMemoryCategory(value) {
-  return (
-    String(value || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 24) || MEMORY_UNSORTED
-  );
 }
 // 行内空白收拢，换行留着（一类的全文本就分行写）
 function cleanMemoryText(value) {
@@ -100,17 +93,111 @@ function hitsAll(title, messages, terms) {
 function memoryStamp(item) {
   return item ? JSON.stringify([item.id, item.text, item.updatedAt]) : "";
 }
-/** 整份记忆，一类一段；主答同时记下各类版本，写入时核对，旁注与计数不改主答的这份记录。
- * @param {Map<string, string>|null} [seen]
+// 一类里某一条在本答读到的版本：带上类的 id，删后重建即不算本答读过的那一类
+/** @param {MemoryItem} item @param {{ title: string, text: string }} entry */
+function memoryEntryStamp(item, entry) {
+  return JSON.stringify([item.id, entry.title, entry.text]);
+}
+// 按条记「读过哪几条」：条数多的一类可以按标题分几次读完，再整类改写。
+// 包一层对象，与整类的版本（JSON 数组）区分开
+/** @param {MemoryItem} item @param {{ title: string, text: string }[]} entries */
+function memoryEntryToken(item, entries) {
+  return JSON.stringify({ entries: [...new Set(entries.map(entry => memoryEntryStamp(item, entry)))] });
+}
+/**
+ * 本答是否已把这一类读全：整类给过（token 是那一类的版本），或分几次按标题把每一条都读到了。
+ * 条目指纹带着类的 id 与正文，读入之后别处改过任何一条都对不上，照旧交回最新内容重写。
+ * @param {MemoryItem|null} item @param {string|undefined} token 本答记下的已读凭据（见 memoryUpdates）
  */
-function memoryText(seen = null) {
+function memoryReadEnough(item, token) {
+  // 没有这一类、本答也没记过它：就是新起一类，不受此限；记过它就是说这一类被删了
+  if (!item) return !token;
+  if (!token) return false;
+  if (token === memoryStamp(item)) return true;
+  let read;
+  try {
+    read = JSON.parse(token);
+  } catch {
+    return false;
+  }
+  const readEntries = read?.entries;
+  return Array.isArray(readEntries) && memoryEntries(item.text).every(entry => readEntries.includes(memoryEntryStamp(item, entry)));
+}
+/**
+ * 本批读到的并进这一答的已读凭据：整类的版本胜过按条记的，两份按条的取并集。
+ * 分几次按标题翻同一类时，读过的每一条都得留着，否则后一批会把前一批的覆盖掉。
+ * @param {string|undefined} prev @param {string|undefined} next
+ */
+function mergeMemoryToken(prev, next) {
+  if (next === "") return ""; // 交回「此类已删去」：清掉，下一次当新类写
+  if (!prev) return next;
+  if (!next || prev === next) return prev;
+  const parse = value => {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? "whole" : Array.isArray(parsed?.entries) ? parsed.entries : null;
+    } catch {
+      return null;
+    }
+  };
+  const before = parse(prev),
+    after = parse(next);
+  if (before === "whole") return prev; // 整类读过，胜过按条记的
+  if (after === "whole") return next;
+  if (!Array.isArray(before) || !Array.isArray(after)) return next; // 认不出来的旧值以新的为准
+  return JSON.stringify({ entries: [...new Set([...before, ...after])] });
+}
+// 标题只在行首认，兼容原有【标题】、[标题] 及加粗写法；其余文字仍是一类的原件。
+const MEMORY_PREVIEW_CHARS = 96;
+/** @param {string} text */
+function memoryEntries(text) {
+  const headings = [...text.matchAll(/^(?:\*\*)?(?:【([^】\r\n]+)】|\[([^\]\r\n]+)\])(?:\*\*)?[ \t]*/gm)],
+    entries = [];
+  if (!headings.length || headings[0].index > 0) {
+    const body = text.slice(0, headings[0]?.index ?? text.length).trim();
+    if (body) entries.push({ title: "", body, text: body });
+  }
+  for (const [i, heading] of headings.entries()) {
+    const end = headings[i + 1]?.index ?? text.length;
+    entries.push({
+      title: (heading[1] || heading[2]).trim(),
+      body: text.slice(heading.index + heading[0].length, end).trim(),
+      text: text.slice(heading.index, end).trim()
+    });
+  }
+  return entries;
+}
+/** 只校验新写入的模型正文；不迁移、截断或丢弃用户已存的自由文本。 @param {string} text */
+function memoryFormatOk(text) {
+  return !text || memoryEntries(text).every(entry => entry.title && entry.body);
+}
+/** 只有整类确实完整交给模型才登记已读版本。无翻记忆工具时沿用全文。
+ * @param {Map<string, string>|null} [seen]
+ * @param {boolean} [indexed]
+ */
+function memoryText(seen = null, indexed = false) {
   seen?.clear();
-  return memoryCategories()
-    .map(item => {
+  let hasPreview = false;
+  // 提示按类名稳定排列，设置页仍按最近修改排列。
+  const ordered = [...store.memory.items].sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  const sections = ordered.map(item => {
+    const entries = indexed ? memoryEntries(item.text) : [];
+    if (!entries.some(entry => entry.body.length > MEMORY_PREVIEW_CHARS)) {
       seen?.set(item.category, memoryStamp(item));
-      return `「${item.category}」\n${item.text}`;
-    })
-    .join("\n\n");
+      return "「" + item.category + "」\n" + item.text;
+    }
+    hasPreview = true;
+    const preview = entries
+      .map(entry => {
+        const body = entry.body.slice(0, MEMORY_PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+        return (entry.title ? "【" + entry.title + "】" : "（旧格式）") + body + (body.length < entry.body.length ? "…" : "");
+      })
+      .join("\n");
+    return "「" + item.category + "」\n" + preview;
+  });
+  if (hasPreview)
+    sections.unshift("以下记忆中带省略号的只给开头；用 recall 按类或标题翻阅正文，改写一类前先把它读全（条目多的可以分几次）。");
+  return sections.join("\n\n");
 }
 // 设置页开着「记忆」时，记忆变动要立刻反映出来；正在打字的不打断（重画会把输入框连同已打的字一起冲掉）
 function settingsInputFocused() {
@@ -145,7 +232,7 @@ function memorySplitHtml(categories, open) {
       }<span class="memory-day">${escapeHtml(formatDay(open.updatedAt))}</span><span class="memory-spacer"></span><span class="memory-ops"><button type="button" id="editMemory" title="${memoryEditing ? t("完成") : t("修改")}">${brushIcon("edit")}</button><button type="button" id="dropMemoryCat" class="memory-del" title="${t(`删去此类`)}">${brushIcon("strike")}</button></span></div>` +
       `<div class="memory-sheet">${
         memoryEditing
-          ? `<textarea class="memory-text" spellcheck="false" aria-label="${t(`记忆内容`)}">${escapeHtml(open.text)}</textarea>`
+          ? `<textarea class="memory-text" spellcheck="false" placeholder="【…】" aria-label="${t(`记忆内容`)}">${escapeHtml(open.text)}</textarea>`
           : `<div class="memory-body" data-memory-body>${memoryRichText(open.text)}</div>`
       }</div>`
     : `<p class="memory-empty">${t(`尚无记忆`)}</p>`;
@@ -210,6 +297,14 @@ function memoryNameField(target, className, settle) {
   });
   field.addEventListener("blur", () => done(true));
 }
+// 别处删类时，编辑器仍留着原来的草稿。只有人接着改字或改名才恢复它，单纯打开或完成不复活已删的记忆。
+/** @param {MemoryItem} item */
+function attachMemoryEdit(item) {
+  if (store.memory.items.includes(item)) return;
+  const current = memoryOf(item.category);
+  if (current) store.memory.items = store.memory.items.map(entry => (entry === current ? item : entry));
+  else store.memory.items.push(item);
+}
 function bindMemoryEvents() {
   const host = $("#settingsContent"),
     item = memoryCategoryOpen === null ? null : memoryOf(memoryCategoryOpen),
@@ -235,7 +330,10 @@ function bindMemoryEvents() {
       into.text = cleanMemoryText(`${into.text}\n${item.text}`);
       into.updatedAt = now();
       store.memory.items = store.memory.items.filter(entry => entry !== item);
-    } else Object.assign(item, { category: to, updatedAt: now() });
+    } else {
+      attachMemoryEdit(item);
+      Object.assign(item, { category: to, updatedAt: now() });
+    }
     saveStore();
     openMemoryCategory(to);
   });
@@ -246,6 +344,7 @@ function bindMemoryEvents() {
     area.addEventListener("input", () => {
       const text = cleanMemoryText(area.value);
       if (text) {
+        attachMemoryEdit(item);
         item.text = text;
         item.updatedAt = now();
         saveStoreSoon();

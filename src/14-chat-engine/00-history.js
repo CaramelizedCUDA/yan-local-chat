@@ -1,19 +1,20 @@
 // 言 · 对话引擎 · 历史：每一问送给模型的历史怎么装（附件、引文、上一答的行迹、补言）
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
-const HISTORY_TEXT_CHARS = 3000;
+const HISTORY_TEXT_CHARS = 3000; // 与 server/files.js 的历史摘录一致
 // 旧版无摘要的分隔也截断发给模型的历史；页面只折叠确有摘要的前文。
 /** @param {Message[]} messages */
 function lastContextIndex(messages, { withSummary = false } = {}) {
   return messages.findLastIndex(m => m.role === "context" && (!withSummary || !!m.summary));
 }
-function attachmentExcerpt(text, name, label, place = "") {
+function attachmentExcerpt(text, name, label, place = "", textLength = undefined) {
   const value = String(text || ""),
+    length = textLength ?? value.length,
     at = place ? t`；本机原件：${place}` : "";
-  return value.length > HISTORY_TEXT_CHARS
-    ? t`\n\n--- 附件：${name}（${label}${at}，开头）---\n${value.slice(0, HISTORY_TEXT_CHARS)}\n[全文共 ${value.length} 字，此处只留开头 ${HISTORY_TEXT_CHARS} 字；其余要用时以 read_document 读取]`
+  return length > HISTORY_TEXT_CHARS
+    ? t`\n\n--- 附件：${name}（${label}${at}，开头）---\n${value.slice(0, HISTORY_TEXT_CHARS)}\n[全文共 ${length} 字，此处只留开头 ${HISTORY_TEXT_CHARS} 字；其余要用时以 read_document 读取]`
     : t`\n\n--- 附件：${name}（${label}${at}）---\n${value}`;
 }
-/** @param {Message} message */
+/** @param {{ content?: string, quote?: any, [key: string]: any }} message */
 function quotedText(message) {
   // 游目圈点的引文另有一份写给模型的（带网址、各处的位置与字），界面上只显示短的那句
   const quote = message.quote?.model || message.quote?.text;
@@ -53,7 +54,7 @@ function stepsDigest(message, label = t("行迹")) {
       const digest = TOOLS.get(step.name)?.digest;
       if (!digest) return "";
       return digest === true
-        ? `${step.name} ${String(step.title || "").slice(0, 80)} → ${step.status === "skipped" ? t("用户跳过") : step.result || step.status}`
+        ? `${step.name} ${String(step.title || "").slice(0, 80)} → ${step.result || (step.status === "skipped" ? t("用户跳过") : step.status)}`
         : digest(step);
     })
     .filter(Boolean);
@@ -73,14 +74,17 @@ function inlineTextBudget(profile = activeProfile()) {
   const window = Number(profile?.contextWindow) || 0;
   return window ? Math.max(4000, Math.floor(window * 0.15)) : 24000;
 }
+// 这一答给不给翻阅文档的工具：技能的说明过长、没随消息附上时，全靠它读全文。
+// 与 15-tools/41-document.js 的登记同源（预设挑了这一组、没关本机工具），装历史时就得知道，那时还算不出实际工具表
+/** @param {Profile} profile @param {Conversation} conversation */
+function readDocumentOffered(profile, conversation) {
+  return profile?.tools !== false && presetAllows(presetOf(conversation), TOOLS.get("read_document"));
+}
 // 一件文本附件（或文档的提取文本）在这一问里占多少 token：最新一问按预算内联、超预算只剩一行；早先的只带 HISTORY_TEXT_CHARS 字的摘要
 function attachmentTokens(file, latest, budget) {
   const tokens = Number(file.tokens) || Math.ceil(Number(file.size || 0) / 3);
   if (!latest) return Math.min(tokens, HISTORY_TEXT_CHARS);
   return tokens > budget ? 40 : tokens;
-}
-function tooLongToInline(text, budget) {
-  return estimateText(text) > budget;
 }
 // 一答怎么交给模型：正文按途中递进来的话（补言、回报、传话）到达的位置拆开，那句话由它那一步登记的 replay 写成、插回原处——
 // 与作答当时递上的同一个写法（见 deliverSupplements），模型往后读到的先后与字句都与当时一样。下一问装历史、续写、压缩转写、
@@ -129,9 +133,9 @@ function entryText(entry) {
 }
 // 补言进历史：与作答途中递给模型时同一个样子（前缀注明是途中补的）。latest：正递着的这一句，附件整份带上；往后重装历史时只带摘要
 /** @param {Message} user */
-async function supplementForApi(user, budget, { latest = false, steer = false } = {}) {
+async function supplementForApi(user, budget, { latest = false, steer = false, readable = true } = {}) {
   const places = await attachmentPlaces(user.attachments?.length ? [user] : []),
-    entry = await messageForApi(user, latest, budget, latest, places),
+    entry = await messageForApi(user, latest, budget, latest, places, readable),
     prefix = prompt(steer ? "assistant.steer" : "assistant.supplement");
   if (typeof entry.content === "string") entry.content = `${prefix}${entry.content}`;
   else entry.content[0].text = `${prefix}${entry.content[0].text}`;
@@ -144,19 +148,20 @@ async function supplementForApi(user, budget, { latest = false, steer = false } 
 const attachmentPlaceCache = new Map();
 /** @param {{ attachments?: Attachment[] }[]} messages @returns {Promise<Record<string, string>>} id → 本机原件的绝对路径 */
 async function attachmentPlaces(messages) {
-  const root = bootstrap.store?.root || "",
+  const scope = bootstrap.store,
+    root = scope?.root || "",
     ids = [...new Set(messages.flatMap(message => (message.attachments || []).map(file => file?.id).filter(Boolean)))],
     known = id => {
       const entry = attachmentPlaceCache.get(id);
       return entry && entry.root === root ? entry.path : "";
     },
     missing = ids.filter(id => !known(id));
-  if (missing.length)
-    try {
-      // 换根途中发出的这一问作废（storeBridge 会拒），下一问按新根重问，不把旧路径留给模型
-      const data = await storeBridge("/api/files/paths", { ids: missing }, AbortSignal.timeout(8000));
-      for (const id of missing) if (data?.paths?.[id]) attachmentPlaceCache.set(id, { root, path: String(data.paths[id]) });
-    } catch {}
+  if (missing.length) {
+    const data = await storeBridge("/api/files/paths", { ids: missing }, AbortSignal.timeout(8000)).catch(() => null);
+    // storeBridge 验完到调用方续跑之间也能换根；旧结果不入缓存，也不交给模型。
+    if (bootstrap.store !== scope) return {};
+    for (const id of missing) if (data?.paths?.[id]) attachmentPlaceCache.set(id, { root, path: String(data.paths[id]) });
+  }
   /** @type {Record<string, string>} */
   const places = {};
   for (const id of ids) {
@@ -164,6 +169,25 @@ async function attachmentPlaces(messages) {
     if (at) places[id] = at;
   }
   return places;
+}
+// 一件附件的原件在哪：这一趟批量问来的（places）里没有，就单件再问一回——原件可能刚到、或那一趟瞬时失败。
+// 取到的按存储根记进缓存，往后同一件不必再问；取不到的把缘由交回调用方，说明里照实写
+/** @param {Attachment} metadata @param {Record<string, string>} places @returns {Promise<{ path: string, error?: string }>} */
+async function attachmentPlace(metadata, places) {
+  if (places[metadata.id]) return { path: places[metadata.id], error: "" };
+  const scope = bootstrap.store,
+    root = scope?.root || "";
+  let path = "",
+    error = "";
+  try {
+    const local = await storeBridge("/api/files/path", { id: metadata.id }, AbortSignal.timeout(8000));
+    path = String(local?.path || "");
+  } catch (cause) {
+    error = String(cause?.message || cause);
+  }
+  if (bootstrap.store !== scope) return { path: "", error: "存储位置已变化" };
+  if (path) attachmentPlaceCache.set(metadata.id, { root, path });
+  return { path, error };
 }
 // 一件附件写在说明里的后缀：本机原件在哪
 /** @param {Record<string, string>} places @param {{ id?: string }} file */
@@ -179,7 +203,7 @@ function keptImageQuestion(source, current) {
 // 上次压缩以来的往来装成送给接口的历史。每一答的行迹摘要不接在助手自己的话后面——那样模型会把「［行迹］…」学成自己回复的
 // 格式，答末照样写一行出来；而是冠在下一问的开头，当作系统附上的记录。末尾的一答后面没有下一问时（旁注锚在一答上）才退回接在它话后
 // 人把目录退回过（见 80-checkpoint.js）：退回之后的头一问同样冠一句
-async function historyForApi(source, lastUserId, budget = inlineTextBudget()) {
+async function historyForApi(source, lastUserId, budget = inlineTextBudget(), readable = true) {
   const history = [],
     pictured = keptImageQuestion(source, lastUserId),
     rewinds = rewindNotes(source),
@@ -192,7 +216,7 @@ async function historyForApi(source, lastUserId, budget = inlineTextBudget()) {
       trail = settledDigest(m);
       continue;
     }
-    const entry = await messageForApi(m, m.id === lastUserId, budget, m.id === lastUserId || m.id === pictured, places);
+    const entry = await messageForApi(m, m.id === lastUserId, budget, m.id === lastUserId || m.id === pictured, places, readable);
     if (m.role === "user") {
       const head = [trail, ...rewinds.filter(r => r.at > asked && r.at <= m.timestamp).map(r => r.text)].filter(Boolean).join("\n\n");
       asked = m.timestamp || asked;
@@ -206,10 +230,11 @@ async function historyForApi(source, lastUserId, budget = inlineTextBudget()) {
   }
   const last = history.at(-1);
   if (trail && typeof last?.content === "string") last.content = `${last.content}\n\n${trail}`.trim();
+  else if (trail && Array.isArray(last?.content)) last.content.push({ type: "text", text: trail });
   return history;
 }
 /** @param {Message} message @param {boolean} [images] 图片整份送（这一问、或最近带图的那一问，见 keptImageQuestion） */
-async function messageForApi(message, latest, budget = inlineTextBudget(), images = latest, places = {}) {
+async function messageForApi(message, latest, budget = inlineTextBudget(), images = latest, places = {}, readable = true) {
   if (message.role === "assistant") return { role: "assistant", content: message.content };
   if (message.role !== "user" || !message.attachments?.length)
     return { role: message.role, content: message.role === "user" ? quotedText(message) : message.content };
@@ -218,21 +243,34 @@ async function messageForApi(message, latest, budget = inlineTextBudget(), image
   /** @type {Array<Record<string, any>>} */
   const content = [{ type: "text", text: quotedText(message) || t("请查看附件。") }];
   let notes = "";
+  const inline = (text, reserved = 0) => {
+    const cost = estimateText(text);
+    if (cost - reserved > budget) return false;
+    budget = Math.max(0, budget - (cost - reserved));
+    return true;
+  };
+  // 点名的技能先占住内联预算：普通文本附件排在案上前头时，不该把技能的说明挤成一行「过长未附上」。
+  // 只按入库时的字数为它留额度（这时还没取原件），正式内联时按实际长短补扣或退回
+  /** @type {Map<string, number>} 附件 id → 先占的额度 */
+  const reserved = new Map();
+  if (latest)
+    for (const metadata of message.attachments) {
+      if (!metadata.skill) continue;
+      const cost = Number(metadata.tokens) || Math.ceil(Number(metadata.size || 0) / 3),
+        got = Math.min(budget, cost);
+      budget -= got;
+      reserved.set(metadata.id, got);
+    }
   for (const metadata of message.attachments) {
     const place = places[metadata.id] || "";
     // 模型接口通常不收压缩包；原件已经落在本机，给出可用的路径，让本机工具解包。
     // 历史里的包也保留这条索引。先复制到工作目录再解压，来源在目录外时也不必放宽沙箱。
     // 没抽出正文、又大得不该整份送的文件同此：给路径，由模型用工具读
     if (fileKind(metadata.name).name === "archive") {
-      if (place)
-        notes += t`\n\n[压缩包：${metadata.name}；本机原件路径：${place}。用 run_command 将原件复制到工作目录，再解压到独立的临时子目录并读取；不要修改原件。]`;
-      else
-        try {
-          const local = await storeBridge("/api/files/path", { id: metadata.id }, AbortSignal.timeout(8000));
-          notes += t`\n\n[压缩包：${metadata.name}；本机原件路径：${local.path}。用 run_command 将原件复制到工作目录，再解压到独立的临时子目录并读取；不要修改原件。]`;
-        } catch (error) {
-          notes += t`\n\n[压缩包 ${metadata.name} 的本机原件暂不可用：${String(error.message || error)}]`;
-        }
+      const at = place ? { path: place, error: "" } : await attachmentPlace(metadata, places);
+      notes += at.path
+        ? t`\n\n[压缩包：${metadata.name}；本机原件路径：${at.path}。用 run_command 将原件复制到工作目录，再解压到独立的临时子目录并读取；不要修改原件。]`
+        : t`\n\n[压缩包 ${metadata.name} 的本机原件暂不可用：${at.error}]`;
       continue;
     }
     // 早先消息里的图片只留一行占位，用不着原件：不必每问都把它从存储目录整份取回来。
@@ -248,43 +286,53 @@ async function messageForApi(message, latest, budget = inlineTextBudget(), image
       continue;
     }
     if (raw && metadata.size > INLINE_FILE_BYTES) {
-      const why = metadata.extractionError ? t`；本机没抽出正文：${metadata.extractionError}` : "";
-      if (place)
-        notes += t`\n\n[文件：${metadata.name}，${formatFileSize(metadata.size)}，过大未随消息附上；本机原件路径：${place}。需要时用工具读取，不要修改原件${why}]`;
-      else
-        try {
-          const local = await storeBridge("/api/files/path", { id: metadata.id }, AbortSignal.timeout(8000));
-          notes += t`\n\n[文件：${metadata.name}，${formatFileSize(metadata.size)}，过大未随消息附上；本机原件路径：${local.path}。需要时用工具读取，不要修改原件${why}]`;
-        } catch (error) {
-          notes += t`\n\n[文件 ${metadata.name} 的本机原件暂不可用：${String(error.message || error)}${why}]`;
-        }
+      const why = metadata.extractionError ? t`；本机没抽出正文：${metadata.extractionError}` : "",
+        at = place ? { path: place, error: "" } : await attachmentPlace(metadata, places);
+      notes += at.path
+        ? t`\n\n[文件：${metadata.name}，${formatFileSize(metadata.size)}，过大未随消息附上；本机原件路径：${at.path}。需要时用工具读取，不要修改原件${why}]`
+        : t`\n\n[文件 ${metadata.name} 的本机原件暂不可用：${at.error}${why}]`;
       continue;
     }
-    // 图片与要整份送的文件取原件；文本、抽出正文的只取正文
-    const file =
+    // 需要适配的图片保留的是原件，不把原件误送给只认常见格式和尺寸的模型。
+    if (metadata.kind === "image" && metadata.modelImage) {
+      const data = await modelImageData(metadata).catch(() => "");
+      if (data) {
+        if (place) notes += t`\n\n[图片：${metadata.name}；本机原件：${place}]`;
+        content.push({ type: "image_url", image_url: { url: data, detail: "auto" } });
+      } else notes += t`\n\n[图片 ${metadata.name} 未能适配为模型可读的格式${placeSuffix(places, metadata)}]`;
+      continue;
+    }
+    // 图片与要整份送的文件取原件；正文在最新一问取全文，往后只取摘录。
+    const { record: file, textLength } =
       metadata.data !== undefined
-        ? metadata
+        ? { record: metadata }
         : metadata.kind === "image" || raw
-          ? await getAttachment(metadata.id)
-          : await getAttachmentMeta(metadata.id);
+          ? { record: await getAttachment(metadata.id) }
+          : latest
+            ? { record: await getAttachmentMeta(metadata.id) }
+            : await readAttachmentMeta(metadata.id, true);
     if (!file) {
       notes += t`\n\n[附件 ${metadata.name} 的原件已找不到${placeSuffix(places, metadata)}]`;
       continue;
     }
     if (file.kind === "text") {
       notes += latest
-        ? tooLongToInline(file.data, budget)
-          ? t`\n\n[附件 ${file.name}：文本 ${String(file.data).length} 字，过长未随消息附上${placeSuffix(places, metadata)}；需要时用 read_document 按页或关键词读取]`
+        ? !inline(file.data, reserved.get(metadata.id) || 0)
+          ? metadata.skill
+            ? readable === false
+              ? `\n\n[点名用技能「${metadata.skill}」：说明过长，未随消息附上；本答没有翻阅文档的工具，读不到它的内容，只能按这个技能名与它寻常的用法行事。拿不准就照实告诉用户。]`
+              : `\n\n[点名用技能「${metadata.skill}」：说明过长未随消息附上，先用 read_document 翻阅附件 ${file.name}，再照它做。]`
+            : t`\n\n[附件 ${file.name}：文本 ${String(file.data).length} 字，过长未随消息附上${placeSuffix(places, metadata)}；需要时用 read_document 按页或关键词读取]`
           : t`\n\n--- 附件：${file.name}${place ? t`（本机原件：${place}）` : ""} ---\n${file.data}`
-        : attachmentExcerpt(file.data, file.name, t("文本"), place);
+        : attachmentExcerpt(file.data, file.name, t("文本"), place, textLength);
       continue;
     }
     if (file.kind !== "image" && file.extractedText) {
       notes += latest
-        ? tooLongToInline(file.extractedText, budget)
+        ? !inline(file.extractedText, reserved.get(metadata.id) || 0)
           ? t`\n\n[附件 ${file.name}：本机提取文本 ${String(file.extractedText).length} 字，过长未随消息附上${placeSuffix(places, metadata)}；需要时用 read_document 按页或关键词读取]`
           : t`\n\n--- 附件：${file.name}（本机提取${place ? t`；本机原件：${place}` : ""}）---\n${file.extractedText}`
-        : attachmentExcerpt(file.extractedText, file.name, t("本机提取"), place);
+        : attachmentExcerpt(file.extractedText, file.name, t("本机提取"), place, textLength);
       continue;
     }
     if (file.kind === "image" ? !images : !latest) {

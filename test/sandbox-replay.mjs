@@ -6,7 +6,7 @@
 //   node test/sandbox-replay.mjs --diff     再与 HEAD 那版比，列出判定变了的（新拦的多半是误伤，逐条看）
 //   node test/sandbox-replay.mjs --limit 50 多列几条（默认 20）
 //   node test/sandbox-replay.mjs --platform win32  按指定平台判（默认本机；判定与平台有关，别拿 mac 的语料按 win32 过）
-// 只读：不写存储根，不碰 8787；--diff 会在 server/ 下临时放一份 HEAD 的 sandbox.js，跑完即删。
+// 只读：不写存储根，不碰 18787；--diff 会在 server/ 下临时放一份 HEAD 的 sandbox.js，跑完即删。
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";

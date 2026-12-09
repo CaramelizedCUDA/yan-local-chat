@@ -1,23 +1,30 @@
 // 言 · 对话引擎 · 作答：一答从开工到收尾
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
+// 「止」立刻撤下作业，但工具可能还在返回；就这一条消息续写时，须等上一趟写完状态与用量。
+/** @type {WeakMap<Message, Promise<void>>} */
+const replySettlements = new WeakMap();
+/** @param {Conversation} conversation @param {Message} assistant @param {Profile} profile */
+function streamReply(conversation, assistant, profile, options = {}) {
+  const pending = runStreamReply(conversation, assistant, profile, options).finally(() => replySettlements.delete(assistant));
+  replySettlements.set(assistant, pending);
+  return pending;
+}
 /**
  * @param {Conversation} conversation
  * @param {Message} assistant
  * @param {Profile} profile
  */
-async function streamReply(conversation, assistant, profile, { resume = false } = {}) {
+async function runStreamReply(conversation, assistant, profile, { resume = false } = {}) {
   // queue 是这一答的收件口：用户的补言（user）与帮手、后台指令及定时的回报（report）
-  /** @type {{ controller: AbortController, assistantId: string, label: string, profile: Profile, queue: Array<{ user?: Message, step: Step, report?: string }>, round: AbortController|null, reading: boolean, roundStart: number, steerTimer: number, promptTokens: number }} */
+  /** @type {{ controller: AbortController, assistantId: string, label: string, profile: Profile, readDocument: boolean, queue: Array<{ user?: Message, step: Step, report?: string }>, round: AbortController|null, reading: boolean, roundStart: number, steerTimer: number, promptTokens: number }} */
   const job = {
-    controller: new AbortController(),
+    ...createRoundInbox(),
     assistantId: assistant.id,
     label: "",
     profile,
-    queue: [],
-    round: null,
-    reading: false,
-    roundStart: 0,
-    steerTimer: 0,
+    // 先按预设估一个：装历史、递补言都要知道这一答给不给翻阅文档（技能的说明过长时靠它读全文），
+    // 那时还没算实际工具表；下面开工时再按实际工具表校正一次
+    readDocument: readDocumentOffered(profile, conversation),
     // 作答中的上下文计数：每轮先估算，接口报了提示用量再校正（见 30-rounds.js 与 18-outline.js）。
     promptTokens: 0
   };
@@ -67,7 +74,7 @@ async function streamReply(conversation, assistant, profile, { resume = false } 
       );
       lastUserId = source.findLast(m => m.role === "user")?.id;
       const head = summaryMessages(contextIndex >= 0 ? before[contextIndex] : null);
-      head.push(...(await historyForApi(source, lastUserId, budget)));
+      head.push(...(await historyForApi(source, lastUserId, budget, job.readDocument)));
       // 这一问的首段往后各问里一字不差，标作缓存点：下一问时连它在内的整段历史都从缓存读（桥接只给 Claude 留着这个标，别家去掉）。
       // 目录记忆只附在这一问（之前的问不带，免得一份目录记忆背上几十遍），所以接在后面另起一段——冠在开头，这一问每问都变，缓存只接得到上一答之前。
       // 图也一样（见 19-intent/10-store.js）
@@ -97,6 +104,7 @@ async function streamReply(conversation, assistant, profile, { resume = false } 
     releaseQuota = reserveTokens(profile, estimateTokens(history) + (Number(profile.maxTokens) || 8192));
     if (profile.tools !== false) await Promise.all([mcpForTurn(), refreshSkills()]);
     const tools = profile.tools !== false ? toolDefinitions(conversation, { profile }) : null;
+    job.readDocument = !!tools?.some(tool => tool.function.name === "read_document");
     const memory = new Map();
     const overrides = {
       systemPrompt: systemPrompt(conversation, tools, { memory }),
@@ -132,7 +140,6 @@ async function streamReply(conversation, assistant, profile, { resume = false } 
       signal: job.controller.signal,
       overrides,
       tally,
-      roundLimit: toolRoundLimit(),
       inbox: job,
       budget,
       onStatus: label => setJobLabel(conversation, job, label),

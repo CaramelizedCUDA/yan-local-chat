@@ -3,17 +3,18 @@ import assert from "node:assert/strict";
 import { load } from "./harness.mjs";
 
 test("目录拖入期间导航和更换卷宗根：整批目录和文件仍落在原处", async () => {
-  const requests = [];
+  const requests = [],
+    notices = [];
   let root = "original-root",
     release;
   const paused = new Promise(resolve => (release = resolve));
   const f = load([
     "addLibraryEntries",
     "navigate: dir => { libraryDir = dir; }",
-    `setup: (request, getRoot) => {
-      bridge = request; bridgeUpload = (route, head) => request(route, head); archiveDir = getRoot; libraryDir = 'original';
+    `setup: (request, getRoot, notices) => {
+      bridge = request; bridgeUpload = (route, head) => request(route, head); archiveDir = getRoot; libraryDir = 'original'; view = 'library';
       readFile = async file => file.data;
-      refreshArchive = async () => {}; toast = () => {};
+      refreshArchive = async () => {}; toast = message => notices.push(message);
     }`
   ]);
   f.setup(
@@ -22,7 +23,8 @@ test("目录拖入期间导航和更换卷宗根：整批目录和文件仍落�
       if (requests.length === 1) await paused;
       return { path: `${body.dir}/${body.name}` };
     },
-    () => root
+    () => root,
+    notices
   );
   const file = name => ({ name, isFile: true, file: ok => ok({ name, size: 1, data: "data:text/plain;base64,QQ==" }) });
   const folder = name => ({
@@ -43,6 +45,7 @@ test("目录拖入期间导航和更换卷宗根：整批目录和文件仍落�
   root = "new-root";
   release();
   await importing;
+  assert.deepEqual(notices, ["已收入 2 个夹、2 件"]);
   assert.deepEqual(
     requests.map(({ route, root, dir, name }) => ({ route, root, dir, name })),
     [
@@ -52,6 +55,21 @@ test("目录拖入期间导航和更换卷宗根：整批目录和文件仍落�
       { route: "/api/archive/put", root: "original-root", dir: "original/two", name: "child.txt" }
     ]
   );
+});
+
+test("卷宗收入完成时仍在目标目录：不重复报数", async () => {
+  const notices = [];
+  const f = load([
+    "addLibraryFiles",
+    `setup: notices => {
+      view = 'library'; libraryDir = 'target'; archiveDir = () => 'root';
+      bridgeUpload = async () => ({}); refreshArchive = async () => {};
+      toast = message => notices.push(message);
+    }`
+  ]);
+  f.setup(notices);
+  await f.addLibraryFiles([{ name: "a.txt", size: 1 }]);
+  assert.deepEqual(notices, []);
 });
 
 test("Markdown 的图原路取不到：同名的认最近一件，一样近的不猜", () => {
@@ -111,6 +129,63 @@ test("搬走的件：按落脚的次序认，第一个根认不出才看下一�
     { route: "/api/archive/list", body: { root: "E:/工作", scratch: false } },
     { route: "/api/archive/list", body: { root: "E:/卷宗", scratch: false } }
   ]);
+});
+
+test("置案取原件；正文链接沿用点击的同名回退，换对话不换案", async t => {
+  const requests = [];
+  let pending;
+  const released = new Promise(resolve => (pending = resolve));
+  t.mock.method(globalThis, "fetch", async (url, { method = "GET" } = {}) => {
+    const query = new URL(url, "http://localhost").searchParams;
+    const file = query.get("file"),
+      download = query.has("download");
+    requests.push({ method, file, download });
+    if (method === "HEAD") {
+      await released;
+      return new Response(null, { status: 404 });
+    }
+    return new Response(download ? "原件" : "预览替身");
+  });
+  const f = load([
+    "placeLocalFile",
+    "switchTo: id => { currentId = id; }",
+    `setup: placed => {
+      bootstrap = { work: { platform: 'win32' } };
+      view = 'chat'; currentId = 'source';
+      bridge = async () => ({ entries: [{ path: '移到这儿/视频.mp4' }] });
+      ingestFile = async file => ({ name: file.name, bytes: await file.text() });
+      placeAttachment = (key, file) => (placed.push({ key, ...file }), true);
+      toast = () => {};
+    }`
+  ]);
+  const placed = [];
+  f.setup(placed);
+  const placing = f.placeLocalFile({ raw: "旧位置/视频.mp4", name: "视频.mp4", anchor: { dir: "E:/卷宗", scopes: ["E:/卷宗"] } });
+  f.switchTo("different");
+  pending();
+  await placing;
+  assert.deepEqual(requests, [
+    { method: "HEAD", file: "E:/卷宗/旧位置/视频.mp4", download: false },
+    { method: "GET", file: "E:/卷宗/移到这儿/视频.mp4", download: true }
+  ]);
+  assert.deepEqual(placed, [{ key: "source", name: "视频.mp4", bytes: "原件" }]);
+});
+
+test("置案直接读本机文件原件，不取视频预览副本", async t => {
+  t.mock.method(globalThis, "fetch", async url => new Response(url.endsWith("&download=1") ? "原件" : "预览替身"));
+  const f = load([
+    "placeLocalFile",
+    `setup: placed => {
+      currentId = 'different';
+      ingestFile = async file => ({ name: file.name, bytes: await file.text() });
+      placeAttachment = (key, file) => (placed.push({ key, ...file }), true);
+      toast = () => {};
+    }`
+  ]);
+  const placed = [];
+  f.setup(placed);
+  await f.placeLocalFile("E:/工作/视频.mp4", "source");
+  assert.deepEqual(placed, [{ key: "source", name: "视频.mp4", bytes: "原件" }]);
 });
 
 test("Markdown 相对图片先去查询片段，再解码文件名中的保留字符", () => {

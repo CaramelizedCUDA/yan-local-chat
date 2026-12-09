@@ -73,7 +73,7 @@ async function anchorPrints(conversation, keys, signal, cadence = "answer") {
     dirs = [...(groups.get("dir") || [])];
   groups.delete("file");
   groups.delete("dir");
-  await Promise.all([
+  const settled = await Promise.allSettled([
     // 文件与目录一批交给桥接，重叠凭据才能共享同一批内容哈希。
     ...(paths.length || dirs.length
       ? [
@@ -85,6 +85,8 @@ async function anchorPrints(conversation, keys, signal, cadence = "answer") {
       : []),
     ...[...groups].map(async ([kind, values]) => add(kind, await ANCHOR_KINDS.get(kind).read(conversation, [...values], signal)))
   ]);
+  signal?.throwIfAborted();
+  for (const result of settled) if (result.status === "rejected" && result.reason?.name === "AbortError") throw result.reason;
   return prints;
 }
 
@@ -160,7 +162,9 @@ async function readAnchorCommands(conversation, values, signal, timeout, digest)
         signal?.throwIfAborted();
         const command = pending[cursor++];
         try {
-          prints[command] = digest(await bridge("/api/work/run", { ...workScope(conversation), command, timeout }, signal));
+          prints[command] = digest(
+            await bridge("/api/work/run", { ...workScope(conversation), command, readOnly: isReadOnlyCommand(command), timeout }, signal)
+          );
         } catch (error) {
           if (error.name === "AbortError") throw error;
         }

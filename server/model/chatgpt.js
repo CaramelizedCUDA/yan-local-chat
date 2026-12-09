@@ -56,17 +56,23 @@ function hinted(code, message) {
 }
 // 一个页面：授权完回到这里，告诉用户可以关掉
 function landing(title, line) {
+  const escape = text =>
+    String(text).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  title = escape(title);
+  line = escape(line);
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${title} · 言</title><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fbfaf6;color:#292724;font-family:"Noto Serif SC","Songti SC","STSong",serif}@media(prefers-color-scheme:dark){body{background:#1e1c19;color:#e6e1d6}}main{text-align:center;letter-spacing:.06em}.seal{display:inline-grid;place-items:center;width:34px;height:34px;border:1px solid #9b5540;color:#9b5540;font-size:18px;transform:rotate(-3deg)}h1{margin:18px 0 8px;font-weight:500;font-size:24px}p{margin:0;opacity:.6;font-size:13px}</style></head><body><main><span class="seal">言</span><h1>${title}</h1><p>${line}</p></main></body></html>`;
 }
 
-/** @param {{ home: () => string }} options 存储根 */
-module.exports = function createChatgpt({ home }) {
+/** @param {{ home: () => string, route?: typeof jsonRoute }} options 存储根 */
+module.exports = function createChatgpt({ home, route = jsonRoute }) {
+  let accountScope = 0;
   const file = () => path.join(home(), "ChatGPT 登录.json");
   /** @returns {{ hostId?: string, clientId?: string, email?: string, tokens?: { access_token: string, refresh_token: string, id_token?: string, expires_at: number } }} */
   function load() {
     return readJsonFile(file()) || {};
   }
-  const save = data => writeAtomic(file(), JSON.stringify(data, null, 1));
+  // 凭证里是 access / refresh token：POSIX 上写的时候就只给本人读写（Windows 没有这套权限位，靠账户隔离）
+  const save = data => writeAtomic(file(), JSON.stringify(data, null, 1), false, 0o600);
   /** @param {Record<string, any>} fresh 令牌端点的回应 @param {Record<string, any>} [kept] 先前的那份 */
   const tokensOf = (fresh, kept = {}) => ({
     access_token: fresh.access_token,
@@ -74,8 +80,17 @@ module.exports = function createChatgpt({ home }) {
     ...(fresh.id_token || kept.id_token ? { id_token: fresh.id_token || kept.id_token } : {}),
     expires_at: Date.now() + (Number(fresh.expires_in) || 3600) * 1000
   });
+  async function readOAuthJson(response) {
+    const { buffer, truncated } = await readLimitedBytes(response, response.ok ? MODELS_LIMIT : ERROR_BODY_LIMIT);
+    if (truncated) throw Object.assign(Error(`OpenAI 授权回话过大（${response.status}）`), { status: 502 });
+    try {
+      return JSON.parse(buffer.toString("utf8"));
+    } catch {
+      return {};
+    }
+  }
   async function tokenRequest(form) {
-    const response = await fetch(`${AUTH}/api/accounts/oauth/token`, {
+    const response = await fetchUpstream(`${AUTH}/api/accounts/oauth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ ...form, resource: RESOURCE }),
@@ -88,7 +103,7 @@ module.exports = function createChatgpt({ home }) {
         { status: 502 }
       );
     });
-    const data = /** @type {any} */ (await response.json().catch(() => ({})));
+    const data = await readOAuthJson(response);
     if (!response.ok) {
       // 两种样子：OAuth 的 { error: "invalid_grant", error_description }，与接口那种 { error: { code, message } }（地区被拒就是这种）；另有 { detail }
       const nested = data.error && typeof data.error === "object" ? data.error : null,
@@ -102,16 +117,17 @@ module.exports = function createChatgpt({ home }) {
   // 换新一次只走一回：几段对话同时开工时不能各拿旧刷新令牌去换（刷新令牌换一次就作废旧的，第二个会被当成重放）
   const refreshing = new Map();
   async function accessToken() {
-    const target = file(),
+    const scope = accountScope,
+      target = file(),
       auth = load();
     if (!auth.tokens?.access_token) throw Error("还没登录 ChatGPT：到「设置 → 模型」里点「登录」");
     if (auth.tokens.expires_at - Date.now() > 5 * 60 * 1000) return auth.tokens.access_token;
     const before = JSON.stringify(auth),
-      key = `${target}\u0000${before}`;
+      key = `${scope}\u0000${target}\u0000${before}`;
     if (refreshing.has(key)) return refreshing.get(key);
     // 换根、退出、重新登录后，旧请求的成功与失效回话都不能动新凭证；同一份凭证仍只换一回。
     const check = () => {
-      if (file() !== target || JSON.stringify(load()) !== before)
+      if (scope !== accountScope || file() !== target || JSON.stringify(load()) !== before)
         throw Object.assign(Error("ChatGPT 的登录或存储位置已变化，请重试"), { status: 400 });
     };
     const refresh = (async () => {
@@ -165,10 +181,17 @@ module.exports = function createChatgpt({ home }) {
     pending.server.close();
     pending = null;
   }
-  async function startLogin() {
+  function resetAccountScope() {
+    accountScope += 1;
     stopPending();
     lastError = null;
-    const target = file(),
+    levelsByModel.clear();
+  }
+  async function startLogin() {
+    resetAccountScope();
+    lastError = null;
+    const scope = accountScope,
+      target = file(),
       auth = load();
     // 本机标识：这一份登录记录首次发起授权前生成，之后沿用保存下的值
     // 须写成 urn:uuid:…，裸的 UUID 授权端不认（invalid ext_agent_host_id）；先前存下的裸 UUID 补上前缀，仍是同一台机器
@@ -180,13 +203,22 @@ module.exports = function createChatgpt({ home }) {
       state = base64url(randomBytes(16)),
       server = http.createServer();
     await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", () => resolve()));
+    if (scope !== accountScope || file() !== target) {
+      server.close();
+      throw Error("ChatGPT 的登录或存储位置已变化，请重试");
+    }
     const redirect = `http://127.0.0.1:${/** @type {any} */ (server.address()).port}/callback`;
     const login = (pending = { server, file: target, error: "", timer: setTimeout(stopPending, 10 * 60 * 1000) });
     server.on("request", async (req, res) => {
       const url = new URL(req.url || "/", redirect);
       if (url.pathname !== "/callback") return res.writeHead(404).end();
       const page = (status, title, line) => {
-        res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(landing(title, line));
+        res
+          .writeHead(status, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+          })
+          .end(landing(title, line));
         // 成败都记在这一份存储根上：设置的账号行只读 status()，除了落地页，没有别处能看到原因。
         // 已被新的一次登录顶掉的回调（pending 换了人）不算，否则旧回调的失败会盖到新登录头上
         if (status < 400) lastError = null;
@@ -250,36 +282,40 @@ module.exports = function createChatgpt({ home }) {
   }
   // 退出：先清本机令牌，再尝试向授权端吊销刷新令牌；登记的 client_id 与本机标识留着
   async function logout() {
-    stopPending();
-    lastError = null;
+    resetAccountScope();
     const auth = load();
     if (!auth.tokens) return status();
     // 先在本机退出，立即使在途换新失效；等远端吊销期间若又登录或换根，不再回写旧状态。
     const { tokens, ...rest } = auth;
     save(rest);
     try {
-      const config = /** @type {any} */ (
-        await (await fetch(`${AUTH}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10000) })).json()
+      const config = await readOAuthJson(
+        await fetchUpstream(`${AUTH}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10000) })
       );
-      if (config.revocation_endpoint)
-        await fetch(config.revocation_endpoint, {
+      if (config.revocation_endpoint) {
+        const response = await fetchUpstream(config.revocation_endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({ token: auth.tokens.refresh_token, token_type_hint: "refresh_token", client_id: auth.clientId || "" }),
           signal: AbortSignal.timeout(10000)
         });
+        await response.body?.cancel().catch(() => {});
+      }
     } catch {}
     return status();
   }
 
   // 模型表：用户这个账号可用的那几个（visibility 为 list 的），记下各自认的思考档位，探档位时照表回、不必真发一趟
   const levelsByModel = new Map();
-  async function models() {
+  async function models(signal = null) {
+    const scope = accountScope,
+      target = file();
+    signal?.throwIfAborted();
     // 模型表按 client_version 筛：各模型标着 Codex 客户端的最低版本（它自己的 apply_patch 之类工具要新版才有），不带就按旧版给，最新的几个看不到。
     // 言不靠 Codex 客户端的那些功能，这些模型直接调用也放行，所以带一个足够大的版本号，即「不按客户端版本筛」
     const response = await fetchUpstream(`${API}/models?client_version=999.0.0`, {
       headers: await headers(),
-      signal: AbortSignal.timeout(20000)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
     });
     // 表按上限读（与 server/model/index.js 的 LIST_LIMIT 同一个理由与量级）：超大或源源不断的 JSON 不能整份进内存；
     // 非成功的回话只要开头那句，另用小预算，读完即掐
@@ -298,6 +334,9 @@ module.exports = function createChatgpt({ home }) {
     const list = (Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : []).filter(
       m => m && (m.visibility === undefined || m.visibility === "list")
     );
+    signal?.throwIfAborted();
+    if (scope !== accountScope || file() !== target) throw Error("ChatGPT 的登录或存储位置已变化，请重试");
+    levelsByModel.clear();
     for (const m of list) {
       const levels = (m.supported_reasoning_levels || []).map(level => level?.effort || level).filter(Boolean);
       if (levels.length) levelsByModel.set(m.slug || m.id, levels);
@@ -307,9 +346,9 @@ module.exports = function createChatgpt({ home }) {
   const levels = model => levelsByModel.get(model) || [];
 
   const routes = {
-    "POST /api/chatgpt/login": jsonRoute(startLogin),
-    "POST /api/chatgpt/status": jsonRoute(status),
-    "POST /api/chatgpt/logout": jsonRoute(logout)
+    "POST /api/chatgpt/login": route(startLogin),
+    "POST /api/chatgpt/status": route(status),
+    "POST /api/chatgpt/logout": route(logout)
   };
   const provider = {
     needsBaseUrl: false,
@@ -317,10 +356,10 @@ module.exports = function createChatgpt({ home }) {
     headers: (config, body) => headers(config, body),
     request: payload => responsesRequest(payload),
     stream: model => responsesToOpenAiStream(model),
-    models: () => models(),
+    models: (_config, signal) => models(signal),
     levels: config => levels(config.model)
   };
-  return { provider, routes };
+  return { provider, routes, resetAccountScope };
 };
 
 function inputParts(content) {
@@ -402,7 +441,7 @@ function responsesRequest(payload) {
       parameters: tool.function?.parameters || { type: "object", properties: {} },
       strict: false
     }));
-    body.tool_choice = payload.tool_choice === "none" ? "none" : "auto";
+    body.tool_choice = "auto";
     body.parallel_tool_calls = true;
   }
   return body;

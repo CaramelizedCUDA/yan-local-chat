@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { expandHome, describeFsError: describe } = require("./work/paths.js");
+const { debugWarn } = require("./debug.js");
 
 module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete = (/** @type {string} */ _id) => {} }) {
   // 旧版的设置镜像：迁进来的目录里可能还躺着一份，读目录时跳过它
@@ -23,14 +24,22 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
     // 没人引用的行迹放够一天才清：别处刚写下、对话文件还没跟上的那份不能当场删
     TRAIL_GRACE_MS = 24 * 60 * 60 * 1000;
   function readTombstones(home) {
-    const deleted = readJsonFile(path.join(home, TOMBSTONE_FILE))?.deleted;
-    return deleted && typeof deleted === "object" ? deleted : {};
+    let data;
+    try {
+      data = parseJsonText(fs.readFileSync(path.join(home, TOMBSTONE_FILE), "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return {};
+      throw error;
+    }
+    const deleted = data?.deleted;
+    if (!deleted || typeof deleted !== "object" || Array.isArray(deleted)) throw Error("删除记录读不出来");
+    return deleted;
   }
   function writeTombstones(home, deleted) {
     const cutoff = Date.now() - TOMBSTONE_DAYS * 86400000,
       kept = Object.fromEntries(Object.entries(deleted).filter(([, at]) => Number(at) > cutoff));
     if (!Object.keys(kept).length) return fs.rmSync(path.join(home, TOMBSTONE_FILE), { force: true });
-    writeAtomic(path.join(home, TOMBSTONE_FILE), JSON.stringify({ 言: "删除记录", deleted: kept }, null, 1));
+    writeAtomic(path.join(home, TOMBSTONE_FILE), JSON.stringify({ 言: "删除记录", deleted: kept }, null, 1), true);
   }
   // 请求可带来目录；留空用存储根里的对话目录
   function ensureDir(raw) {
@@ -125,14 +134,20 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
       fs.closeSync(fd);
     }
   }
-  // 目录里这段对话现在那份的时间戳（没有就是 0）。
-  function savedAtOf(home, id) {
-    let latest = 0;
+  // 通常取最大保存时间（没有就是 0）；若只问有没有晚于 after 的版本，找到一份便够，没找到且有读不出的则不能下结论。
+  function savedAtOf(home, id, after = undefined) {
+    let latest = 0,
+      unreadable;
     for (const name of filesFor(home, id))
       try {
         const match = /^\uFEFF?\{"言":"对话","version":\d+,"savedAt":(\d+)/.exec(conversationHead(path.join(home, name)));
         latest = Math.max(latest, match ? Number(match[1]) : readConversationFile(home, name).savedAt);
-      } catch {}
+        if (after !== undefined && latest > after) return latest;
+      } catch (error) {
+        if (after === undefined) debugWarn(`对话的保存时间读不出（${name}）`, error);
+        else unreadable ??= error;
+      }
+    if (unreadable) throw unreadable;
     return latest;
   }
   function matchesKnown(file, id, stamp) {
@@ -167,6 +182,7 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
           const suffix = suffixOf(name);
           if (wanted.has(suffix)) counts.set(suffix, (counts.get(suffix) || 0) + 1);
         }
+      const deleted = readTombstones(home);
       let skipped = 0;
       for (const name of names) {
         if (wanted) {
@@ -174,7 +190,13 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
             id = wanted.get(suffix);
           if (id === undefined) continue;
           // 重复文件仍逐份比、照旧清；不把没有读过的文件当成已见的版本。
-          if (known && counts.get(suffix) === 1 && Object.hasOwn(known, id) && matchesKnown(path.join(home, name), id, known[id])) {
+          if (
+            known &&
+            !deleted[id] &&
+            counts.get(suffix) === 1 &&
+            Object.hasOwn(known, id) &&
+            matchesKnown(path.join(home, name), id, known[id])
+          ) {
             unchanged.add(id);
             continue;
           }
@@ -185,6 +207,10 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
             // 只在没有言起名的那份时才拿来用
             own = name.endsWith(`·${codeOf(item.id)}.json`),
             prior = seen.get(item.id);
+          if (deleted[item.id] && item.savedAt <= Number(deleted[item.id])) {
+            if (own) removeStale(home, name);
+            continue;
+          }
           if (prior) {
             const priorOwn = prior.file.endsWith(`·${codeOf(item.id)}.json`);
             if (own !== priorOwn) {
@@ -203,14 +229,15 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
           }
           seen.set(item.id, item);
           if (prior) removeStale(home, prior.file);
-        } catch {
+        } catch (error) {
+          debugWarn(`对话文件读不出（${name}）`, error);
           skipped += 1;
         }
       }
       // 短路的标准文件也参与按正文 id 去重，不能让别的目标短码下放错的副本取代它。
       for (const item of seen.values()) if (!unchanged.has(item.id)) items.push(item);
       if (!wanted) sweepTrails(home, items, skipped);
-      sendJson(res, 200, { dir: home, items, skipped, deleted: readTombstones(home) });
+      sendJson(res, 200, { dir: home, items, skipped, deleted });
     } catch (error) {
       sendJson(res, 500, { error: `对话目录不可用：${describe(error, home)}` });
     }
@@ -256,7 +283,9 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
       for (const stale of filesFor(home, id)) if (stale !== name) removeStale(home, stale);
       return { file: name, savedAt };
     },
-    error => `对话未能落盘：${describe(error)}`
+    error => `对话未能落盘：${describe(error)}`,
+    // 长活攒下来的对话可以到十几 MB，总线上限 32 MB、超过 4 Mi 字符的走直连，这里放宽到 64 MB 留出余量。
+    64 * 1024 * 1024
   );
   const handleDelete = route(
     async body => {
@@ -267,25 +296,21 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
       // 与 handleSave 一样，只把晚于删除的保存认作新版本。
       const at = Math.min(Number(body.at) || Date.now(), Date.now());
       if (savedAtOf(home, id) > at) return { removed: 0, kept: true };
+      // 先提交删除记录，才破坏正文与行迹。记录写失败时原件必须原样留着。
+      const tombstones = readTombstones(home);
+      writeTombstones(home, { ...tombstones, [id]: Math.max(at, Number(tombstones[id]) || 0) });
       let removed = 0;
       for (const name of filesFor(home, id)) {
         fs.rmSync(path.join(home, name), { force: true });
         removed += 1;
       }
-      // 行迹删不掉（被占着、目录坏了）不该让整次删除落空：对话文件已经删了，墓碑不写，别的页面读到的就是
-      // 「对话没了、也没有删除记录」，手上还留着的那份还能把它写回来，检查点也一直清不掉。尽力而为，留着的那份
-      // 由读目录时的清扫补删（见 sweepTrails：没人引用、放了一天以上的行迹照删）
+      // 行迹删不掉不撤销已经提交的删除；留着的那份由读目录时的清扫补删。
       try {
         fs.rmSync(trailDir(home, id), { recursive: true, force: true });
       } catch (error) {
         console.warn(`⚠ 行迹没能删掉（${id}）：${error?.code || error?.message || error}`);
       }
-      // 墓碑记「什么时候删的」：补删要带当时那一刻，否则断的这段里别处写过、保存过的那份，
-      // 其 savedAt 早于此刻的墓碑，就会被当成迟到的旧保存丢掉。
-      // 已有的墓碑更晚（别处晚些时候也删了同一段）就留着更晚那个：补删一次旧的不该把新记号抹回去
-      const tombstones = readTombstones(home);
-      writeTombstones(home, { ...tombstones, [id]: Math.max(at, Number(tombstones[id]) || 0) });
-      void Promise.resolve(onDelete(id)).catch(() => {});
+      void Promise.resolve(onDelete(id)).catch(error => debugWarn("对话删除回调出错", error));
       return { removed };
     },
     error => `对话未能删除：${describe(error)}`
@@ -324,20 +349,60 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
   // 只记在内存里：桥接重启，作答的请求也断了，没什么可记；十五秒没来报到的（页面关了、崩了）就算松手
   const LEASE_MS = 15000,
     leases = new Map();
+  const scopeRoot = raw => {
+    if (typeof raw !== "string" || !raw) return "";
+    // 现存目录按真实落点比较；未创建的目录也解析最近存在的父目录。
+    let dir = path.resolve(raw);
+    const rest = [];
+    for (;;) {
+      try {
+        dir = path.join(fs.realpathSync.native(dir), ...rest);
+        break;
+      } catch {
+        const parent = path.dirname(dir);
+        if (parent === dir) {
+          dir = path.resolve(raw);
+          break;
+        }
+        rest.unshift(path.basename(dir));
+        dir = parent;
+      }
+    }
+    const normalized = dir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  const overlapping = (a, b) => !!a && !!b && (a === b || a === "/" || b === "/" || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
   const handleLease = route(
     async body => {
       const owner = String(body.owner || "").slice(0, 80),
         ids = (Array.isArray(body.ids) ? body.ids : []).map(String).slice(0, 200),
         claim = String(body.claim || ""),
         now = Date.now();
-      const busy = new Set();
+      const scopes = new Map(
+        ids.map(id => {
+          const scope = body.scopes?.[id];
+          return [id, { root: scopeRoot(scope?.root), rewind: scope?.rewind === true }];
+        })
+      );
+      const claiming = scopes.get(claim),
+        busy = new Set();
+      let blocked = false;
       for (const [who, lease] of leases) {
         if (now - lease.at > LEASE_MS) leases.delete(who);
-        else if (who !== owner) for (const id of lease.ids) busy.add(id);
+        else
+          for (const id of lease.ids) {
+            if (who !== owner) busy.add(id);
+            if (!claiming || (who === owner && id === claim)) continue;
+            const other = lease.scopes?.get(id);
+            if (other && (claiming.rewind || other.rewind) && overlapping(claiming.root, other.root)) blocked = true;
+          }
       }
       // 开工前的认领（claim）：别处正握着这段就不给，这一页的报到也不记——两页同时开工，先到的得手
       if (claim && busy.has(claim)) return { busy: [...busy] };
-      if (owner && ids.length) leases.set(owner, { ids, at: now });
+      if (claim && blocked) return { busy: [...busy], blocked: true };
+      // 普通报到也不能把别页已经接手的对话重新登记到本页名下。
+      const accepted = ids.filter(id => !busy.has(id));
+      if (owner && accepted.length) leases.set(owner, { ids: accepted, at: now, scopes });
       else if (owner) leases.delete(owner);
       return { busy: [...busy] };
     },
@@ -350,16 +415,34 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
     for (const lease of leases.values()) if (now - lease.at <= LEASE_MS) for (const id of lease.ids) ids.add(id);
     return ids.size;
   }
-  // 目录里有没有这段对话（定时到点时认收的那一段还在不在）
+  // 到点时确认收候的对话还在不在。目录或删除记录读不出时让排程重试，不当成已删除。
   function exists(id) {
-    try {
-      return filesFor(chatsHome(), id).length > 0;
-    } catch {
-      return false;
+    const home = chatsHome(),
+      at = Number(readTombstones(home)[id]) || 0;
+    return at ? savedAtOf(home, id, at) > at : filesFor(home, id).length > 0;
+  }
+  // 清理附件时用当前磁盘上的引用；任一对话读不出来就不做破坏性清理。
+  function attachmentRefs() {
+    const ids = new Set(),
+      home = ensureDir();
+    for (const name of fs.readdirSync(home)) {
+      if (!name.endsWith(".json") || name === META_FILE || name === TOMBSTONE_FILE) continue;
+      const { conversation } = readConversationFile(home, name);
+      if (!Array.isArray(conversation.messages)) throw Error("对话目录未读全");
+      const pending = [conversation];
+      while (pending.length) {
+        const item = pending.pop();
+        if (!item || typeof item !== "object") continue;
+        for (const list of [item.attachments, item.cold?.files])
+          if (Array.isArray(list)) for (const attachment of list) if (attachment?.id) ids.add(String(attachment.id));
+        for (const child of Object.values(item)) if (child && typeof child === "object") pending.push(child);
+      }
     }
+    return ids;
   }
   return {
     working,
+    attachmentRefs,
     exists,
     // 检查点认同一份删除记录；恢复保存会清掉它，不另设过期窗口。
     deleted: id => Boolean(readTombstones(chatsHome())[id]),

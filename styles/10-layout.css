@@ -48,14 +48,21 @@ html[data-sidebar="collapsed"] .sidebar .wide {
   margin-bottom: 18px;
 }
 .brand-mark {
+  position: relative;
   width: 26px;
   height: 26px;
   margin-left: 7px; /* 中线对着下面各入口图标那一列（40px 宽的中线） */
   transition: opacity var(--dur-quick);
 }
 .brand-mark .brush {
+  display: block;
   width: 100%;
   height: 100%;
+}
+.brand-mark-old {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
 .icon-btn {
   width: 30px;
@@ -170,9 +177,6 @@ html[data-sidebar="collapsed"] .sidebar .wide {
   align-items: center;
   gap: 4px;
   margin: 6px 0 4px;
-}
-.history-search-wrap:not(.hidden) {
-  animation: rise var(--dur-rise) ease-out;
 }
 .history-search {
   flex: 1;
@@ -331,10 +335,6 @@ html[data-sidebar="collapsed"] .sidebar .wide {
     color-mix(in srgb, var(--accent) 16%, transparent)
   );
   pointer-events: none;
-}
-/* 组内的对话不再各自打「行」印，组头的「工」已说明 */
-.history-repo-items .history-item.is-work .history-open:before {
-  display: none;
 }
 .history-repo-group.collapsed .history-repo-items {
   padding-top: 0;
@@ -1001,9 +1001,19 @@ html[data-sidebar="collapsed"] .sidebar .wide {
 .clepsydra-from.here {
   color: var(--accent);
 }
+/* 组首改名（「工」「集」两处同一段）：输入框占住名字那一段。
+   件数与箭头这时让位——输入框会一直长到右端，把件数顶进浮出的「＋」「⋯」底下（件数被切成「2…」、加号紧贴着输入框）；
+   右端再空出一只按键的宽度，加号便落在输入框之外，不再压着它 */
 .history-repo .group-rename {
   flex: 1;
   min-width: 0;
   padding: 3px 7px;
   font-size: var(--fs-small);
+}
+.history-repo:has(.group-rename) {
+  padding-right: 52px;
+}
+.history-repo:has(.group-rename) small,
+.history-repo:has(.group-rename) .repo-caret {
+  display: none;
 }

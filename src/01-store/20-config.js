@@ -129,10 +129,13 @@ function saveConfigNow({ force = false } = {}) {
     signal: unloading ? undefined : AbortSignal.timeout(20000)
   })
     .then(async response => {
-      const data = await response.json().catch(() => ({}));
+      // 桥接回了 200 但正文不是 JSON（写了一半、被截断）：原先当空对象、照旧算存住了。
+      // 单列一句，免得 SyntaxError 的英文原文冒到界面上
+      const data = await response.json().catch(() => null);
       if (bootstrap.store !== scope) return;
-      if (response.status === 409 && data.config) return reconcileConfig(data.config, Number(data.savedAt) || 0);
-      if (!response.ok) throw Error(data.error || t`请求失败（${response.status}）`);
+      if (response.ok && !data) throw Error(t("桥接的回执读不出"));
+      if (response.status === 409 && data?.config) return reconcileConfig(data.config, Number(data.savedAt) || 0);
+      if (!response.ok) throw Error(data?.error || t`请求失败（${response.status}）`);
       configSaveFailures = 0;
       // 路上已从别处认过更新的一份（对齐时认出了这份，或已合并了更新的）：基准不往回退
       const written = Number(data.savedAt) || savedAt;
@@ -361,11 +364,13 @@ function adoptConfig(config, savedAt, base = "", { preserveEditor = true } = {})
   // 所以接在这一处，不只补合并那条分支
   const editing = preserveEditor ? editingMemoryCategory() : null,
     live = editing ? store.memory?.items?.find(item => item.category === editing) : null;
+  const trailChanged = store.settings.compactTrail !== meta.settings.compactTrail;
   store.settings = meta.settings;
   store.profiles = meta.profiles;
   store.memory = meta.memory;
   if (live) store.memory.items = store.memory.items.map(item => (item.category === editing ? live : item));
   store.drafts = meta.drafts;
+  syncSideDraftInput();
   if (!profiles().some(p => p.id === store.settings.activeProfileId)) store.settings.activeProfileId = profiles()[0]?.id || "";
   metaRevision = Math.max(metaRevision, savedAt);
   const adopted = JSON.stringify(metaOf());
@@ -373,6 +378,7 @@ function adoptConfig(config, savedAt, base = "", { preserveEditor = true } = {})
   metaHash = hashText(adopted);
   writeMeta({ disk: false });
   applyAppearance();
+  if (trailChanged) refreshTrailAppearance();
   renderHeader();
   renderHistory();
   renderQuota();
@@ -404,7 +410,7 @@ function mergeConfig(config) {
   for (const category of pendingMemoryWrites) {
     const diskItem = disk.memory.items.find(item => item.category === category),
       localItem = store.memory.items.find(item => item.category === category);
-    if (diskItem && localItem && diskItem.text !== localItem.text) noteMemoryClash(category, diskItem);
+    if (diskItem && diskItem.text !== localItem?.text) noteMemoryClash(category, diskItem);
   }
   store.memory = normalizeMemory({
     items: [

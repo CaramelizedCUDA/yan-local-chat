@@ -24,6 +24,13 @@ function exportPlainText(value) {
     );
   return lines.map((line, i) => (line && lines[i + 1] ? `${line}\\` : line)).join("\n");
 }
+// 原样放进 fenced 代码块：行首记号、连续空行与反引号都不该被 Markdown 重新解释。内容里已有反引号时，围栏按最长的一串加宽
+function exportFencedText(text) {
+  let width = 3;
+  for (const match of String(text).matchAll(/`+/g)) width = Math.max(width, match[0].length + 1);
+  const fence = "`".repeat(width);
+  return `${fence}text\n${text}\n${fence}`;
+}
 function exportToolTrail(message) {
   const steps = message.steps || [];
   if (!steps.length) return "";
@@ -31,11 +38,10 @@ function exportToolTrail(message) {
   const text = steps
     .map(
       (step, index) =>
-        `${index + 1}. ${TOOLS.get(step.name)?.label || step.name} · ${step.name === "fold" ? foldTitle(step) : step.name === "update_intent" || step.name === "intent_gate" ? stepText(step.title) : step.title || stepText(step.note)} → ${stepText(step.result) || step.status || ""}`
+        `${index + 1}. ${TOOLS.get(step.name)?.label || step.name} · ${step.name === "fold" ? foldTitle(step) : step.name === "update_intent" || step.name === "intent_gate" ? stepText(step.title) : step.title || stepNoteText(step)} → ${stepText(step.result) || step.status || ""}`
     )
     .join("\n");
-  const fence = "`".repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), match => match[0].length + 1)));
-  return t`行迹：\n\n${fence}text\n${text}\n${fence}`;
+  return t`行迹：\n\n${exportFencedText(text)}`;
 }
 /** @param {Conversation} c */
 function conversationMarkdown(c) {
@@ -56,10 +62,9 @@ function conversationMarkdown(c) {
       continue;
     }
     if (m.role === "user" && m.relay) {
-      lines.push(
-        `*${m.relay.map(item => (item.kind ? exportMarkdownLabel(relayLabel(item).name) : t`帮手「${exportMarkdownLabel(item.title)}」${item.ok ? t("回报") : t("未完成")}`)).join(" · ")}*`,
-        ""
-      );
+      // 回报不是用户的话：标题写清是哪一类（帮手、后台指令、定时），正文原样照录——少了它，导出的只是一行点名
+      const report = String(m.content || "").trim();
+      if (report) lines.push(`## ${[...new Set(m.relay.map(relayClassText))].join(" · ")}`, "", exportFencedText(report), "");
       continue;
     }
     if (m.role === "user") {
@@ -88,6 +93,11 @@ function conversationMarkdown(c) {
 async function exportConversationMarkdown(c) {
   if (!c) return;
   // 去掉首尾的点：点开头的文件在卷宗里当隐藏项不列；标题全是非法字符的落成「对话」
+  const scope = bootstrap.store,
+    root = archiveDir(),
+    checkRoot = () => {
+      if (scope !== bootstrap.store || root !== archiveDir()) throw Error(t("存储位置已变化，请刷新页面后重试"));
+    };
   const name = `${
       [
         ...String(c.title || "")
@@ -103,12 +113,19 @@ async function exportConversationMarkdown(c) {
     const sources = markdownVisuals(original),
       files = [];
     if (sources.length) toast(t("正在打包交互可视化…"));
-    for (const [index, source] of sources.entries())
+    for (const [index, source] of sources.entries()) {
+      checkRoot();
       files.push({ name: t`${name.slice(0, -3)}-可视化-${index + 1}.html`, text: await standaloneHtmlApp(source) });
+    }
     const savedFiles = [];
-    for (const file of files) savedFiles.push(await putArchiveFile(file.name, new Blob([file.text], { type: "text/html;charset=utf-8" })));
+    for (const file of files) {
+      checkRoot();
+      savedFiles.push(await putArchiveFile(file.name, new Blob([file.text], { type: "text/html;charset=utf-8" }), "", root));
+    }
+    checkRoot();
     const text = original + markdownAssetLinks(savedFiles);
-    const saved = await putArchiveFile(name, new Blob([text], { type: "text/markdown" }));
+    const saved = await putArchiveFile(name, new Blob([text], { type: "text/markdown" }), "", root);
+    checkRoot();
     void refreshArchive();
     toast(t`已存入卷宗：${saved.name}${files.length ? t`（附 ${files.length} 个交互作品）` : ""}`);
   } catch (error) {

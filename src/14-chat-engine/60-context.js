@@ -1,5 +1,13 @@
 // 言 · 对话引擎 · 上下文：两答之间压缩前文为摘要，一答之内压工具往来为工作笔记，接口说放不下时从报错里学窗口
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
+// 撮要转写保留首尾：长段末尾往往才是结论，明确告诉模型中间有省略。
+function compactClip(value, limit = 6000) {
+  const text = String(value || "");
+  if (text.length <= limit) return text;
+  const head = Math.floor(limit / 2),
+    tail = limit - head;
+  return `${text.slice(0, head)}\n…（中间 ${text.length - limit} 字略）…\n${text.slice(-tail)}`;
+}
 // ---------- 压缩：把上次压缩以来的往来压成一份摘要，记在新的分隔上；此后的请求只带摘要与之后的消息 ----------
 // 分隔（role: "context"）带 summary 的是压缩；不带的是旧版「另起一纸」留下的硬切，仍照旧生效
 // 正在压缩的对话：只在内存里记，页面上画一行「正在压缩」
@@ -39,13 +47,14 @@ async function compactContext(c, { auto = false, before = null, profile = active
   renderConversation();
   try {
     // 途中递进来的补言、回报按到达的位置排进这一答（见 answerParts），摘要才分得清先后；问里的引文照送给模型的样子，附件记个名
-    const clip = text => String(text || "").slice(0, 6000),
+    const clip = compactClip,
       attached = m => (m.attachments?.length ? t`（附件：${m.attachments.map(file => file.name).join("、")}）` : ""),
       transcript = (
         await Promise.all(
           source.map(async m =>
             m.role === "user"
-              ? [t`用户：${clip(quotedText(m))}${attached(m)}`]
+              ? // 回报（帮手、后台指令、定时）也是 user 消息，说的不是用户的话：照它各自的身份写，撮要才不把它当命
+                [t`${transcriptRoleName(m)}：${clip(m.relay?.length ? m.content : quotedText(m))}${attached(m)}`]
               : [
                   ...(await answerForApi(m)).map(entry =>
                     entry.role === "user" ? t`途中递来：${clip(entryText(entry))}` : t`助手：${clip(entry.content)}`
@@ -93,12 +102,14 @@ async function compactContext(c, { auto = false, before = null, profile = active
 // 请模型把一段文字压成摘要：前文压缩与轮内压缩共用。不带系统提示；输出上限不另给，随平时的走；花的墨记在模型上
 /** @param {Profile} profile */
 async function summarize(profile, ask, signal, reasoning = "") {
+  const scope = bootstrap.store;
   const response = await requestPatiently(profile, [{ role: "user", content: ask }], signal, {
     systemPrompt: "",
     reasoning: reasoning ? "low" : ""
   });
   if (!response.ok) throw Error(await describeResponseError(response));
-  const temp = await readAside(response, profile, ask);
+  const temp = await readAside(response, profile, ask, scope);
+  if (scope !== bootstrap.store) throw new DOMException("存储位置已变化", "AbortError");
   const text = String(temp.content || ""),
     summary = (parseInlineThink(text)?.content ?? text).trim();
   if (!summary) throw Error(temp.reasoning ? t("模型只写了思考、没写出撮要（输出被上限截断）") : t("模型没有写出撮要"));
@@ -165,7 +176,11 @@ function learnContextWindow(profile, message) {
   profile.contextWindow = limit;
   saveStoreSoon();
 }
-// 下一次请求约有多大：上一轮接口报了实际的提示用量就以它为底，只估此后新添的；没报就整份估（连同系统提示与工具定义）
+// 改写 history 时，只在碰到已实测的前缀才丢掉底数；尾部还没算进去，无须失效。
+function invalidateRequestSize(overrides, from) {
+  if (overrides?.seen?.at > from) overrides.seen = null;
+}
+// 下一次请求约有多大：实测过的前缀没变时才以它为底，只估新添的；否则整份估（连同系统提示与工具定义）
 function requestSize(history, overrides) {
   const seen = overrides.seen;
   if (seen && seen.at <= history.length) return seen.tokens + estimateTokens(history.slice(seen.at));
@@ -270,7 +285,7 @@ async function keepInWindow(profile, history, signal, overrides, { overflow = fa
         return false;
       }
       if (mark) mark.status = "done";
-      overrides.seen = null;
+      invalidateRequestSize(overrides, 0);
       overrides.folds = (overrides.folds || 0) + 1;
       overrides.onSize?.(requestSize(history, overrides));
       return true;
@@ -293,7 +308,7 @@ async function keepInWindow(profile, history, signal, overrides, { overflow = fa
     );
     history.splice(head, cut - head, ...noteMessages(note));
     if (mark) Object.assign(mark, { status: "done", note, fold: { ...mark.fold, to: note.length } });
-    overrides.seen = null;
+    invalidateRequestSize(overrides, head);
     overrides.folds = (overrides.folds || 0) + 1;
     overrides.onSize?.(requestSize(history, overrides));
     return true;
@@ -331,7 +346,7 @@ function foldByModel(history, overrides, steps) {
     region = history.slice(head, at);
   step.fold = { steps: region.filter(m => m.role === "tool").length, from: regionChars(region), to: step.note.length };
   history.splice(head, history.length - head, ...noteMessages(step.note), ...kept);
-  overrides.seen = null;
+  invalidateRequestSize(overrides, head);
   overrides.folds = (overrides.folds || 0) + 1;
   overrides.onSize?.(requestSize(history, overrides));
 }

@@ -192,6 +192,9 @@ function conversationsToSave() {
   for (const [key, job] of requestJobs) ids.add(job.conversationId || key);
   for (const id of titlingIds) ids.add(id);
   for (const id of compactingIds) ids.add(id);
+  // 帮手在后台做的那一段也要按节流落盘：主答收尾后 requestJobs 已撤、只剩 crews，
+  // 漏了它，帮手每步的结果只进内存（整页正常关闭另有 collectChatSpills 兜住，硬崩与 OOM 就丢了）
+  for (const id of crews.keys()) ids.add(id);
   return ids;
 }
 function nextChatStamp(id) {
@@ -273,9 +276,12 @@ async function writeConversation(id) {
         if (!sameRoot()) return null;
         chatDiskStamps.set(id, pending.savedAt);
         chatBases.set(id, pending.json);
+        void flushTimerAcks(id);
         chatSaveWarned = false;
         if (!chatDeletePending(id)) {
           result = "disk";
+          // 信箱回执绑这份实际写盘的快照：照里找得到信的凭据才回执（见 14-chat-engine/70-mail.js）
+          void mailOnDiskWrite(id, pending.json);
           // pagehide 已把最新状态写进表时，旧的在途请求即使成功也不能把那份离页兜底删掉。
           if (!unloading && !pendingChatWrites.has(id)) await clearSavedChatSpills(dir, new Map([[id, pending.json]]));
           if (!sameRoot()) return null;
@@ -476,6 +482,7 @@ function clearChatSaveState(id) {
 function forgetConversation(id, through) {
   clearChatSaveState(id);
   delete store.drafts?.[id];
+  for (const key of Object.keys(store.drafts || {})) if (key.startsWith(`${SIDE_DRAFT_PREFIX}${id}:`)) delete store.drafts[key];
   const dir = chatsDir();
   rememberLegacyChatDir();
   void openStateDb()
@@ -506,6 +513,7 @@ function catchUpConversation(item, { quiet = false, localHash } = {}) {
   store.conversations[index] = next;
   chatDiskStamps.set(c.id, item.savedAt);
   chatBases.set(c.id, theirJson);
+  void flushTimerAcks(c.id);
   chatStamps.set(c.id, Math.max(stamp, item.savedAt));
   const matchesDisk = chatJson(next) === theirJson;
   if (matchesDisk) {
@@ -599,10 +607,14 @@ async function catchUpFromDisk(ids) {
   try {
     const data = await bridge("/api/chats/load", chatLoadQuery(root, ids), AbortSignal.timeout(8000));
     if (bootstrap.store !== scope || chatsDir() !== root) return;
+    let taken = null;
     for (const item of data.items || [])
       if (item.savedAt > (chatDiskStamps.get(item.id) || 0) && !runningElsewhere(item.id) && !chatDeletePending(item.id))
-        catchUpConversation(item);
+        if (catchUpConversation(item)) (taken ||= new Set()).add(item.id);
     drainChatWrites();
+    // 这一趟真正接过手的几段：还记着「在等」的后台指令要重新挂上，结束时才有人叫醒、有人寄回报。
+    // 只补这几段——另一页整段持有期间开的后台指令，正落在这样一次定向补读里；不给全库扫（见 rewatchBackground）
+    if (taken) rewatchBackground([...taken]);
   } catch {}
 }
 // 全量巡检：每段都算一遍指纹，变了的写下去。页面转入后台时跑，哪处改了没标脏也兜得住
@@ -920,6 +932,7 @@ async function syncChatsWithDisk({ spillsReady = true } = {}) {
         chatDiskStamps.set(c.id, item.savedAt);
         const theirs = chatJson(normalizeConversation(item.conversation));
         chatBases.set(c.id, theirs);
+        void flushTimerAcks(c.id);
         if (item.savedAt < stamp || unsaved || hashText(theirs) !== hash) push.add(c.id);
         else settled.add(c.id);
         return c;
@@ -934,6 +947,7 @@ async function syncChatsWithDisk({ spillsReady = true } = {}) {
         chatDiskStamps.set(c.id, item.savedAt);
         const json = chatJson(c);
         chatBases.set(c.id, json);
+        void flushTimerAcks(c.id);
         chatHashes.set(c.id, hashText(json));
         store.conversations.push(c);
         if (!discardedChatSpills.has(c.id)) settled.add(c.id);

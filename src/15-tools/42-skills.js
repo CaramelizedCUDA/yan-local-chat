@@ -7,10 +7,15 @@
 const SKILL_FILE = "SKILL.md";
 /** @type {{ home: string, skills: Skill[] }|null} */
 let skillSet = null;
+let skillRefreshEpoch = 0;
+let skillViewEpoch = 0;
 // 每答开工前取一回：增删了技能下一问就认，扫一处目录不过几毫秒；取不到沿用上回的
 async function refreshSkills() {
+  const scope = bootstrap.store,
+    epoch = ++skillRefreshEpoch;
   try {
-    const data = await bridge("/api/skills/list", {}, AbortSignal.timeout(5000));
+    const data = await storeBridge("/api/skills/list", {}, AbortSignal.timeout(5000));
+    if (bootstrap.store !== scope || epoch !== skillRefreshEpoch) return;
     skillSet = { home: data.home || "", skills: data.skills || [] };
   } catch {}
 }
@@ -70,7 +75,7 @@ async function placeSkill(skill) {
     if (!canPlaceAttachment(file.size) || !placeAttachment(key, { ...(await ingestFile(file)), skill: skill.name })) return;
     persistDraft();
     renderAttachments();
-    if (draftKey() !== key) return toast(t`${skill.name} 已置于原对话的案上`);
+    if (draftKey() !== key) return toast(t`已置于原对话的案上：${skill.name}`);
     setTimeout(() => (currentConversation() ? $("#chatInput") : $("#welcomeInput")).focus(), 0);
   } catch (error) {
     toast(t`Skill「${skill.name}」的说明没取到：${tr(String(error.message || error)).slice(0, 80)}`);
@@ -117,7 +122,7 @@ function renderSkillPicker(pop, anchor) {
 // 翻一件：SKILL.md 开头注明技能目录——里头说的相对路径、要跑的脚本都照它
 /** @param {{ skillDir: string, path: string, main?: boolean }} doc */
 async function skillDocumentText(doc) {
-  const data = await bridge("/api/skills/read", { dir: doc.skillDir, path: doc.path }, AbortSignal.timeout(15000));
+  const data = await storeBridge("/api/skills/read", { dir: doc.skillDir, path: doc.path }, AbortSignal.timeout(15000));
   return doc.main ? t`技能目录：${doc.skillDir}\n\n${data.text}` : data.text;
 }
 
@@ -263,7 +268,7 @@ async function settleSkillEditor() {
   }
   skillSaving = true;
   try {
-    const saved = await bridge("/api/skills/save", { dir: draft.dir, name, description, body }, AbortSignal.timeout(15000));
+    const saved = await storeBridge("/api/skills/save", { dir: draft.dir, name, description, body }, AbortSignal.timeout(15000));
     // 新建与改名后的目录由桥接定：等待期间继续改的仍属这一份，下一次写须用新目录。
     draft.dir = saved.dir || draft.dir;
     draft.from = sent;
@@ -283,13 +288,14 @@ async function settleSkillEditor() {
   renderSettings();
 }
 function bindSkillSettings() {
-  $("[data-skill-open]")?.addEventListener("click", () => bridge("/api/skills/open", {}).catch(error => toast(tr(error.message))));
+  $("[data-skill-open]")?.addEventListener("click", () => storeBridge("/api/skills/open", {}).catch(error => toast(tr(error.message))));
   const focusEditor = () => {
     const field = /** @type {HTMLInputElement|null} */ ($(skillEditing?.dir ? "[data-skill-field=body]" : "[data-skill-field=name]"));
     field?.focus();
     if (field) field.setSelectionRange(field.value.length, field.value.length);
   };
   $("#addSkill")?.addEventListener("click", async () => {
+    ++skillViewEpoch;
     await settleSkillEditor();
     if (skillEditing) return;
     skillViewing = null;
@@ -300,12 +306,15 @@ function bindSkillSettings() {
   // 看一份：正文现取（SKILL.md 去了头的那段），取到才摊开
   for (const button of document.querySelectorAll("[data-skill-edit]"))
     button.addEventListener("click", async () => {
+      const epoch = ++skillViewEpoch,
+        scope = bootstrap.store;
       await settleSkillEditor();
-      if (skillEditing) return;
+      if (skillEditing || epoch !== skillViewEpoch || scope !== bootstrap.store) return;
       const skill = skillList().find(item => item.dir === /** @type {HTMLElement} */ (button).dataset.skillEdit);
       if (!skill) return;
       try {
-        const { text } = await bridge("/api/skills/read", { dir: skill.dir, path: SKILL_FILE }, AbortSignal.timeout(15000));
+        const { text } = await storeBridge("/api/skills/read", { dir: skill.dir, path: SKILL_FILE }, AbortSignal.timeout(15000));
+        if (epoch !== skillViewEpoch || scope !== bootstrap.store || skillEditing) return;
         skillViewing = { dir: skill.dir, body: String(text) };
       } catch (error) {
         return toast(tr(String(error.message || error)));
@@ -315,6 +324,7 @@ function bindSkillSettings() {
   // 看着的那份：点字收起（划选字时不收），「改」换成输入框
   $("[data-skill-collapse]")?.addEventListener("click", () => {
     if (String(window.getSelection()).trim()) return;
+    ++skillViewEpoch;
     skillViewing = null;
     renderSettings();
   });
@@ -325,7 +335,7 @@ function bindSkillSettings() {
       const skill = skillList().find(item => item.dir === /** @type {HTMLElement} */ (button).dataset.skillManual);
       if (!skill) return;
       try {
-        await bridge("/api/skills/manual", { dir: skill.dir, manual: !skill.manual }, AbortSignal.timeout(8000));
+        await storeBridge("/api/skills/manual", { dir: skill.dir, manual: !skill.manual }, AbortSignal.timeout(8000));
       } catch (error) {
         return toast(tr(String(error.message || error)));
       }
@@ -347,7 +357,7 @@ function bindSkillSettings() {
       const path = file.dataset.skillFile || "";
       void openFileViewer({ skillDir: dir, skillPath: path }, path.split("/").pop(), file);
     } else if (more)
-      bridge("/api/skills/open-item", { dir, path: more.dataset.skillReveal || "" }, AbortSignal.timeout(8000)).catch(error =>
+      storeBridge("/api/skills/open-item", { dir, path: more.dataset.skillReveal || "" }, AbortSignal.timeout(8000)).catch(error =>
         toast(tr(String(error.message || error)))
       );
   });
@@ -391,10 +401,12 @@ function bindSkillSettings() {
   }
   // 删一份：先问，连同目录里的脚本与参考一并删
   const removeSkill = async (dir, name) => {
-    const ok = await askConfirm({ title: t`删去 Skill「${name}」？`, body: t`连同目录里的脚本与参考一并删去：${dir}`, ok: t("删去") });
-    if (!ok) return;
+    const scope = bootstrap.store,
+      ok = await askConfirm({ title: t`删去 Skill「${name}」？`, body: t`连同目录里的脚本与参考一并删去：${dir}`, ok: t("删去") });
+    if (!ok || scope !== bootstrap.store) return;
+    ++skillViewEpoch;
     try {
-      await bridge("/api/skills/remove", { dir }, AbortSignal.timeout(15000));
+      await storeBridge("/api/skills/remove", { dir }, AbortSignal.timeout(15000));
     } catch (error) {
       return toast(tr(String(error.message || error)));
     }

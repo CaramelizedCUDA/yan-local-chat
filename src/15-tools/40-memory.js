@@ -2,6 +2,16 @@
 // remember 只给主模型：记忆一类一份，写的是那一类改后的全文；按本答读到的版本核对（见 11-memory.js）。
 // 查旧谈、读旧谈常给：翻的是自己的对话，与记忆开不开无关
 const CONVERSATION_MESSAGE_CHARS = 1500; // read_conversation 每条消息最多给这么多字
+// 同工具结果截断口径：装得下一整份才算读过；装不下只给开头、不记已读，免得把半份正文当作读过。
+// token 是本答记下的已读凭据（这一类整份的版本，或按条记的那几条）；交回「此类已删去」时给空串，
+// 表示模型已知道这一类没了，下一次可以当新类写
+function memoryReadReceipt(category, token, content, updates) {
+  if (content.length <= TOOL_RESULT_CHARS) {
+    updates?.set(category, token);
+    return content;
+  }
+  return "此类正文超过单次工具结果上限，以下只给开头；可以按标题翻阅，整类改写前请在设置中拆分此类。\n\n" + content;
+}
 defineTool({
   name: "remember",
   group: "memory",
@@ -15,35 +25,39 @@ defineTool({
     if (!memoryOn(conversation)) return { ok: false, content: "记忆已关闭，没有写入。", display: "未写入" };
     if (!memory) return { ok: false, content: "本答未带入记忆，没有写入。", display: "未写入" };
     const item = memoryOf(category),
-      stamp = memoryStamp(item);
-    if ((memory.get(category) || "") !== stamp) {
-      memoryUpdates?.set(category, stamp);
+      seen = memory.get(category) || "";
+    // 读全了才许改写：整类给过，或分几次按标题把每一条都读到了（见 memoryReadEnough）
+    if (!memoryReadEnough(item, seen)) {
+      const reason = !item ? "在本答读入后已变化" : !seen ? "本答尚未完整读取" : "本答尚未读完，或读入之后又变了",
+        content = `「${category}」${reason}，没有写入。以下是最新内容：\n${item ? item.text : "（此类已删去）"}`;
       return {
         ok: false,
-        content: `「${category}」在本答读入后已变化，没有写入。请以以下最新内容为基础重新修改：\n${item ? item.text : "（此类已删去）"}`,
+        content: memoryReadReceipt(category, item ? memoryStamp(item) : "", content, memoryUpdates),
         display: "记忆已变化"
       };
     }
-    const did = writeMemory(category, args.text);
-    memoryUpdates?.set(category, memoryStamp(memoryOf(category)));
-    let flushed = true;
-    if (did) {
-      notePendingMemory(category);
-      saveStore();
-      // 本页的版本核对挡不住别的浏览器：真落盘时若那边也改过这一类，磁盘上的留作正本，把最新正文交回重写
-      // （见 01-store/20-config.js 的 mergeMemoryItems）。写不成（桥接不在、超时）时判不了冲突，
-      // 但也不能报「已写入」——这一答里按新内容算，落盘留给退避重试，回话里说清
-      flushed = await flushConfig();
-      const clash = takeMemoryClash(category);
-      if (clash !== null) {
-        memoryUpdates?.set(category, memoryStamp(memoryOf(category)));
-        refreshMemorySettings();
-        return {
-          ok: false,
-          content: `「${category}」在别处改过，没有写入。请以以下最新内容为基础重新修改：\n${clash || "（此类已删去）"}`,
-          display: "记忆已变化"
-        };
-      }
+    if (!memoryFormatOk(cleanMemoryText(args.text))) {
+      return { ok: false, content: "每条记忆用【标题】开头，接正文；空串仍是删去此类。未写入，请整理格式后重试。", display: "未写入" };
+    }
+    const did = writeMemory(category, args.text),
+      wanted = memoryStamp(memoryOf(category));
+    memoryUpdates?.set(category, wanted);
+    // 即使本页没有变化，也须确认此前未落盘的记忆；删空后重试同理。
+    notePendingMemory(category);
+    if (did) saveStore();
+    const flushed = await flushConfig(),
+      clash = takeMemoryClash(category),
+      current = memoryOf(category);
+    // 落盘等待期间，本页其他对话或设置也可能改过这一类。
+    if (clash !== null || memoryStamp(current) !== wanted) {
+      memoryUpdates?.delete(category);
+      const content = `「${category}」在别处改过，没有写入。请以以下最新内容为基础重新修改：\n${current?.text || "（此类已删去）"}`;
+      refreshMemorySettings();
+      return {
+        ok: false,
+        content: memoryReadReceipt(category, current ? memoryStamp(current) : "", content, memoryUpdates),
+        display: "记忆已变化"
+      };
     }
     refreshMemorySettings();
     if (did === "delete") {
@@ -57,7 +71,14 @@ defineTool({
         };
       return { ok: true, content: t`已删去「${category}」`, display: "删去" };
     }
-    if (!did) return { ok: true, content: t`「${category}」没有变`, display: "未变" };
+    if (!did) {
+      // 同样是「本页没变」，写与删要分开说：写可以说本页已对，删在落盘前不能宣称已删去。
+      if (!flushed)
+        return args.text.trim()
+          ? { ok: true, content: `「${category}」本页没有变，但还没写进存储目录（会自动重试）。`, display: "待落盘" }
+          : { ok: false, content: `「${category}」本页已移除，但还没写进存储目录（会自动重试），不能当作已经删去。`, display: "待落盘" };
+      return { ok: true, content: t`「${category}」没有变`, display: "未变" };
+    }
     if (!flushed)
       return {
         ok: true,
@@ -68,8 +89,69 @@ defineTool({
   }
 });
 
-// 翻记忆、忘却已撤（记忆整份带在系统提示里；删一类即 remember 写空）：只留画法，旧对话的行迹里那几步照样有名字
-defineTool({ name: "recall", group: "memory", label: t("翻记忆"), offer: false });
+// 翻记忆复用原登记及行迹画法。按类翻，超出一回能交回的字数时先列全部标题、再给尽量多的几条；
+// 按标题翻给那一条的全文。读到哪些条就记哪些条，分几次读齐也能整类改写（见 11-memory.js 的 memoryReadEnough）。
+defineTool({
+  name: "recall",
+  group: "memory",
+  label: t("翻记忆"),
+  mainOnly: true,
+  lookup: true,
+  parallel: true,
+  offer: ctx => memoryOn(ctx.conversation) && store.memory.items.length > 0,
+  run(step, args, { conversation, memoryUpdates }) {
+    if (!memoryOn(conversation)) return { ok: false, content: "记忆已关闭。", display: "未读取" };
+    const category = cleanMemoryCategory(args.category),
+      title = String(args.title || "").trim(),
+      item = memoryOf(category);
+    step.title = title ? category + " · " + title : category;
+    if (!item) return { ok: false, content: "没有这类记忆。", display: "未找到" };
+    const entries = memoryEntries(item.text);
+    if (!title) {
+      const whole = "「" + category + "」\n" + item.text;
+      if (whole.length <= TOOL_RESULT_CHARS) {
+        memoryUpdates?.set(category, memoryStamp(item));
+        return { ok: true, content: whole, display: "" };
+      }
+      // 超出一回能交回的字数：先列全部标题，再按顺序尽量多给几条完整正文——记住的只有真给出去的那几条，
+      // 余下的按标题再翻。余下的并不妨碍改写，读齐一次或分几次都算读全
+      const outline = entries.map(entry => "· " + (entry.title || "（开头未分条）")).join("\n"),
+        room = TOOL_RESULT_CHARS - outline.length - 240;
+      let body = "";
+      const kept = [];
+      for (const entry of entries) {
+        if (body.length + entry.text.length + 2 > room) break;
+        body += "\n\n" + entry.text;
+        kept.push(entry);
+      }
+      if (kept.length) memoryUpdates?.set(category, memoryEntryToken(item, kept));
+      const rest = entries.length - kept.length;
+      return {
+        ok: true,
+        content:
+          `「${category}」共 ${entries.length} 条，正文超过单次工具结果上限（${TOOL_RESULT_CHARS} 字）。\n\n${outline}` +
+          body +
+          (rest ? `\n\n（余下 ${rest} 条未给出；按标题翻阅可逐条取，分几次读齐也能改写这一类）` : ""),
+        display: `${kept.length}/${entries.length} 条`
+      };
+    }
+    const hits = entries.filter(entry => entry.title === title);
+    if (!hits.length) return { ok: false, content: "没有这个标题，请按类翻阅。", display: "未找到" };
+    const content = hits.map(entry => entry.text).join("\n\n");
+    if (content.length <= TOOL_RESULT_CHARS) {
+      memoryUpdates?.set(category, memoryEntryToken(item, hits));
+      return { ok: true, content, display: "" };
+    }
+    return {
+      ok: true,
+      content:
+        "［这一条超过单次工具结果上限，下面只给开头，不算读过；改写这一类前请先在设置中把它拆细，或按别的标题取］\n\n" +
+        content.slice(0, TOOL_RESULT_CHARS),
+      display: ""
+    };
+  }
+});
+// 忘却旧行迹仍有画法，删一类只走 remember 写空。
 defineTool({ name: "forget", group: "memory", label: t("忘却"), offer: false });
 
 // 查旧谈：同一工作目录的执事对话排在前面，其余按新近
@@ -139,13 +221,20 @@ defineTool({
     step.date = c.updatedAt || c.createdAt;
     if (c.id === conversation.id) return { ok: false, content: t("这是当前对话，无需读取"), display: "当前对话" };
     const lines = c.messages.filter(m => (m.role === "user" || m.role === "assistant") && (m.content || m.attachments?.length));
-    const offset = Math.max(1, Number(args.offset) || 1),
-      limit = clampNumber(Number(args.limit), 40, 1, 100),
+    const offset = Math.max(1, Math.floor(Number(args.offset) || 1)),
+      charOffset = Math.max(1, Math.floor(Number(args.char_offset) || 1)),
+      limit = args.char_offset == null ? Math.floor(clampNumber(Number(args.limit), 40, 1, 100)) : 1,
       slice = lines.slice(offset - 1, offset - 1 + limit);
     const body = slice
       .map((m, i) => {
         const text = String(m.content || t("（附件）")).trim();
-        return `${offset + i}. 【${m.role === "user" ? t("用户") : t("助手")}】${text.length > CONVERSATION_MESSAGE_CHARS ? `${text.slice(0, CONVERSATION_MESSAGE_CHARS)}…` : text}`;
+        let start = Math.min(text.length, charOffset - 1);
+        if (/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(start - 1, start + 1))) start--;
+        let end = Math.min(text.length, start + CONVERSATION_MESSAGE_CHARS);
+        if (/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(end - 1, end + 1))) end--;
+        const part = text.slice(start, end),
+          more = end < text.length ? `…（本条共 ${text.length} 字符，续读 offset=${offset + i}, char_offset=${end + 1}）` : "";
+        return `${offset + i}. 【${transcriptRoleName(m)}】${start ? `［从字符 ${start + 1} 起］` : ""}${part}${more}`;
       })
       .join("\n\n");
     const end = offset - 1 + slice.length;
@@ -154,5 +243,52 @@ defineTool({
       content: t`「${c.title}」${String(c.createdAt).slice(0, 10)}${isWork(c) ? t` · 执事：${c.workdir}` : ""}，共 ${lines.length} 条，此为第 ${offset}–${end} 条${end < lines.length ? t`；后面还有 ${lines.length - end} 条` : ""}\n\n${body || t("（这段对话没有正文）")}`,
       display: `${slice.length} 条`
     };
+  }
+});
+
+// 名册位自己的记事：跟着 Bot 走不跟会话（换段继承的真本就是 memoryRef 那份文件），与用户的录互不沾染。
+// 一整份而非分类：一只 Bot 的差事规程单一，记事贵在一眼翻完；写是整份替换，带上回读到的版本防盖掉别处刚写的
+defineTool({
+  name: "recollect",
+  group: "memory",
+  label: t("记事"),
+  botOnly: true,
+  mainOnly: true,
+  sideEffect: true,
+  run: async (step, args, ctx) => {
+    const bot = botOf(ctx.conversation);
+    if (!bot) return { ok: false, content: t`这段对话不在名册上，没有自己的记事簿`, display: "非名册位" };
+    step.title = bot.name || bot.id;
+    // 不传 text 是翻：先照磁盘真本刷一遍镜像再交回——别页或别处刚写的也看得见
+    if (args.text === undefined || args.text === null) {
+      const entry = await syncBotMemory(bot.id, ctx.signal);
+      const content = String(entry?.content || "").trim();
+      return {
+        ok: true,
+        content: content || t`记事簿还是空的——值得跨段留着的经验，传 text 整份写下`,
+        display: content ? "记事交回" : "空的"
+      };
+    }
+    const text = String(args.text).replace(/\n{3,}/g, "\n\n").trim(),
+      base = botMemoryCache.get(bot.id)?.updatedAt;
+    try {
+      const res = await storeBridge("/api/bots/memory/write", { id: bot.id, content: text, base: base ?? 0 }, ctx.signal);
+      botMemoryCache.set(bot.id, { content: text, updatedAt: Number(res?.updatedAt) || Date.now() });
+      return {
+        ok: true,
+        content: text ? t`已记下（换段也跟着你）：\n${text}` : t`记事簿已清空`,
+        display: text ? "已记下" : "已清空"
+      };
+    } catch (error) {
+      // 只有 409 是「别处刚写过」：网络错、用户按停都不是冲突，原样抛出——按停尤其不能吞
+      if (error?.status !== 409) throw error;
+      // 把最新真本取回来交给它，让它在这份上重改——不硬盖
+      const latest = await syncBotMemory(bot.id, ctx.signal).catch(() => null);
+      return {
+        ok: false,
+        content: t`记事在别处刚改过，没有写入。以下是最新真本，请在这份上重改再写：\n${latest?.content || "（空）"}`,
+        display: "记事已变化"
+      };
+    }
   }
 });

@@ -1,6 +1,7 @@
 // 审查（设置 → 专司）：审而后行里规则标疑的那一步交另配的审查模型判——准了照做（宽沙箱会拦的指令也跑），驳了理由回给主模型、不请示；
-// 没开审查照旧按规则回绝；审查连不上退回规则
-import { existsSync, rmSync } from "node:fs";
+// 没开审查照旧按规则回绝；审查连不上不执行标疑步骤
+import { existsSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { connect, check, usageOf, sleep, PAGE, TMP } from "./lib.mjs";
 
 const WORK = `${TMP}/review-duty`.split("/").join(process.platform === "win32" ? "\\" : "/");
@@ -21,7 +22,7 @@ await asks();
 const ask = async (text = "REVIEW-DUTY") => {
   const before = await evalJs(`__yanState().conversations.length`);
   await evalJs(
-    `document.querySelector("#welcomeInput").value = "${text}"; document.querySelector("#welcomeInput").dispatchEvent(new Event("input")); document.querySelector("#welcome .send-trigger").click(); true`
+    `document.querySelector("#welcomeInput").value = ${JSON.stringify(text)}; document.querySelector("#welcomeInput").dispatchEvent(new Event("input")); document.querySelector("#welcome .send-trigger").click(); true`
   );
   await waitFor(
     `__yanState().conversations.length > ${before} && (m => m?.role === "assistant" && m.status === "complete")(__yanState().conversations[0].messages.at(-1))`,
@@ -103,15 +104,70 @@ check(
 );
 check("没开审查：审查员一问也没收到", (await asks()).length === 0);
 
-// 三、审查连不上：退回规则
+// 三、审查连不上：不执行标疑步骤
 await evalJs(`Object.assign(__yanState().settings.dutyReview, { on: true, baseUrl: "http://127.0.0.1:9/v1" }); true`);
 await fresh();
 state = await ask();
 check(
-  "审查连不上：退回规则，指令照旧回绝、外发照旧放行（不标审）",
-  state.steps[0]?.status === "error" && /沙箱拒绝/.test(state.reply) && !state.steps[0].reviewed && !state.steps[1]?.reviewed,
+  "审查连不上：标疑的指令与外发均不执行（不标审）",
+  state.steps[0]?.status === "error" && state.steps[1]?.status === "error" && !state.steps[0].reviewed && !state.steps[1].reviewed,
   JSON.stringify({ steps: state.steps, reply: state.reply.slice(0, 200) })
 );
+// 四、单纯越界是新增的可选审查；规则允许的事在无裁决时仍能做。
+const OUT = path.join(TMP, "review-outside");
+rmSync(OUT, { recursive: true, force: true });
+mkdirSync(OUT, { recursive: true });
+writeFileSync(path.join(OUT, "input.txt"), "readable");
+for (const mode of ["unavailable", "off", "ok", "deny", "folder", "unboxed"]) {
+  await fresh();
+  await evalJs(`(() => {
+    const s = __yanState().settings;
+    Object.assign(s.dutyReview, ${JSON.stringify(duty(mode !== "off"))});
+    if (${mode === "unavailable"}) s.dutyReview.baseUrl = "http://127.0.0.1:9/v1";
+    s.toolReach = ${JSON.stringify(mode === "folder" ? "inside" : "all")};
+    s.sandbox = ${mode !== "unboxed"};
+  })()`);
+  await asks();
+  state = await ask(`REVIEW-OUTSIDE-${mode} ${OUT}`);
+  const [read, copy, command, file, download] = state.steps,
+    expected = mode === "deny" || mode === "folder" ? "error" : "done",
+    writeOK = expected === "done";
+  check(
+    `${mode}：只读目录外以及从外复制进来不送审`,
+    read?.status === "done" &&
+      !read.reviewed &&
+      copy?.status === "done" &&
+      !copy.reviewed &&
+      existsSync(path.join(WORK, `copy-${mode}.txt`)),
+    JSON.stringify(state.steps)
+  );
+  check(
+    `${mode}：文件工具与下载遵从目录范围和审查结果`,
+    [file, download].every(step => step?.status === expected) &&
+      ["file", "download"].every(kind => existsSync(path.join(OUT, `${mode}-${kind}.txt`)) === writeOK),
+    JSON.stringify(state.steps)
+  );
+  check(
+    `${mode}：指令写入遵从审查结果，不受文件范围设置限制`,
+    command?.status === (mode === "deny" ? "error" : "done") && existsSync(path.join(OUT, `${mode}-cmd.txt`)) === (mode !== "deny"),
+    JSON.stringify(state.steps)
+  );
+  const marks = [command, file, download].map(step => step?.result || "");
+  if (mode === "unavailable" || mode === "off")
+    check(
+      `${mode}：回退如实写进行迹，不标审准`,
+      marks.every(mark => /目录外改动/.test(mark) && !/审准/.test(mark)),
+      JSON.stringify(marks)
+    );
+  if (mode === "ok")
+    check(
+      "三种目录外改动均审准",
+      [command, file, download].every(step => step?.reviewed?.ok),
+      JSON.stringify(state.steps)
+    );
+  const count = mode === "ok" ? 3 : mode === "deny" ? 6 : mode === "folder" ? 1 : 0;
+  check(`${mode}：只有对应步骤交审查专司`, (await asks()).length === count);
+}
 const used = await usageOf("review");
 check("审查花的墨记进用量簿的「审查」", used > 0, String(used));
 await close();

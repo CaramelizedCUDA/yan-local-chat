@@ -1,4 +1,4 @@
-// 通过 CDP 驱动无头 Edge，跑一遍执事模式：发送 → 工具调用 → 等待确认 → 运行 → 收尾；再测跳过、停止、轮次上限
+// 通过 CDP 驱动无头 Edge，跑一遍执事模式：发送 → 工具调用 → 等待确认 → 运行 → 收尾；再测跳过、停止、多轮工具调用
 import { mkdirSync, writeFileSync } from "node:fs";
 import { shellCommand } from "./helpers/shell-command.mjs";
 import { connect, check, sleep, PAGE, WORK, TMP } from "./lib.mjs";
@@ -166,19 +166,16 @@ check("stop settles pending step", step3.status === "skipped" && step3.meta === 
 check("message stopped", (await evalJs(`[...document.querySelectorAll('.message.assistant')].at(-1)?.dataset.status`)) === "stopped");
 check("send button back to 寄", (await evalJs(`document.querySelector("#chatSend").textContent`)) === "寄");
 
-// ---- 场景 4：三档切到径行 + 轮次上限（模型无限要求 list_files）；上限在「设置 → 通用」里改成 12
+// ---- 场景 4：三档切到径行 + 多轮工具调用
 await evalJs(`document.querySelector("#openSettings")?.click() || document.querySelector('[data-open-settings]')?.click(); true`);
 await sleep(300);
 await evalJs(`document.querySelector('.tab-btn[data-tab="tools"]')?.click(); true`);
 await sleep(200);
 check(
-  "default round caps shown in settings",
-  (await evalJs(`document.querySelector("#settingToolRounds")?.value + "/" + document.querySelector("#settingSubRounds")?.value`)) ===
-    "80/40"
+  "obsolete tool settings are absent",
+  await evalJs(`!document.querySelector("#settingToolRounds, #settingSubRounds, [data-setting=archiveRead]")`)
 );
-await evalJs(
-  `const i = document.querySelector("#settingToolRounds"); i.value = "12"; i.dispatchEvent(new Event("input")); document.querySelector("#closeSettings").click(); true`
-);
+await evalJs(`document.querySelector("#closeSettings").click(); true`);
 await sleep(300);
 await evalJs(`document.querySelector("#workAuto").click(); true`);
 check("first policy step is automatic review", (await evalJs(`document.querySelector("#workAuto").textContent`)) === "审而后行");
@@ -193,9 +190,7 @@ await waitFor(`[...document.querySelectorAll('.message.assistant')].at(-1)?.data
 const last = await evalJs(
   `(a => ({ steps: a.querySelectorAll(".tool-step").length, text: a.querySelector(".markdown").textContent.slice(-60) }))([...document.querySelectorAll('.message.assistant')].at(-1))`
 );
-check("round cap from settings stops the loop at 12", last.steps === 12, JSON.stringify(last));
-// 工具定义照带（撤掉了 Anthropic 会拒），只禁再调
-check("final round keeps the tools but forbids calling them", /工具数 [1-9][0-9]*｜禁调/.test(last.text), last.text);
+check("model completes all twelve tool rounds", last.steps === 12 && /十二轮完成/.test(last.text), JSON.stringify(last));
 const folds = await evalJs(
   `(a => ({ folded: a.querySelectorAll(".tool-step.folded").length, foldable: a.querySelectorAll(".tool-step.foldable").length, lines: (a.querySelector(".tool-step .tool-output")?.textContent || "").split("\\n").length }))([...document.querySelectorAll('.message.assistant')].at(-1))`
 );
@@ -211,18 +206,26 @@ check(
     await evalJs(`[...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step .tool-more")?.textContent || ""`)
   )
 );
-await evalJs(`[...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step .tool-more").click(); true`);
+const longStep = `[...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step")`,
+  moreButton = `${longStep}.querySelector("[data-step-more]")`;
+const enterMore = async () => {
+  const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+  await send("Input.dispatchKeyEvent", { type: "keyDown", ...key, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+};
+await evalJs(`${moreButton}.focus(); true`);
+await enterMore();
 check(
-  "展开全部 reveals every line and offers to clip again",
+  "展开全部 reveals every line and leaves focus on the clip button",
   await evalJs(
-    `(s => s.querySelector(".tool-output").textContent.split("\\n").length > 10 && s.querySelector(".tool-more").textContent === "只看前 10 行")([...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step"))`
+    `${longStep}.querySelector(".tool-output").textContent.split("\\n").length > 10 && ${moreButton}.textContent === "只看前 10 行" && document.activeElement === ${moreButton}`
   )
 );
-await evalJs(`[...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step .tool-more").click(); true`);
+await enterMore();
 check(
-  "clipping again shows 10 lines",
+  "clipping again shows 10 lines and keeps the button focused",
   await evalJs(
-    `[...document.querySelectorAll('.message.assistant')].at(-1).querySelector(".tool-step .tool-output").textContent.split("\\n").length === 10`
+    `${longStep}.querySelector(".tool-output").textContent.split("\\n").length === 10 && document.activeElement === ${moreButton}`
   )
 );
 
@@ -232,13 +235,16 @@ await evalJs(
 );
 await sleep(1500);
 await send("Page.navigate", { url: PAGE });
-await waitFor(
-  `typeof __yanState === "function" && __yanState().conversations.some(c => c.messages.some(m => m.id === "a9" && m.status === "interrupted"))`,
-  8000
-);
-const recovered = await evalJs(
-  `(() => { const m = __yanState().conversations.flatMap(c => c.messages).find(m => m.id === "a9"); return { status: m.status, step: m.steps[0].status, result: m.steps[0].result }; })()`
-);
+// 刷新前那一页若有一笔租约没送到桥接（机器慢时离页的 keepalive 容易被丢），桥接仍当它活着：这段先停在
+// 「生成中」，要等租约过期才收束（server/chats.js 的 LEASE_MS，15 秒）。先等开页把事件绑上（bindEvents 在
+// 第一次报到之后），再给足这段租约的时间；量到的状态写进失败信息，下次红了直接看得出停在哪。
+await waitFor(`typeof document.querySelector("#openLibrary")?.onclick === "function"`, 30000);
+const readA9 = `(() => { if (typeof __yanState !== "function") return { status: "booting" }; const m = __yanState().conversations.flatMap(c => c.messages).find(m => m.id === "a9"); return m ? { status: m.status, step: m.steps?.[0]?.status, result: m.steps?.[0]?.result } : { status: "missing" }; })()`;
+let recovered = await evalJs(readA9);
+for (let waited = 0; waited < 25000 && recovered.status !== "interrupted"; waited += 250) {
+  await sleep(250);
+  recovered = await evalJs(readA9);
+}
 check(
   "reload settles pending step",
   recovered.status === "interrupted" && recovered.step === "skipped" && recovered.result === "连接中断",

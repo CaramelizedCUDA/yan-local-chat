@@ -14,6 +14,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { pipeline } = require("node:stream/promises");
+const { debugWarn } = require("./debug.js");
 const { Transform } = require("node:stream");
 const { jsonRoute, errorText, writeAtomic, readJsonFile, fileHash } = require("./http.js");
 const { WORK_SKIP, INTENT_PATH, INTENT_LEGACY_PATH } = require("./work/paths.js");
@@ -21,6 +22,58 @@ const { WORK_SKIP, INTENT_PATH, INTENT_LEGACY_PATH } = require("./work/paths.js"
 const KEY = /^[\w-]{1,80}~[\w-]{1,80}$/;
 
 // ---------- .gitignore：常用的那些写法（注释、! 取反、末尾 / 只管目录、带 / 的从所在目录算起、* ? ** [..]） ----------
+// Git 的通配按字节走；用 Latin-1 把 UTF-8 的每个字节映到一个正则字符，ASCII 不必转换。
+const globBytes = text => (/[^\x00-\x7f]/.test(text) ? Buffer.from(text, "utf8").toString("latin1") : text);
+const byteAtom = ch => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
+const POSIX_CLASSES = new Map([
+  ["alnum", "0-9A-Za-z"],
+  ["alpha", "A-Za-z"],
+  ["blank", "\\x09\\x20"],
+  ["cntrl", "\\x00-\\x1f\\x7f"],
+  ["digit", "0-9"],
+  ["graph", "\\x21-\\x7e"],
+  ["lower", "a-z"],
+  ["print", "\\x20-\\x7e"],
+  ["punct", "\\x21-\\x2f\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7e"],
+  ["space", "\\x09-\\x0d\\x20"],
+  ["upper", "A-Z"],
+  ["xdigit", "0-9A-Fa-f"]
+]);
+// Git 先把区间起点当作成员读一遍，因此 [z-a] 仍匹配 z；转义的连字符只作字面量。
+// 逐个生成正则原子，类本身不能跨目录分隔符。
+function ignoreClass(text, start) {
+  const negate = text[start] === "!" || text[start] === "^";
+  let i = start + Number(negate),
+    members = "",
+    previous = "";
+  do {
+    let ch = text[i];
+    if (!ch) return null; // 没有闭合，Git 也不会匹配这条通配
+    if (ch === "\\") {
+      ch = text[++i];
+      if (!ch) return null;
+      members += byteAtom(ch);
+    } else if (ch === "-" && previous && text[i + 1] && text[i + 1] !== "]") {
+      let end = text[++i];
+      if (end === "\\") end = text[++i];
+      if (!end) return null;
+      if (previous <= end) members += `${byteAtom(previous)}-${byteAtom(end)}`;
+      ch = "";
+    } else if (ch === "[" && text[i + 1] === ":") {
+      const end = text.indexOf("]", i + 2);
+      if (end < 0) return null;
+      if (end > i + 2 && text[end - 1] === ":") {
+        const set = POSIX_CLASSES.get(text.slice(i + 2, end - 1));
+        if (!set) return null; // Git 不匹配未知的 POSIX 字符类
+        members += set;
+        i = end;
+        ch = "";
+      } else members += byteAtom(ch);
+    } else members += byteAtom(ch);
+    previous = ch;
+  } while (text[++i] !== "]");
+  return { end: i, body: `(?!/)[${negate ? "^" : ""}${members}]` };
+}
 function ignoreRule(line, base) {
   let text = line.replace(/(?<!\\)\s+$/, "");
   if (!text || text.startsWith("#")) return null;
@@ -32,6 +85,7 @@ function ignoreRule(line, base) {
   const anchored = text.includes("/");
   text = text.replace(/^\//, "");
   if (!text) return null;
+  text = globBytes(text);
   let body = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -42,19 +96,14 @@ function ignoreRule(line, base) {
     } else if (ch === "*") body += "[^/]*";
     else if (ch === "?") body += "[^/]";
     else if (ch === "[") {
-      const end = text.indexOf("]", i + 1);
-      if (end < 0) body += "\\[";
-      else {
-        body += `[${text
-          .slice(i + 1, end)
-          .replace(/^!/, "^")
-          .replace(/\\/g, "\\\\")}]`;
-        i = end;
-      }
+      const set = ignoreClass(text, i + 1);
+      if (!set) return null;
+      body += set.body;
+      i = set.end;
     } else if (ch === "\\" && i + 1 < text.length) body += text[++i].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
     else body += ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   }
-  return { negate, dirOnly, base, test: new RegExp(anchored ? `^${body}$` : `^(?:.*/)?${body}$`) };
+  return { negate, dirOnly, base: globBytes(base), test: new RegExp(anchored ? `^${body}$` : `^(?:.*/)?${body}$`, "s") };
 }
 /** 这一层的 .gitignore 接在上层的规则后面；根上先读仓库自己的 .git/info/exclude（不随仓库走的那份，git 一样认） @param {string} abs @param {string} rel @param {any[]} rules */
 function rulesFor(abs, rel, rules) {
@@ -66,7 +115,8 @@ function rulesIn(file, rel, rules) {
   let text = "";
   try {
     text = fs.readFileSync(file, "utf8");
-  } catch {
+  } catch (error) {
+    if (error.code !== "ENOENT") debugWarn(`忽略规则读不出（${file}）`, error);
     return rules;
   }
   const own = text
@@ -77,6 +127,8 @@ function rulesIn(file, rel, rules) {
 }
 // 后写的规则盖过先写的（git 的规矩）；规则里的路径从写它的那一层算起
 function ignored(rules, rel, dir) {
+  if (!rules.length) return false;
+  rel = globBytes(rel);
   let out = false;
   for (const rule of rules) {
     if (rule.dirOnly && !dir) continue;
@@ -86,8 +138,8 @@ function ignored(rules, rel, dir) {
   return out;
 }
 
-/** @param {{ home: () => string, skip?: () => string[], deleted?: (id: string) => boolean }} options */
-module.exports = function createCheckpoints({ home, skip = () => [], deleted = () => false }) {
+/** @param {{ home: () => string, skip?: () => string[], deleted?: (id: string) => boolean, route?: typeof jsonRoute }} options */
+module.exports = function createCheckpoints({ home, skip = () => [], deleted = () => false, route = jsonRoute }) {
   const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
   /** @param {string} dir */
   const storeAt = dir => ({ dir, objects: path.join(dir, "对象"), book: path.join(dir, "册"), index: path.join(dir, "索引.json") });
@@ -110,12 +162,12 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
   const taking = new Set();
   function serial(store, task) {
     const before = queues.get(store.dir) || Promise.resolve(),
-      run = before.catch(() => {}).then(task);
-    queues.set(
-      store.dir,
-      run.catch(() => {})
-    );
-    return run;
+      run = before.catch(() => {}).then(task),
+      tail = run.catch(() => {});
+    queues.set(store.dir, tail);
+    return run.finally(() => {
+      if (queues.get(store.dir) === tail) queues.delete(store.dir);
+    });
   }
   function putObject(store, text) {
     const hash = crypto.createHash("sha1").update(text).digest("hex"),
@@ -246,7 +298,7 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
           }
           next[rel] = [stat.size, stat.mtimeMs, hash, stat.ctimeMs];
           files += 1;
-          return ["f", name, hash, stat.size];
+          return ["f", name, hash, stat.size, ...(process.platform === "win32" ? [] : [stat.mode & 0o777])];
         } catch {
           return ["x", name];
         }
@@ -276,27 +328,35 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     if (!page?.tree) throw Error("这一答的检查点已不在");
     const files = new Map(),
       unknown = new Set(),
-      dirs = new Set();
+      dirs = new Set(),
+      modes = new Map();
     const read = (hash, rel) => {
-      const items = JSON.parse(fs.readFileSync(objectPath(store, hash), "utf8"));
-      for (const [kind, name, ref] of items) {
+      if (!/^[0-9a-f]{40}$/.test(hash)) throw Error("检查点目录对象编号无效");
+      const bytes = fs.readFileSync(objectPath(store, hash));
+      if (crypto.createHash("sha1").update(bytes).digest("hex") !== hash) throw Error("检查点目录对象内容与编号不符");
+      const items = JSON.parse(bytes.toString("utf8"));
+      for (const [kind, name, ref, , mode] of items) {
         const sub = rel ? `${rel}/${name}` : name;
         if (kind === "d") {
           dirs.add(sub);
           read(ref, sub);
-        } else if (kind === "f") files.set(sub, ref);
-        else unknown.add(sub);
+        } else if (kind === "f") {
+          if (!/^[0-9a-f]{40}$/.test(ref)) throw Error("检查点文件对象编号无效");
+          files.set(sub, ref);
+          if (Number.isInteger(mode) && mode >= 0 && mode <= 0o777) modes.set(sub, mode);
+        } else unknown.add(sub);
       }
     };
     read(page.tree, "");
-    return { files, unknown, dirs };
+    return { files, unknown, dirs, modes };
   }
   // 此刻的目录：路径 → 哈希（大小、时刻与索引对得上的不重读），连同此刻有哪些夹
   async function presentOf(store) {
     const index = readJsonFile(store.index, {}),
       files = new Map(),
       dirs = new Set(),
-      unknown = new Set();
+      unknown = new Set(),
+      modes = new Map();
     const tree = await walk(
       store.full,
       async (abs, rel, name) => {
@@ -307,6 +367,7 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
             rel,
             seen && seen[0] === stat.size && seen[1] === stat.mtimeMs && seen[3] === stat.ctimeMs ? seen[2] : await fileHash(abs)
           );
+          if (process.platform !== "win32") modes.set(rel, stat.mode & 0o777);
           return ["f", name];
         } catch {
           // 读不到是「不明」，不能当成内容变了或文件丢了。
@@ -326,7 +387,7 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
       }
     };
     collectDirs(tree, "");
-    return { files, dirs, unknown };
+    return { files, dirs, unknown, modes };
   }
   // 要动哪几件：changed 改回、removed（此刻没有）补回、added（那一刻没有）删去。
   // 夹只在底下一件文件也不牵涉时才单列（路径带 /）：空夹建了或删了，文件那几行管不到它
@@ -334,35 +395,56 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     const then = snapshotOf(store, key),
       now = await presentOf(store),
       changes = [];
-    const unobserved = rel => [...now.unknown].some(item => rel === item || rel.startsWith(`${item}/`));
+    // 路径集合已在内存：沿祖先查不明项，不必为每件文件重扫整张表。
+    const under = (paths, rel) => {
+      for (let at = rel; at !== "."; at = path.posix.dirname(at)) {
+        if (paths.has(at)) return true;
+      }
+      return false;
+    };
+    const unobserved = rel => under(now.unknown, rel);
     for (const [rel, hash] of then.files) {
       if (unobserved(rel)) continue;
-      if (!now.files.has(rel)) changes.push({ path: rel, kind: "removed", hash });
-      else if (now.files.get(rel) !== hash) changes.push({ path: rel, kind: "changed", hash });
+      const mode = then.modes.get(rel);
+      if (!now.files.has(rel)) changes.push({ path: rel, kind: "removed", hash, mode });
+      else if (now.files.get(rel) !== hash || (mode !== undefined && now.modes.has(rel) && now.modes.get(rel) !== mode)) {
+        changes.push({ path: rel, kind: "changed", hash, mode });
+      }
     }
     // 那一刻读不了的（被占着的文件、进不去的夹）与忽略的，连同其下的，此刻有也不删
     const unclear = rel => {
       // 确实读过 .yan 这一层、图也没有单独记作不明：它的缺席是已知的，不能被父层的不明盖住。
       if (isIntent(rel) && then.dirs.has(INTENT_DIR) && !then.unknown.has(rel)) return false;
-      return [...then.unknown].some(item => rel === item || rel.startsWith(`${item}/`));
+      return under(then.unknown, rel);
     };
     for (const rel of now.files.keys()) if (!then.files.has(rel) && !unclear(rel)) changes.push({ path: rel, kind: "added" });
-    const holds = (paths, dir) => [...paths].some(rel => rel.startsWith(`${dir}/`));
-    for (const dir of then.dirs)
-      if (!now.dirs.has(dir) && !holds(then.files.keys(), dir) && !holds(then.dirs, dir))
-        changes.push({ path: `${dir}/`, kind: "removed" });
+    // 每棵树只索引一回有后代的夹；共享祖先已有记录时即可停。
+    const parentsOf = tree => {
+      const parents = new Set();
+      for (const paths of [tree.files.keys(), tree.dirs])
+        for (const rel of paths)
+          for (let dir = path.posix.dirname(rel); dir !== "." && !parents.has(dir); dir = path.posix.dirname(dir)) parents.add(dir);
+      return parents;
+    };
+    const thenParents = parentsOf(then),
+      nowParents = parentsOf(now);
+    for (const dir of then.dirs) if (!now.dirs.has(dir) && !thenParents.has(dir)) changes.push({ path: `${dir}/`, kind: "removed" });
     for (const dir of now.dirs)
       if (
         !then.dirs.has(dir) &&
         !unclear(dir) &&
-        !holds(now.files.keys(), dir) &&
-        !holds(now.dirs, dir) &&
+        !nowParents.has(dir) &&
         // 底下只有忽略的（node_modules、.gitignore 写了的）不算空夹，删不得
         !fs.readdirSync(path.join(store.full, ...dir.split("/"))).length
       )
         changes.push({ path: `${dir}/`, kind: "added" });
     changes.sort((a, b) => (a.path < b.path ? -1 : 1));
-    return { changes, dirs: then.dirs };
+    // 用户确认的是这份清单及其中各件的当前版本；同名同类的再次修改也须重新确认。
+    const version = crypto
+      .createHash("sha256")
+      .update(JSON.stringify(changes.map(change => [change, now.files.get(change.path), now.modes.get(change.path)])))
+      .digest("hex");
+    return { changes, dirs: then.dirs, version };
   }
   // 补回、改回之前，从根往下逐层看那条路：那一刻的夹此刻成了链接（目录联接、符号链接）的拆掉链接、建回真夹——
   // 不然 mkdir 与写入会顺着链接落到目录之外；成了文件的、或别的说不清的，宁可这一件不动
@@ -377,13 +459,24 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     }
     return dir;
   }
-  async function restore(rootDir, key) {
+  async function restore(rootDir, key, confirmed) {
     const store = storeOf(rootDir);
     return serial(store, async () => {
-      const { changes, dirs } = await changesOf(store, key),
-        failed = [];
+      const { changes, dirs, version } = await changesOf(store, key);
+      if (version !== confirmed) throw Error("目录在确认后已有变动，请重新退回");
+      const failed = [];
       let restored = 0,
         removed = 0;
+      // 先验要恢复的对象，再动工作目录；坏对象不能让本来还在的新增文件先消失。
+      for (const change of changes) {
+        if (!change.hash) continue;
+        try {
+          if ((await fileHash(objectPath(store, change.hash))) !== change.hash) throw Error("检查点文件对象内容与编号不符");
+        } catch (error) {
+          failed.push(`${change.path}：${errorText(error, 80)}`);
+        }
+      }
+      if (failed.length) return { restored, removed, failed };
       // 先删后补：文件被换成同名的夹（或反过来）时，占着那条路的先让开
       for (const change of [...changes.filter(c => c.kind === "added"), ...changes.filter(c => c.kind !== "added")]) {
         const rel = change.path.replace(/\/$/, ""),
@@ -406,17 +499,36 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
           } else {
             const parent = realParent(store.full, rel),
               stat = fs.lstatSync(target, { throwIfNoEntry: false });
+            temp = path.join(parent, `.yan-restore-${process.pid}-${crypto.randomBytes(8).toString("hex")}.tmp`);
+            const hash = crypto.createHash("sha1");
+            await pipeline(
+              fs.createReadStream(objectPath(store, change.hash)),
+              new Transform({
+                transform(chunk, _encoding, done) {
+                  hash.update(chunk);
+                  done(null, chunk);
+                }
+              }),
+              fs.createWriteStream(temp, { flags: "wx", mode: 0o600 })
+            );
+            if (hash.digest("hex") !== change.hash) throw Error("检查点文件对象内容与编号不符");
+            if (process.platform !== "win32") {
+              const fallbackMode = stat?.isFile() ? stat.mode & 0o777 : 0o666 & ~process.umask();
+              fs.chmodSync(temp, change.mode ?? fallbackMode);
+            }
+            // 校验成功后才让原件让位；空夹之外的目录仍不动。
             if (stat?.isSymbolicLink()) fs.unlinkSync(target);
-            // 此刻成了夹：底下新出的已在上面删去，空了才让位；还剩东西（忽略的、读不了的）就不动它
             else if (stat?.isDirectory()) fs.rmdirSync(target);
-            temp = path.join(parent, `.${path.basename(target)}.yan-${process.pid}.tmp`);
-            fs.copyFileSync(objectPath(store, change.hash), temp);
             fs.renameSync(temp, target);
             temp = "";
             restored += 1;
           }
         } catch (error) {
-          if (temp) fs.rmSync(temp, { force: true });
+          if (temp) {
+            try {
+              fs.rmSync(temp, { force: true });
+            } catch {}
+          }
           failed.push(`${change.path}：${errorText(error, 80)}`);
         }
       }
@@ -424,18 +536,46 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     });
   }
   // ---------- 清理：对话删了，它的几张册跟着删，没有册再用的对象删去 ----------
+  function bookEntries(store) {
+    try {
+      return fs.readdirSync(store.book);
+    } catch (error) {
+      if (error.code === "ENOENT") return []; // 册尚未建；其他读取失败不等于空册。
+      throw error;
+    }
+  }
   function collect(store) {
     const keep = new Set(),
+      visitedTrees = new Set(),
+      validHash = hash => typeof hash === "string" && /^[0-9a-f]{40}$/.test(hash),
       mark = hash => {
-        if (keep.has(hash)) return;
+        if (!validHash(hash)) throw Error("检查点目录对象编号无效");
+        if (visitedTrees.has(hash)) return;
+        visitedTrees.add(hash);
         keep.add(hash);
-        for (const item of readJsonFile(objectPath(store, hash), []))
+        const bytes = fs.readFileSync(objectPath(store, hash));
+        if (crypto.createHash("sha1").update(bytes).digest("hex") !== hash) throw Error("检查点目录对象内容与编号不符");
+        const items = JSON.parse(bytes.toString("utf8"));
+        if (!Array.isArray(items)) throw Error("检查点目录对象损坏");
+        for (const item of items) {
+          if (!Array.isArray(item) || !["d", "f", "x"].includes(item[0])) throw Error("检查点条目损坏");
           if (item[0] === "d") mark(item[2]);
-          else if (item[0] === "f") keep.add(item[2]);
+          else if (item[0] === "f") {
+            if (!validHash(item[2])) throw Error("检查点文件对象编号无效");
+            keep.add(item[2]);
+          }
+        }
       };
-    for (const name of fs.existsSync(store.book) ? fs.readdirSync(store.book) : []) {
-      const page = readJsonFile(path.join(store.book, name), null);
-      if (page?.tree) mark(page.tree);
+    // 只在所有仍存活的册及目录对象都能读全时才清理。暂时读不到不等于没人引用。
+    // 文件内容可能恰好等于目录对象 JSON，不能以 keep 判断子树已经遍历。
+    try {
+      for (const name of bookEntries(store)) {
+        if (!name.endsWith(".json")) continue;
+        const page = JSON.parse(fs.readFileSync(path.join(store.book, name), "utf8"));
+        mark(page?.tree);
+      }
+    } catch {
+      return;
     }
     for (const prefix of fs.existsSync(store.objects) ? fs.readdirSync(store.objects) : []) {
       const dir = path.join(store.objects, prefix);
@@ -454,7 +594,7 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
       const store = storeAt(path.join(home(), code));
       // 在途拍摄已标作废，由拍摄那边丢弃并回收；已落册的在同一目录队列中删册、回收，不和拍摄并发改对象。
       await serial(store, async () => {
-        const pages = fs.existsSync(store.book) ? fs.readdirSync(store.book).filter(name => name.startsWith(prefix)) : [];
+        const pages = bookEntries(store).filter(name => name.startsWith(prefix));
         if (!pages.length) return;
         for (const name of pages) fs.rmSync(path.join(store.book, name), { force: true });
         collect(store);
@@ -472,22 +612,33 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     if (!path.isAbsolute(root) || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) throw Error("目录不在");
     return root;
   };
+  let active = 0;
+  const scoped = (handle, describe) =>
+    route(async body => {
+      active += 1;
+      try {
+        return await handle(body);
+      } finally {
+        active -= 1;
+      }
+    }, describe);
   return {
     dropConversation,
+    busy: () => active > 0 || queues.size > 0,
     routes: {
-      "POST /api/checkpoint/take": jsonRoute(
+      "POST /api/checkpoint/take": scoped(
         body => take(rootOf(body), keyOf(body)),
         error => `检查点未能记下：${errorText(error, 200)}`
       ),
-      "POST /api/checkpoint/diff": jsonRoute(
+      "POST /api/checkpoint/diff": scoped(
         async body => {
-          const { changes } = await changesOf(storeOf(rootOf(body)), keyOf(body));
-          return { changes: changes.map(({ path: file, kind }) => ({ path: file, kind })) };
+          const { changes, version } = await changesOf(storeOf(rootOf(body)), keyOf(body));
+          return { changes: changes.map(({ path: file, kind }) => ({ path: file, kind })), version };
         },
         error => errorText(error, 200)
       ),
-      "POST /api/checkpoint/restore": jsonRoute(
-        body => restore(rootOf(body), keyOf(body)),
+      "POST /api/checkpoint/restore": scoped(
+        body => restore(rootOf(body), keyOf(body), body.version),
         error => `未能退回：${errorText(error, 200)}`
       )
     }

@@ -1,0 +1,940 @@
+/* 工作区独立于卷宗。栏顶工作区、网页签共享；内容内部各自滚动。 */
+/* 只缓动开合的比例，不缓动实际尺寸；拖动分隔线、调整窗口时仍立即跟手。 */
+@property --work-pane-open {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+@property --work-terminal-max {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+.stage-body,
+.stage-browser {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+.stage-browser {
+  flex-direction: column;
+}
+.stage-head > #stageWorkBtn {
+  position: relative;
+  flex: none;
+  margin-right: 12px;
+}
+/* 工作区与网页签分属两面；在原有间距里留一道短丝栏，不增加栏顶宽度。 */
+.stage-head > #stageWorkBtn::after {
+  content: "";
+  position: absolute;
+  right: -6px;
+  top: 50%;
+  width: 1px;
+  height: 18px;
+  transform: translateY(-50%);
+  background: color-mix(in srgb, var(--ink-3) 55%, transparent);
+  pointer-events: none;
+}
+.stage-head:has(#stageWorkBtn[aria-pressed="true"]) :is(#stageMenuBtn, #stagePen) {
+  display: none;
+}
+.work-page {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+}
+.work-page .work-inner {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  container-type: inline-size;
+}
+.work-rail {
+  flex: 0 0 43px;
+  border-right: 1px solid var(--line);
+  background: var(--paper-2);
+}
+.stage-views {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.work-rail .stage-views {
+  height: 100%;
+  flex-direction: column;
+  padding: 8px 0;
+}
+.stage-views button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  transition:
+    background var(--dur-quick),
+    border-color var(--dur-quick);
+}
+.stage-views button .brush {
+  width: 19px;
+  height: 19px;
+  opacity: 0.65;
+  transition: opacity var(--dur-quick);
+}
+.stage-views button:hover {
+  background: var(--paper-3);
+}
+.stage-views button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.stage-views button[aria-pressed="true"] .brush {
+  opacity: 1;
+}
+.stage-views button[aria-pressed="true"] .brush .ink {
+  fill: var(--accent);
+}
+.work-rail [data-work-terminal] {
+  margin-top: auto;
+}
+.work-explorer {
+  position: relative;
+  flex: 0 0 auto;
+  --work-pane-open: 1;
+  width: calc(clamp(112px, var(--work-tree-width, 215px), 42cqi) * var(--work-pane-open));
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--paper-2);
+}
+.work-resize {
+  --work-pane-open: 1;
+  flex: 0 0 calc(5px * var(--work-pane-open));
+  cursor: col-resize;
+  box-shadow: inset 1px 0 var(--line);
+  touch-action: none;
+}
+.work-resize:hover,
+.work-resize:active {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.work-page :is(.work-explorer, .work-resize) {
+  transition:
+    --work-pane-open var(--dur-lay) var(--ease-lay),
+    visibility var(--dur-lay) allow-discrete;
+}
+.work-collapsed :is(.work-explorer, .work-resize) {
+  --work-pane-open: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.work-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: var(--stage-row-height);
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--line);
+}
+.work-bar .library-crumbs {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex-wrap: nowrap;
+  scrollbar-width: none;
+  font-size: var(--fs-note);
+}
+.work-bar .library-crumbs > * {
+  flex: none;
+}
+.work-bar-acts {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 1px;
+}
+.work-bar-acts button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-s);
+  color: var(--ink-3);
+  transition:
+    background var(--dur-quick),
+    color var(--dur-quick);
+}
+.work-bar-acts button:hover:not(:disabled) {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+.work-bar-acts button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.work-bar-acts button .brush,
+#workFind button .brush {
+  width: 16px;
+  height: 16px;
+}
+.work-bar-acts button .brush {
+  opacity: 0.72;
+  transition: opacity var(--dur-quick);
+}
+.work-bar-acts button:hover:not(:disabled) .brush {
+  opacity: 1;
+}
+.work-bar-sep {
+  width: 1px;
+  height: 12px;
+  margin: 0 2px;
+  background: var(--line);
+}
+.work-tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 7px 4px;
+}
+.work-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 27px;
+  padding: 3px 5px 3px calc(3px + var(--work-indent));
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  font-size: var(--fs-small);
+}
+.work-row:hover {
+  background: var(--paper-3);
+}
+.work-row[aria-current="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.work-row.ctx-target {
+  background: color-mix(in srgb, var(--accent) 7%, var(--paper-3));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.work-row.renaming {
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.work-rename {
+  flex: 1;
+  min-width: 0;
+  height: 21px;
+  padding: 0 4px;
+  border: 0;
+  border-bottom: 1.5px solid var(--accent);
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font: var(--fs-small) var(--body);
+}
+.work-row:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.work-chevron {
+  width: 12px;
+  flex: none;
+  color: var(--ink-3);
+  text-align: center;
+}
+.work-row[aria-expanded="true"] .work-chevron {
+  transform: rotate(90deg);
+}
+.work-row .fi,
+.work-tab .fi {
+  width: 17px;
+  height: 19px;
+  flex: none;
+}
+.work-row strong,
+.work-name,
+.work-name small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+}
+.work-name {
+  display: grid;
+  gap: 2px;
+}
+.work-name small,
+.work-tree-note,
+.work-children > small {
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.work-tree-note,
+.work-children > small {
+  display: block;
+  padding: 8px;
+}
+.work-find-mode .work-bar :is([data-work-pick], [data-work-new], .work-bar-sep) {
+  display: none;
+}
+#workFind {
+  position: relative;
+  display: flex;
+  margin: 8px 8px 2px;
+  min-width: 0;
+}
+#workFind input,
+#workCommand input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  padding: 5px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+}
+#workFind input {
+  width: 100%;
+  height: 30px;
+  padding: 4px 30px 4px 8px;
+  font-size: var(--fs-small);
+}
+#workFind button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-s);
+}
+#workFind button:hover {
+  background: var(--paper-3);
+}
+#workFind:focus-within input {
+  border-color: var(--accent);
+}
+.work-editor {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+}
+.work-tabbar {
+  flex: none;
+  height: var(--stage-row-height);
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+}
+/* 没开文件就没有页签栏；目录路径一行独立保留。 */
+.work-tabbar:not(:has(.work-tab)) {
+  display: none;
+}
+.work-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.work-tab {
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+  max-width: 180px;
+  height: calc(var(--stage-row-height) - 1px);
+  padding: 0 4px;
+  border-right: 1px solid var(--line);
+  color: var(--ink-3);
+}
+.work-tab.on {
+  color: var(--ink);
+  box-shadow: inset 0 -2px var(--accent);
+}
+.work-tab > [data-work-tab] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: var(--fs-small);
+}
+.work-tab > [data-work-tab] span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-tab-preview > [data-work-tab] > span:last-child {
+  font-style: italic;
+  color: var(--ink-3);
+}
+.work-tab .brush {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+.work-tab > [data-work-tab-close] {
+  flex: none;
+  width: 21px;
+  height: 25px;
+  font-size: 15px;
+}
+.work-tab > [data-work-tab-close]:hover {
+  background: var(--paper-3);
+}
+.work-docmode {
+  padding: 0 5px;
+  flex: none;
+}
+.work-content {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.work-empty .work-leaf {
+  width: 64px;
+  height: 64px;
+  opacity: 0.5;
+}
+#workContent > .file-viewer.in-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  animation: none;
+}
+#workContent > .file-viewer.in-stage .file-viewer-head {
+  height: 32px;
+  padding: 0 8px;
+  gap: 6px;
+}
+#workContent > .file-viewer.in-stage .file-viewer-head > .seal {
+  display: none;
+}
+#workContent > .file-viewer.in-stage .file-viewer-stage {
+  padding: 8px;
+  mask-image: none;
+}
+#workContent > .file-viewer.in-stage :is(.file-viewer-image, .file-viewer-media video) {
+  max-height: 100%;
+}
+#workContent > .file-viewer.in-stage .file-viewer-frame {
+  width: 100%;
+  height: 100%;
+}
+#workContent > .file-viewer.in-stage .file-viewer-text {
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 0;
+}
+#workContent .change-diff .split-diff {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.work-diff-head {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 8px;
+}
+.work-terminal {
+  position: relative;
+  --work-pane-open: 1;
+  --work-terminal-max: 0;
+  --work-terminal-base: clamp(112px, var(--work-terminal-height, 185px), 75%);
+  flex: 0 0 calc((var(--work-terminal-base) + (100% - var(--work-terminal-base)) * var(--work-terminal-max)) * var(--work-pane-open));
+  min-height: 0;
+  overflow: clip;
+  transition:
+    --work-pane-open var(--dur-lay) var(--ease-lay),
+    --work-terminal-max var(--dur-lay) var(--ease-lay),
+    display var(--dur-lay) allow-discrete;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: var(--paper-2);
+}
+.work-terminal-grip {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.work-terminal-grip:hover,
+.work-terminal-grip:focus-visible {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.work-terminal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 9px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.work-terminal-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.work-terminal-actions button,
+#workCommand button {
+  width: 25px;
+  height: 25px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-s);
+  color: var(--ink-3);
+}
+.work-terminal-actions button .brush,
+#workCommand button .brush {
+  width: 16px;
+  height: 16px;
+}
+.work-terminal-actions button:hover:not(:disabled),
+#workCommand button:hover:not(:disabled) {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+.work-terminal-actions button:disabled,
+#workCommand button:disabled {
+  opacity: 0.35;
+}
+.work-terminal-actions [aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.work-terminal-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 9px 12px;
+  font:
+    12px/1.6 ui-monospace,
+    Consolas,
+    monospace;
+  color: var(--ink);
+}
+#workTerminalOutput {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#workTerminalOutput:empty {
+  display: none;
+}
+#workCommand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font: inherit;
+}
+#workTerminalPrompt {
+  max-width: 65%;
+  overflow-wrap: anywhere;
+  color: var(--accent);
+}
+#workCommand input {
+  flex: 1 1 65px;
+  min-width: 40px;
+  height: 25px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  caret-color: var(--accent);
+  font: inherit;
+}
+.work-terminal.hidden {
+  --work-pane-open: 0;
+  pointer-events: none;
+}
+@starting-style {
+  .work-terminal:not(.hidden) {
+    --work-pane-open: 0;
+  }
+}
+.work-terminal-wide .work-terminal-grip {
+  display: none;
+}
+.work-tabbar {
+  --work-terminal-max: 0;
+  height: calc(var(--stage-row-height) * (1 - var(--work-terminal-max)));
+  overflow: clip;
+  transition:
+    --work-terminal-max var(--dur-lay) var(--ease-lay),
+    visibility var(--dur-lay) allow-discrete;
+}
+.work-terminal-wide .work-tabbar {
+  --work-terminal-max: 1;
+  border-bottom-width: 0;
+  visibility: hidden;
+}
+.work-terminal-wide .work-terminal {
+  --work-terminal-max: 1;
+}
+.work-page .hidden {
+  display: none !important;
+}
+/* 地址行那对「览 / 源」：落在收藏左边，收藏的位置不动；只在有两种看法时挂出 */
+.stage-nav > .stage-docmode {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  margin-right: 4px;
+}
+.stage-nav > .stage-docmode.hidden {
+  display: none;
+}
+.stage-nav > .stage-docmode button {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 0;
+  transition: background var(--dur-quick);
+}
+.stage-nav > .stage-docmode button:first-child {
+  border-radius: var(--radius-m) 0 0 var(--radius-m);
+}
+.stage-nav > .stage-docmode button:last-child {
+  border-radius: 0 var(--radius-m) var(--radius-m) 0;
+}
+.stage-nav > .stage-docmode button + button {
+  border-left: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.stage-nav > .stage-docmode button .brush {
+  width: 17px;
+  height: 17px;
+  opacity: 0.42;
+  transition: opacity var(--dur-quick);
+}
+.stage-nav > .stage-docmode button:hover .brush {
+  opacity: 0.72;
+}
+.stage-nav > .stage-docmode button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.stage-nav > .stage-docmode button[aria-pressed="true"] .brush {
+  opacity: 1;
+}
+.stage-nav > .stage-docmode button[aria-pressed="true"] .brush .ink,
+.stage-nav > .stage-docmode button[aria-pressed="true"] .brush .ink2 {
+  fill: var(--accent);
+}
+.stage-nav > .stage-docmode:not(.hidden) ~ #stageMarks {
+  margin-left: 0;
+}
+
+/* 只换件图已有的色值；沿用卷宗的纸形、笔画、缩略图样式。 */
+.work-page {
+  --work-add: #21764c;
+  --work-mod: #a66b13;
+  --work-del: #b83b3b;
+}
+:root[data-theme="dark"] .work-page {
+  --work-add: #66c890;
+  --work-mod: #e6b459;
+  --work-del: #f07979;
+}
+.work-page .fi[data-state="add"],
+.work-page .fi-thumb[data-state="add"] {
+  --fc: var(--work-add);
+}
+.work-page .fi[data-state="mod"],
+.work-page .fi-thumb[data-state="mod"] {
+  --fc: var(--work-mod);
+}
+.work-page .fi[data-state="del"],
+.work-page .fi-thumb[data-state="del"] {
+  --fc: var(--work-del);
+}
+.work-page .fi[data-state="missing"],
+.work-page .fi-thumb[data-state="missing"] {
+  --fc: var(--ink-3);
+}
+.work-page .fi-thumb[data-state] {
+  box-shadow: inset 0 0 0 1.5px var(--fc);
+}
+.work-page .fi-thumb[data-state="del"] img {
+  opacity: 0.45;
+}
+
+/* 编辑只是文件内容的另一态；纸面与预览保持一致。未存的改动落在页签上那一粒朱点，点它即存（Ctrl/⌘+S 照旧）：
+   钮自己不描边、不铺底，与旁边几枚符号同一分寸，朱只给要人注意的那一处。 */
+.work-tab > .work-dirty-dot {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: calc(var(--stage-row-height) - 1px);
+  padding: 0;
+  border-radius: var(--radius-s);
+}
+.work-tab > .work-dirty-dot::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  transition: transform var(--dur-quick);
+}
+.work-tab > .work-dirty-dot:hover {
+  background: var(--paper-3);
+}
+.work-tab > .work-dirty-dot:hover::before {
+  transform: scale(1.35);
+}
+.work-tab > .work-dirty-dot:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+#workContent .work-file-editor {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 160px;
+  field-sizing: content;
+  padding: 0;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  caret-color: var(--accent);
+  font:
+    12.5px/1.75 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+
+.work-office-inline {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+  outline: none;
+}
+.work-office-inline:empty {
+  display: inline-block;
+  min-width: 0.6em;
+}
+.work-office-inline:focus {
+  outline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.viewer-sheet .work-office-inline {
+  display: block;
+  min-width: 1em;
+}
+.viewer-sheet :is(th, td):has(.work-office-inline:focus) {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.viewer-sheet .work-office-inline:focus {
+  outline: none;
+}
+
+.work-table-cell,
+.work-md-cell {
+  min-width: 2em;
+  min-height: 1.4em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+  outline: none;
+}
+.work-table-editor :is(th, td):has(.work-table-cell:focus),
+.work-md-cell:focus {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.work-table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.work-table-actions button {
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  color: var(--ink-3);
+  font: var(--fs-note) var(--title);
+  letter-spacing: 0.04em;
+  transition:
+    color var(--dur-quick),
+    border-color var(--dur-quick),
+    background var(--dur-quick);
+}
+.work-table-actions button:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--ink-3);
+  background: var(--paper-2);
+}
+
+.work-md-block {
+  position: relative;
+  border-radius: var(--radius-s);
+  cursor: text;
+  transition: background var(--dur-quick);
+}
+.work-md-block + .work-md-block {
+  margin-top: 0.85em;
+}
+.work-md-block > :first-child {
+  margin-top: 0;
+}
+.work-md-block > :last-child {
+  margin-bottom: 0;
+}
+.work-md-block:not(.editing):hover {
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+}
+.work-md-inline {
+  box-sizing: border-box;
+  display: block;
+  width: calc(100% + 12px);
+  field-sizing: content;
+  margin: -4px -6px;
+  padding: 4px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: var(--radius-s);
+  outline: none;
+  resize: none;
+  background: color-mix(in srgb, var(--paper-2) 45%, var(--paper));
+  color: var(--ink);
+  caret-color: var(--accent);
+  font:
+    13px/1.75 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.work-md-def {
+  color: var(--ink-3);
+  font:
+    12px/1.6 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  word-break: break-all;
+}
+.work-md-append {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  padding: 8px 2px;
+  text-align: left;
+  color: var(--ink-3);
+  font: var(--fs-small) var(--title);
+  opacity: 0.55;
+  transition:
+    opacity var(--dur-quick),
+    color var(--dur-quick);
+}
+.work-md-append:hover,
+.work-md-append:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.work-ipynb-block + .work-ipynb-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--line);
+}
+.work-ipynb-head {
+  margin-bottom: 6px;
+  color: var(--ink-3);
+  font: var(--fs-note) var(--title);
+  letter-spacing: 0.06em;
+}
+.work-ipynb-cell {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  min-height: 2.4em;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  outline: none;
+  resize: none;
+  background: var(--paper);
+  color: var(--ink);
+  caret-color: var(--accent);
+  font: var(--fs-mid) / 1.7 var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.work-ipynb-cell.code {
+  background: var(--paper-2);
+  font:
+    12.5px/1.7 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  tab-size: 4;
+}
+.work-ipynb-cell:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.work-ipynb-out {
+  margin-top: 8px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+  font-size: var(--fs-small);
+}
+
+.chip-pop[data-kind="work-ctx"] {
+  min-width: 216px;
+}
+.chip-pop[data-kind="work-ctx"] button {
+  padding: 6px 10px;
+}
+.chip-pop[data-kind="work-ctx"] button.danger {
+  margin-top: 2px;
+  padding-top: 7px;
+}

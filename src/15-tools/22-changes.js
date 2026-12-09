@@ -12,13 +12,34 @@ function diffCounts(oldText, newText) {
   const ops = lcsOps(diffLines(oldText), diffLines(newText));
   return { added: ops.filter(op => op[0] === "i").length, removed: ops.filter(op => op[0] === "d").length };
 }
+/** 改动路径按原步骤落脚处归并；缺少来源的旧相对路不猜。 @param {string} raw @param {string} root */
+function changeAbsPath(raw, root) {
+  const text = slashed(raw),
+    base = slashed(root);
+  if (!text) return "";
+  if (/^(?:[a-z]:\/|\/)/i.test(text)) return absJoin(text, "");
+  return /^(?:[a-z]:\/|\/)/i.test(base) && !/^[a-z][\w+.-]*:/i.test(text) ? absJoin(base, text) : "";
+}
+/** @param {Step} step */
+function changePath(step) {
+  return changeAbsPath(step.change.path, step.root || "") || step.change.path;
+}
+/** @param {Conversation|null|undefined} conversation */
+function streamingChangeReply(conversation) {
+  return conversation?.messages?.findLast(m => m.role === "assistant" && m.status === "streaming") || null;
+}
+/** @param {Conversation|null|undefined} conversation */
+function latestChangeReply(conversation) {
+  return streamingChangeReply(conversation) || conversation?.messages?.findLast(m => m.role === "assistant") || null;
+}
 /** @param {{ steps?: Step[] }} message */
 function changeStats(message) {
   const files = new Map();
   for (const step of allSteps(message)) {
     if (!step.change || step.status !== "done") continue;
-    const entry = files.get(step.change.path) || {
-      path: step.change.path,
+    const path = changePath(step);
+    const entry = files.get(path) || {
+      path,
       added: 0,
       removed: 0,
       created: false,
@@ -31,7 +52,7 @@ function changeStats(message) {
     entry.helper ||= !!step.scope;
     // 早先记下的步骤没有 lines；整份写入那一步的增即是写后的行数
     entry.lines = step.change.lines ?? (step.written !== undefined ? step.change.added : undefined);
-    files.set(step.change.path, entry);
+    files.set(path, entry);
   }
   // 这一答里新建的件，净改动就是「增了它现在这么多行」：中途重写几遍删去的，是删自己刚写的，不算删
   for (const entry of files.values())
@@ -58,7 +79,7 @@ function changeFilesHtml(stats, open, extra = "") {
     .map((f, i) => {
       const tags = [f.created ? t("新建") : "", f.helper ? t("帮手") : ""].filter(Boolean).join(" · "),
         cut = f.path.lastIndexOf("/") + 1;
-      return `<button type="button" data-change-path="${escapeHtml(f.path)}" title="${t`看 ${escapeHtml(f.path)} 的改动`}" style="--i:${Math.min(i, 12)}"><span class="path">${cut ? `<span class="dir">${escapeHtml(f.path.slice(0, cut))}</span>` : ""}${escapeHtml(f.path.slice(cut))}${tags ? `<em>${tags}</em>` : ""}</span><span class="ins${f.added ? "" : " zero"}">+${f.added}</span><span class="del${f.removed ? "" : " zero"}">−${f.removed}</span></button>`;
+      return `<button type="button" draggable="true" data-change-path="${escapeHtml(f.path)}" title="${t`看 ${escapeHtml(f.path)} 的改动`}" style="--i:${Math.min(i, 12)}"><span class="path">${cut ? `<span class="dir">${escapeHtml(f.path.slice(0, cut))}</span>` : ""}${escapeHtml(f.path.slice(cut))}${tags ? `<em>${tags}</em>` : ""}</span><span class="ins${f.added ? "" : " zero"}">+${f.added}</span><span class="del${f.removed ? "" : " zero"}">−${f.removed}</span></button>`;
     })
     .join("")}</div>`;
 }
@@ -466,12 +487,11 @@ function stepDiffPartsOf(step) {
   }
   return null;
 }
-// 一件文件在这一答里的改动：不另起接口、不另存一份，用的就是各步本来记着的——改文件那步的参数（前后两段），
-// 写文件那步的旧侧摘录与写下的整份；按先后排，摊在预览浮层里。帮手改的也在内。
-// 这一答里新建的件只画最后那一版对空的多行：之前几版是草稿，与清单上「只增不删」对得上
-/** @param {Message} message @param {string} path */
-function changeDiffHtml(message, path) {
-  let steps = allSteps(message).filter(step => step.change?.path === path && step.status === "done");
+// 一批改动步骤摊成红绿：行迹里点一答的改动、工作区里看这一答的改动，都走这一处。
+// 不另起接口、不另存一份，用的就是各步本来记着的——改文件那步的参数（前后两段），写文件那步的旧侧摘录与写下的整份；
+// 按先后排。帮手改的也在内。新建的件只画最后那一版对空的多行：之前几版是草稿，与清单上「只增不删」对得上
+/** @param {Step[]} steps */
+function changeDiffStepsHtml(steps) {
   const created = steps.some(step => step.change.created);
   if (created) {
     const lastWrite = steps.findLastIndex(step => step.name === "write_file" && writtenContent(step) !== null);
@@ -485,10 +505,17 @@ function changeDiffHtml(message, path) {
       // 新建的件（或没记下原文的）也并排画：左边留空，与改动同一种画法，不一会儿整宽一会儿两栏
       if (content !== null) return `${head}<div class="tool-diff">${splitDiffHtml("", content).html}</div>`;
       const diff = stepDiffRender(step);
-      if (!diff) return head;
+      if (!diff) return `${head}<p class="file-viewer-note">${escapeHtml(t("未记录此操作的文本差异。"))}</p>`;
       return `${head}<div class="tool-diff">${diff.html}</div>`;
     })
     .join("")}</div>`;
+}
+// 一件文件在这一答里的改动：这一答里改过它的各步，按先后排
+/** @param {Message} message @param {string} path */
+function changeDiffHtml(message, path) {
+  const steps = allSteps(message).filter(step => step.change && step.status === "done" && changePath(step) === path);
+  if (!steps.length) return `<div class="file-viewer-text change-diff"><p class="file-viewer-note">${t("此件没有记下改动")}</p></div>`;
+  return changeDiffStepsHtml(steps);
 }
 /** @param {Message} message @param {string} path @param {Element} trigger */
 function openChangeDiff(message, path, trigger) {
@@ -502,7 +529,8 @@ function changeSummaryInner(message, open) {
 }
 // 成品：这一答的答复里链到的本机文件（模型写「[报告](报告.md)」「![图](图.png)」）。列哪几件由模型定：交给人看的核心文件才写成链接，
 // 解压出的一堆、顺手改的代码不列，别的对话与人同时放进卷宗的也混不进来。收尾时按这段对话的落脚处认路（见 refTarget），
-// 在的记下路与大小。存下的是相对的路：落在卷宗里的只记卷宗里的路，存储目录搬了家也认得；别处的另记所在的根。一件一行：件图、文件名、大小，右侧「预览」与「下载」
+// 在的记下路与大小。存下的是相对的路：落在卷宗里的只记卷宗里的路，存储目录搬了家也认得；别处的另记所在的根。
+// 一件一行：件图、文件名、大小，条尾一枚下载的笔意小画——点条目即预览，与卷宗点条子、正文里那个链接同一条路，不另设「预览」一枚
 /** @param {Conversation} conversation @param {string} content @returns {Promise<Deliverable[]>} */
 async function replyDeliverables(conversation, content) {
   /** @type {string[]} */
@@ -549,10 +577,14 @@ function deliverableMissing(f) {
 /** @param {Deliverable} f */
 function deliverableFileHtml(f, extra = false) {
   const missing = deliverableMissing(f);
-  return `<div class="deliver-file${missing ? " missing" : ""}${extra ? " extra" : ""}" data-deliver="${escapeHtml(deliverableFile(f))}">${fileFigure(f.name, deliverableFile(f))}<span class="deliver-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span><small>${formatFileSize(f.size)}</small>${
+  // 点条目即预览（同卷宗点条子、同正文里那个链接），不另设「预览」一枚；条尾只留下载一笔，名字写在 title 与 aria-label 里。
+  // 卷宗里已删掉的那件不可点，一句话代替按键
+  return `<div class="deliver-file${missing ? " missing" : ""}${extra ? " extra" : ""}" data-deliver="${escapeHtml(deliverableFile(f))}"${
+    missing ? "" : ` draggable="true" role="button" tabindex="0" title="${t(`预览`)}"`
+  }>${fileFigure(f.name, deliverableFile(f))}<span class="deliver-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span><small>${formatFileSize(f.size)}</small>${
     missing
       ? `<span class="deliver-gone">${t(`已移出卷宗`)}</span>`
-      : `<button type="button" class="deliver-btn" data-deliver-action="view" title="${t(`预览`)}">${t(`预览`)}</button><button type="button" class="deliver-btn" data-deliver-action="download" title="${t(`另存到本机`)}">${t(`下载`)}</button>`
+      : `<button type="button" class="deliver-btn" data-deliver-action="download" title="${t(`另存到本机`)}" aria-label="${t(`另存到本机`)}">${brushIcon("download")}</button>`
   }</div>`;
 }
 // 成品多了只摊前四件，余下的折进末行一句「余 n 件」（五件以内照旧全摊）；点开的记在本页、不存进消息，重画时照旧开着（设计稿/108 甲）

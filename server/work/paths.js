@@ -65,6 +65,8 @@ function describeFsError(error, target = "") {
   if (code === "EACCES" || code === "EPERM") return `没有访问权限${where}`;
   if (code === "EISDIR") return `目标是目录，不是文件${where}`;
   if (code === "EBUSY") return `文件正被占用${where}`;
+  // Windows 的 rename 遇到名字里的冒号、通配符这类字符会回 EINVAL，别让模型面对英文原话
+  if (code === "EINVAL") return `名称或参数不被文件系统接受${where}`;
   return String(error?.message || error).slice(0, 200);
 }
 function clampNumber(value, fallback, min, max) {
@@ -121,6 +123,21 @@ async function assertNoEscapingLink(workdir, target) {
     if (!pathIsInside(realRoot, real)) throw Error(`路径经过链接越出了工作目录：${relPath(workdir, current)}`);
   }
 }
+// 新文件取最近存在的父目录真实路径，再接回尚不存在的部分。
+async function canonicalPath(file) {
+  const rest = [];
+  for (let dir = file; ; ) {
+    try {
+      return path.join(await fs.promises.realpath(dir), ...rest);
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      const up = path.dirname(dir);
+      if (up === dir) throw error;
+      rest.unshift(path.basename(dir));
+      dir = up;
+    }
+  }
+}
 function relPath(workdir, file) {
   return path.relative(workdir, file).split(path.sep).join("/");
 }
@@ -139,6 +156,7 @@ module.exports = {
   resolveInside,
   resolveTarget,
   assertReachable,
+  canonicalPath,
   assertNoEscapingLink,
   relPath
 };

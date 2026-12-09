@@ -49,15 +49,15 @@ async function attachLinkedImages(result, config) {
     } catch {}
 }
 
-module.exports = function createMcp({ version, toolEnv, prepare = config => config }) {
-  /** @type {Map<string, { key: string, client: McpClient, ready: Promise<McpClient> }>} */
+module.exports = function createMcp({ version, toolEnv, prepare = config => config, configured = null, roster = () => ({ bots: [] }) }) {
+  /** @type {Map<string, { key: string, client: McpClient, ready: Promise<McpClient>, retryAt?: number }>} */
   const clients = new Map();
   const keyOf = config => JSON.stringify(CONNECTION_KEYS.map(key => config[key]));
 
-  function ensure(name, config) {
+  function ensure(name, config, holdFailed = false) {
     const key = keyOf(config);
     let entry = clients.get(name);
-    if (entry && (entry.key !== key || entry.client.closed)) {
+    if (entry && (entry.key !== key || (entry.client.closed && !(holdFailed && entry.retryAt > Date.now())))) {
       entry.client.close();
       entry = null;
     }
@@ -89,44 +89,87 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
     clients.delete(name);
   }
 
+  const changed = () => Object.assign(Error("MCP 工具定义或配置已变，请刷新后重试。"), { toolsChanged: true });
+  // 同一连接的清单请求也复用：部分交付超时只结束页面的等待，不取消正在进行的握手或刷新。
+  const listings = new WeakMap();
+  function listOne(entry) {
+    let listing = listings.get(entry);
+    if (!listing) {
+      listing = (async () => {
+        try {
+          const client = await entry.ready;
+          if (client.toolsChanged) {
+            const revision = await client.refreshTools();
+            client.toolsChanged = client.toolsRevision !== revision;
+          }
+          return {
+            ok: true,
+            server: client.server,
+            instructions: client.instructions,
+            tools: client.tools.map(({ name, title, description, inputSchema, annotations }) => ({
+              name,
+              title,
+              description,
+              inputSchema,
+              annotations
+            }))
+          };
+        } catch (error) {
+          // 连上了、只是刷新失败：留着旧表与标记，下一回再试；一次抖动不该把整台服务摘掉。
+          const client = entry.client;
+          if (client?.tools?.length) {
+            client.toolsChanged = true;
+            return {
+              ok: true,
+              server: client.server,
+              instructions: client.instructions,
+              tools: client.tools.map(({ name, title, description, inputSchema, annotations }) => ({
+                name,
+                title,
+                description,
+                inputSchema,
+                annotations
+              }))
+            };
+          }
+          entry.retryAt ||= Date.now() + 30000;
+          return { ok: false, error: String(error.message || error) };
+        }
+      })().finally(() => listings.delete(entry));
+      listings.set(entry, listing);
+    }
+    return listing;
+  }
+
   const handleList = jsonRoute(
-    async ({ servers = {}, restart = [] }) => {
+    async ({ servers = {}, restart = [], partial = false }) => {
+      // 先比较全部连接配置，再对池产生任何副作用；旧页不能借空清单关掉新页的服务。
+      if (configured) {
+        const current = configured();
+        if (
+          Object.keys(servers).length !== Object.keys(current).length ||
+          Object.keys(servers).some(name => !Object.hasOwn(current, name) || keyOf(servers[name]) !== keyOf(current[name]))
+        )
+          throw changed();
+      }
       for (const name of [...clients.keys()]) if (!servers[name] || restart.includes(name)) drop(name);
       const names = Object.keys(servers);
-      const settled = await Promise.allSettled(names.map(name => ensure(name, servers[name]).ready));
-      const out = {};
-      for (const [i, result] of settled.entries()) {
-        const name = names[i];
-        if (result.status === "rejected") {
-          out[name] = { ok: false, error: String(result.reason?.message || result.reason) };
-          continue;
-        }
-        const client = result.value;
-        // 服务报过工具变了：交回页面的必须是变后的那一份。调用时内部重拉的那一份页面还没拿到，不算交接完，
-        // 所以这里把标记兑现成一次重拉（拉的时候又变了就再来一回，至多两回）
-        for (let round = 0; round < 2 && client.toolsChanged; round++) {
-          client.toolsChanged = false;
+      const states = await Promise.all(
+        names.map(async name => {
+          const listing = listOne(ensure(name, servers[name], partial));
+          if (!partial) return listing;
+          let timer;
           try {
-            client.tools = await client.listTools();
-          } catch {
-            client.toolsChanged = true; // 拉不到：留着旧表与标记，下一回再试
-            break;
+            return await Promise.race([
+              listing,
+              new Promise(resolve => (timer = setTimeout(() => resolve({ ok: false, pending: true }), 5000)))
+            ]);
+          } finally {
+            clearTimeout(timer);
           }
-        }
-        out[name] = {
-          ok: true,
-          server: client.server,
-          instructions: client.instructions,
-          tools: client.tools.map(({ name, title, description, inputSchema, annotations }) => ({
-            name,
-            title,
-            description,
-            inputSchema,
-            annotations
-          }))
-        };
-      }
-      return { servers: out };
+        })
+      );
+      return { servers: Object.fromEntries(names.map((name, i) => [name, states[i]])) };
     },
     error => errorText(error, Infinity)
   );
@@ -136,8 +179,22 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
     const signal = requestSignal(res);
     try {
       const body = await readJson(req);
+      // 名册 browserPolicy 的执行闸在桥接也守一道（页面的 botsCache 只是镜像——别页更新名册后，
+      // 还没同步的页面会当普通会话放行）：会话编号按名册真本反查归属，none 档不许调浏览器服务。
+      // 带 stage 接法的就是浏览器服务：游目自带的、人另接的 Playwright 都算
+      // 换段退下的旧段也算这只 Bot 的（priorConversationIds）：它收尾那一程的游目闸不半路卸掉
+      const caller = String(body.conversation || ""),
+        owner = caller ? (roster().bots || []).find(bot => bot.activeConversationId === caller || (bot.priorConversationIds || []).includes(caller)) : null;
+      if (owner?.browserPolicy === "none" && body.config?.stage) {
+        sendJson(res, 400, { error: `名册里的 ${owner.id} 的 browserPolicy 是 none，不许调浏览器服务` });
+        return;
+      }
       // 只接受 /api/mcp/list 当前登记过的服务与连接配置。页面不能借调用接口临时
       // 起任意 MCP 进程、改远端地址或传入一件未列出的工具。
+      if (configured) {
+        const current = configured();
+        if (!Object.hasOwn(current, body.server) || keyOf(current[body.server]) !== keyOf(body.config || {})) throw changed();
+      }
       const entry = clients.get(body.server);
       if (!entry || entry.key !== keyOf(body.config || {})) {
         // 桥接重启后页面仍可能缓存旧清单：显式要求重新登记，避免每轮调用都失败。
@@ -146,24 +203,27 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
       }
       // 校验登记过的配置后仍沿用 ensure() 的断线重连语义。
       const client = await ensure(body.server, body.config).ready;
-      // 服务发过 list_changed 时，先核对变后的清单；客户端的 toolsChanged 标记
-      // 仍由 /api/mcp/list 负责清除，避免页面错过这一回的工具变更。
-      if (client.toolsChanged) client.tools = await client.listTools();
-      if (!client.tools.some(item => item.name === body.tool)) {
+      // 清单未变时在路由先拦；有变更时由调用处重拉一次并核对最新清单。
+      if (!client.toolsChanged && !client.tools.some(item => item.name === body.tool)) {
         sendJson(res, 409, { error: "MCP 工具未在当前服务清单中", toolsChanged: true });
         return;
       }
       const result = await client.call(body.tool, body.arguments || {}, {
         // setTimeout 超过 2^31-1 毫秒会溢出成立刻到时：封顶
         timeout: Number(body.timeout) > 0 ? Math.min(Number(body.timeout) * 1000, 2 ** 31 - 1) : undefined,
-        signal
+        signal,
+        expected: body.expected
       });
       // 补图用实际起连接的那一份配置：游目只递几项选择，command / cwd 是 prepareMcp 展开后挂进 client.config 的，
       // 拿原始选择项（没有 command）会直接跳过，命名截图就只剩一行链接
       await attachLinkedImages(result, client.config);
       sendJson(res, 200, { result, toolsChanged: client.toolsChanged });
     } catch (error) {
-      if (!res.destroyed) sendJson(res, 400, { error: String(error.message || error) });
+      if (!res.destroyed)
+        sendJson(res, error.toolsChanged ? 409 : 400, {
+          error: String(error.message || error),
+          ...(error.toolsChanged ? { toolsChanged: true } : {})
+        });
     }
   }
 
@@ -171,5 +231,12 @@ module.exports = function createMcp({ version, toolEnv, prepare = config => conf
     for (const { client } of clients.values()) client.close();
   });
 
-  return { routes: { "POST /api/mcp/list": handleList, "POST /api/mcp/call": handleCall } };
+  // 换存储位置时把连接全收掉：服务的路径在准备时按当时的根拼死，连接复用也不以根为键。
+  // 收掉之后，下一次取工具清单会按新根重新 prepare（见 server.js 的 beforeMove）
+  function closeAll() {
+    for (const { client } of clients.values()) client.close();
+    clients.clear();
+  }
+
+  return { closeAll, routes: { "POST /api/mcp/list": handleList, "POST /api/mcp/call": handleCall } };
 };

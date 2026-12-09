@@ -1,10 +1,29 @@
 // 言 · 启动、全局事件绑定、侧栏
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
 // 停在「生成中」却没人在写的消息（页面刷新了、写的那一处关了）：按中断收束，已写的留着。改了返回 true
+// 刷新前还挂在「待寄」的补言：它只在这一页的收件口里，刷新即丢。先把话放回案上（与后来写下的草稿、
+// 引文、附件合并），再从行迹里撤下——没递到模型的话不能当作已经结束。
+/** @param {Conversation} conversation @param {Message} message */
+function restorePendingSupplements(conversation, message) {
+  const pending = (message.steps || []).filter(
+    step => step.name === "user_note" && step.status === "running" && (step.note || step.quote?.text || step.attachments?.length)
+  );
+  if (!pending.length) return false;
+  const ids = new Set(pending.map(step => step.id));
+  message.steps = message.steps.filter(step => !ids.has(step.id));
+  if (!message.steps.length) delete message.steps;
+  putSupplementsBack(
+    conversation,
+    pending.map(step => ({ content: step.note || "", quote: step.quote, attachments: step.attachments || [] })),
+    { quiet: true }
+  );
+  return true;
+}
 /** @param {Conversation} conversation */
 function recoverConversation(conversation) {
   let changed = false;
-  for (const message of conversation.messages || [])
+  for (const message of conversation.messages || []) {
+    if (restorePendingSupplements(conversation, message)) changed = true;
     if (message.status === "streaming") {
       message.status = "interrupted";
       message.error = "页面刷新或连接中断，已写的部分都在";
@@ -18,6 +37,7 @@ function recoverConversation(conversation) {
       settleSteps(message, "页面刷新");
       changed = true;
     }
+  }
   for (const thread of conversation.threads || [])
     for (const message of thread.messages || [])
       if (message.status === "streaming") {
@@ -32,12 +52,26 @@ function recoverConversation(conversation) {
 // 开页时收束一遍；别处正持有或仍等终稿的不算（见 syncLeases）。后台指令由随后调用的 rewatchBackground 重新监听。
 function recoverInterruptedMessages() {
   let changed = false;
-  for (const conversation of store.conversations)
-    if (!remoteBusy.has(conversation.id) && recoverConversation(conversation)) {
+  for (const conversation of store.conversations) {
+    if (remoteBusy.has(conversation.id) || busyHere(conversation.id) || rewinding.has(conversation.id)) continue;
+    if (recoverConversation(conversation)) {
       markDirty(conversation.id);
       changed = true;
     }
+  }
   if (changed) saveStore();
+}
+// 未收到真实租约回话，不把磁盘里的「生成中」当成孤儿；初次失败留给下一次报到重试。
+let bootRecoveryPending = true;
+async function syncBootLeases() {
+  if (!(await syncLeases()) || !bootRecoveryPending) return;
+  bootRecoveryPending = false;
+  recoverInterruptedMessages();
+  rewatchBackground();
+  void reconcileTimers();
+  void listenTimers();
+  renderHistory();
+  if (currentId && view === "chat") renderConversation(false);
 }
 async function boot() {
   // 时令那一件只看日子：先画上，等桥接那一阵角上就是它，不先露出底下那两道圈
@@ -54,12 +88,11 @@ async function boot() {
   void refreshSkills();
   if (!profiles().some(p => p.id === store.settings.activeProfileId)) store.settings.activeProfileId = profiles()[0]?.id || "";
   // 先问一声别处在作答什么，那几段不当成中断
-  await syncLeases();
-  recoverInterruptedMessages();
-  rewatchBackground();
-  // 约好的时刻：对一遍桥接那头的，再等着到点（页面关着时到的这时递上）
-  void reconcileTimers();
-  void listenTimers();
+  await syncBootLeases();
+  // 磁盘信箱：等桥接那头的来信（页面关着时到的这时领上）
+  void listenMail();
+  // 名册镜像：工具过滤与写护栏按它认档位（见 15-tools/04-bots.js）；读完刷新侧栏的点卯徽标
+  void syncBots().then(renderFleetBadge);
   applyAppearance();
   bindEvents();
   // 模型所用的浏览器若已开着（页面刷新过、桥接重启过），看台直接接上
@@ -79,13 +112,19 @@ async function boot() {
     else if (hasPendingChatDeletes() || hasDiscardedChatSpills()) void syncChatsWithDisk();
   }, 45000);
   // 每三秒报到：这边持有哪些对话、别处持有哪些。跟读另行等磁盘，不拖住下一次报到。
-  setInterval(() => void syncLeases(), 3000);
+  setInterval(() => void syncBootLeases(), 3000);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) sweepConversations();
     else {
       void refreshConfigFromDisk();
       // 藏着时报到被浏览器节流，别处在这段里答完了也未必察觉：回到前台先跟上看着的这段，再往里说话
       if (currentId) void catchUpFromDisk([currentId]);
+      // 后台里这一答照旧在长（落墨、步骤、帮手回报），页面却排不上版：回来先贴一次底，别停在离开时的高度上；
+      // 图片、内联作品等随后才落定，再补一次
+      if (view === "chat" && currentId && followBottom) {
+        requestAnimationFrame(scrollBottom);
+        setTimeout(() => view === "chat" && currentId && followBottom && scrollBottom(), 200);
+      }
     }
   });
 }
@@ -115,7 +154,7 @@ function bindEvents() {
       })
   );
   $("#confirmOk").onclick = () => settleConfirm(true);
-  $("#confirmCancel").onclick = () => settleConfirm(false);
+  $("#confirmCancel").onclick = () => settleConfirm(confirmCancelValue);
   $("#confirmModal").addEventListener("click", e => {
     if (e.target === $("#confirmModal")) settleConfirm(false);
   });
@@ -131,6 +170,7 @@ function bindEvents() {
   bindIntentEvents();
   bindApprovalEvents();
   bindHelperEvents();
+  bindFleetEvents();
   bindBubbleEvents();
   bindClepsydraEvents();
   setupChips();
@@ -163,7 +203,14 @@ function bindEvents() {
   // beforeunload 比 pagehide 早，给 IndexedDB 事务多一点提交时间；pagehide 仍兜住不派 beforeunload 的移动端 / 缓存路径。
   // flushOnUnload 自身幂等，不会因为两者都到而重复写。
   window.addEventListener("beforeunload", flushPageState);
-  window.addEventListener("pagehide", flushPageState);
+  window.addEventListener("pagehide", event => {
+    // beforeunload 可能被取消；进往返缓存也要保留当前预览。页面真要卸载时才撤销。
+    if (!event.persisted) {
+      viewerRevision++; // 已发出的预览若随后才回包，沿换件时的旧回包路径撤销
+      revokeViewerUrls();
+    }
+    flushPageState();
+  });
   // 从前进 / 后退缓存回来仍是同一份 JS 状态：允许它在下一次离页时再次落盘。
   window.addEventListener("pageshow", event => {
     if (event.persisted) {
@@ -194,7 +241,9 @@ function bindEvents() {
 }
 
 function syncScrim() {
-  $("#sidebarScrim").classList.toggle("hidden", !isMobile() || $("#sidebar").classList.contains("collapsed"));
+  const scrim = $("#sidebarScrim");
+  if (isMobile() && !$("#sidebar").classList.contains("collapsed")) showNow(scrim);
+  else if (!scrim.classList.contains("leaving")) hideWithFade(scrim);
 }
 function toggleSidebar(force) {
   const sidebar = $("#sidebar"),
@@ -213,6 +262,7 @@ function toggleHistorySearch(force) {
   const wrap = $("#historySearchWrap"),
     show = force ?? wrap.classList.contains("hidden");
   wrap.classList.toggle("hidden", !show);
+  wrap.inert = !show;
   $("#historySearchToggle").classList.toggle("active", show);
   if (show) setTimeout(() => $("#historySearch").focus(), 0);
   else {

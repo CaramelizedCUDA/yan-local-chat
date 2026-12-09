@@ -4,6 +4,8 @@ const STORAGE_KEY = "yan-chat-v1";
 const STORAGE_META_KEY = "__yanStorage";
 const STORE_VERSION = 6;
 const NEW_DRAFT_ID = "__new__";
+// 旁注草稿在 store.drafts 里的键：thread:<对话id>:<旁注id>。正文草稿按对话 id 存（对话 id 不含冒号），两不相干
+const SIDE_DRAFT_PREFIX = "thread:";
 /** 专司里另配的一份：缺的补上，认不得的接口换回各职的起手（审查 OpenAI 兼容、生图硅基流动） @returns {Duty} */
 function normalizeDuty(raw, api) {
   const d = raw && typeof raw === "object" ? raw : {};
@@ -23,6 +25,7 @@ const defaultStore = {
     name: t("访客"),
     theme: "light",
     inkMotion: "on",
+    compactTrail: false,
     font: "mixed",
     accent: "#9b5540",
     activeProfileId: "",
@@ -40,9 +43,6 @@ const defaultStore = {
     commandPolicyDefault: "ask",
     sandbox: true,
     toolReach: "anywhere",
-    archiveRead: true,
-    toolRounds: DEFAULT_TOOL_ROUNDS,
-    subRounds: DEFAULT_SUB_ROUNDS,
     mcpServers: {},
     env: { packs: ["data", "office", "web"], pip: "", npm: "" }
   },
@@ -72,6 +72,7 @@ function normalizeStoreData(value) {
     // 不再有的东西：浏览器内的旧卷宗、旧版的对话 / 卷宗目录（都已迁进存储根）
     delete data.library;
     const settings = { ...defaultStore.settings, ...(data.settings || {}) };
+    settings.compactTrail = settings.compactTrail === true;
     settings.dutyReview = normalizeDuty(settings.dutyReview, "openai");
     // 旧专司开关迁到记忆页，保留开关选择；不再保留那份接口、密钥与模型。
     settings.memoryEnabled =
@@ -86,6 +87,9 @@ function normalizeStoreData(value) {
     delete settings.archiveDir;
     delete settings.reasoning;
     delete settings.workAutoDefault;
+    delete settings.archiveRead;
+    delete settings.toolRounds;
+    delete settings.subRounds;
     // mirror：早先页面上可选下载源，现由桥接自己比，旧存档里的这一项丢掉
     const { mirror: _mirror, ...env } = settings.env && typeof settings.env === "object" ? settings.env : {};
     settings.env = {
@@ -111,7 +115,7 @@ function normalizeStoreData(value) {
         id: String(group.id),
         name: String(group.name || "").trim() || t("未命名"),
         createdAt: String(group.createdAt || new Date().toISOString()),
-        presetId: String(group.presetId || ""),
+        presetId: settings.presets.some(preset => preset.id === String(group.presetId || "")) ? String(group.presetId) : "",
         workdir: String(group.workdir || "")
       }));
     // 目录组自起的名字（键：目录），只改侧栏显示、不动真实目录；空名与空键不存
@@ -140,11 +144,20 @@ function normalizeStoreData(value) {
 }
 /** @returns {Preset[]} */
 function normalizePresets(list) {
-  return (Array.isArray(list) ? list : []).filter(item => item && typeof item === "object" && item.id).map(normalizePreset);
+  const seen = new Set();
+  return (Array.isArray(list) ? list : [])
+    .filter(item => item && typeof item === "object" && item.id)
+    .map(normalizePreset)
+    .filter(preset => {
+      if (seen.has(preset.id)) return false;
+      seen.add(preset.id);
+      return true;
+    });
 }
 /** @returns {Preset} */
 function normalizePreset(value) {
-  const names = list => (Array.isArray(list) ? [...new Set(list.map(String))] : null);
+  // 旧预设缺这栏等同全给；坏格式不能把原先有限的能力扩大到全给。
+  const names = list => (list == null ? null : Array.isArray(list) ? [...new Set(list.filter(name => typeof name === "string"))] : []);
   return {
     id: String(value.id || uid()),
     name: String(value.name || "").trim() || t("未命名"),
@@ -222,6 +235,14 @@ function normalizeDrafts(drafts) {
     for (const [key, value] of Object.entries(drafts)) out[key] = normalizeDraft(value);
   return out;
 }
+function cleanMemoryCategory(value) {
+  return (
+    String(value || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 24) || "未分类"
+  );
+}
 // 记忆一类一项（见 11-memory.js）：旧版一条一事的同类几条、两处各起的同名一类，读入时并成一项——全文依次接起（旧的在前），
 // 已有的行不重接，日子取最近的
 function normalizeMemory(memory) {
@@ -231,7 +252,7 @@ function normalizeMemory(memory) {
     .filter(item => item?.id && typeof item.text === "string" && item.text.trim())
     .sort((a, b) => String(a.updatedAt || a.createdAt || "").localeCompare(String(b.updatedAt || b.createdAt || "")));
   for (const item of items) {
-    const category = String(item.category || "").trim() || "未分类",
+    const category = cleanMemoryCategory(item.category),
       updatedAt = String(item.updatedAt || item.createdAt || now()),
       text = item.text.trim(),
       same = byName.get(category);

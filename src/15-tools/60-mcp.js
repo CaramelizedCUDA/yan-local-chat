@@ -1,15 +1,19 @@
 // 言 · MCP：把设置里接入的 MCP 服务的工具登记进注册表。连接、握手与协议细节都在桥接那头（server/mcp/），这里只管三件事：
-// 拉来各服务的工具、按体量决定怎么交给模型、调用时照三档权限请示。
-// 小服务逐件摊开，与内置工具无异；工具多、定义重的按需给——模型只见一张目录，外加 mcp_describe（查参数）与 mcp_call（调用）两件，
+// 拉来各服务的工具、按用户配置决定怎么交给模型、调用时照三档权限请示。
+// 默认逐件摊开，与内置工具无异；明确选按需或超过接口件数上限时按需给——模型只见一张目录，外加 mcp_describe（查参数）与 mcp_call（调用）两件，
 // 每一问只多背一张目录。接一个没见过的服务只需在设置里添一条配置，这里不用改
 /**
  * @typedef {{ name: string, title?: string, description?: string, inputSchema: Record<string, any>, annotations?: Record<string, any> }} McpToolSpec
- * @typedef {{ ok: boolean, error?: string, tools?: McpToolSpec[], instructions?: string, server?: Record<string, any> }} McpServerState
+ * @typedef {{ ok: boolean, pending?: boolean, error?: string, tools?: McpToolSpec[], instructions?: string, server?: Record<string, any> }} McpServerState
  */
-// 一个服务的工具定义超过这么多字就按需给（配置里写 load: "inline" 或 "lazy" 可以指定）
-const MCP_INLINE_LIMIT = 12000;
-/** @type {{ key: string, loading: Promise<void>|null, servers: Record<string, McpServerState>, lazy: string[], retryAt: number, waitWarned: boolean }} */
-const mcp = { key: "", loading: null, servers: {}, lazy: [], retryAt: 0, waitWarned: false };
+/** @type {{ key: string, loading: Promise<void>|null, servers: Record<string, McpServerState>, lazy: string[], overflow: string[], retryAt: number, pendingRegister: boolean }} */
+const mcp = { key: "", loading: null, servers: {}, lazy: [], overflow: [], retryAt: 0, pendingRegister: false };
+function flushPendingMcpRegister() {
+  if (!mcp.pendingRegister) return;
+  mcp.pendingRegister = false;
+  registerMcpTools();
+  renderMcpStatus();
+}
 
 /** 设置里的全部配置：{ 名字: { command, args, cwd, env } 或 { url, headers, type }，另可带 disabled / autoApprove / readOnlyTools / timeout / load / note } */
 // 游目自己的浏览器在 MCP 里的名字（设置 → 游目里开着才有，见 src/26-stage/40-settings.js）
@@ -35,68 +39,161 @@ function mcpReady(restart = []) {
   if (key !== mcp.key) {
     mcp.loading = null;
     mcp.servers = {};
+    mcp.pendingRegister = false;
     registerMcpTools();
     renderMcpStatus();
   }
   mcp.key = key;
   mcp.retryAt = 0;
-  mcp.waitWarned = false;
   // 空清单也报给桥接：停用最后一个服务后，旧会话要靠这一回报才会关掉（见 server/mcp/index.js 的 drop）。
   // 不会因此多报——清单没变的调用在上面就返回了
-  const loading = bridge("/api/mcp/list", { servers, restart }, AbortSignal.timeout(90000))
+  // 修改设置后先确认正本写入，再让共享服务池按新清单连接；未改设置的查询不额外写盘。
+  const list = () => bridge("/api/mcp/list", { servers, restart, partial: true }, AbortSignal.timeout(90000));
+  const base = configBase ? JSON.parse(configBase).settings : null;
+  const needsSave =
+    bootstrap.store?.root &&
+    (!base ||
+      JSON.stringify(base.mcpServers || {}) !== JSON.stringify(store.settings.mcpServers || {}) ||
+      JSON.stringify(base.stage || {}) !== JSON.stringify(store.settings.stage || {}));
+  const pending = needsSave
+    ? flushConfig().then(saved => {
+        if (!saved || key !== JSON.stringify(mcpActiveConfigs())) throw Error(t("MCP 工具定义或配置已变，请刷新后重试。"));
+        return list();
+      })
+    : list();
+  const loading = pending
     .then(
       data => {
         if (mcp.loading !== loading) return;
         mcp.servers = data.servers || {};
-        if (Object.values(mcp.servers).some(state => !state.ok)) mcp.retryAt = Date.now() + 30000;
+        if (Object.values(mcp.servers).some(state => state.pending)) mcp.retryAt = Date.now() + 1000;
+        else if (Object.values(mcp.servers).some(state => !state.ok)) mcp.retryAt = Date.now() + 30000;
       },
       error => {
         if (mcp.loading !== loading) return;
         // 桥接本身不认或没回话：记下原因，下一问到期再试
         mcp.retryAt = Date.now() + 30000;
         mcp.servers = Object.fromEntries(Object.keys(servers).map(name => [name, { ok: false, error: String(error.message || error) }]));
+        // 另页更新配置时尽快对齐，下一问按新清单取工具。
+        if (bootstrap.store?.root) void refreshConfigFromDisk();
       }
     )
     .then(() => {
       if (mcp.loading !== loading) return;
       mcp.loading = null;
-      registerMcpTools();
+      // 已发出去的工具中途不能删、也不能换身份：进行中的一答按开工时的快照核对（见 00-registry.js 的 toolAccessDenied），
+      // 同页另起的一答则现取一份。所以只有新表会动到已登记的 MCP 工具时才非等回合结束不可；
+      // 只是多出几件（慢服务这时才连上）当场装无妨——跑着的那一答本就看不到新工具，别的对话却能立即用上。
+      const plan = planMcpRegister();
+      if (activeToolTurns > 0 && !mcpRegisterSafe(plan)) mcp.pendingRegister = true;
+      else {
+        mcp.pendingRegister = false;
+        registerMcpTools({ plan });
+      }
       renderMcpStatus();
+      if (Object.values(mcp.servers).some(state => state.pending))
+        setTimeout(() => {
+          if (mcp.key === key && !mcp.loading && Object.values(mcp.servers).some(state => state.pending)) void mcpReady();
+        }, 1100);
     });
   mcp.loading = loading;
   return loading;
 }
 // 首问等一个短窗口；慢或坏掉的外部服务不应挡住内置工具与正文。
+// 等的是这一次连接请求（桥接 5 秒内一定回 partial），不是等后台重试留下的挂起清空——
+// 挂死的服务会一直 pending，照它等等于每一问都白吃满 10 秒（2026-12-01 审 #421 时实测）。
 async function mcpForTurn() {
   const loading = mcpReady();
-  if (!mcp.loading) return loading;
+  if (!mcp.loading || Object.values(mcp.servers).some(state => state.ok)) return;
   let timer;
-  const ready = await Promise.race([loading.then(() => true), new Promise(resolve => (timer = setTimeout(() => resolve(false), 10000)))]);
+  await Promise.race([loading.then(() => true), new Promise(resolve => (timer = setTimeout(() => resolve(false), 10000)))]);
   clearTimeout(timer);
-  if (!ready && !mcp.waitWarned) {
-    mcp.waitWarned = true;
-    toast(t("外部服务仍在连接，本问先使用已就绪的工具"));
-  }
 }
-function registerMcpTools() {
-  for (const [name, tool] of TOOLS) if (tool.mcp) TOOLS.delete(name);
-  mcp.lazy = [];
-  for (const [server, state] of Object.entries(mcp.servers)) {
-    if (!state.ok) continue;
-    const load = mcpConfigs()[server]?.load;
-    if (load === "lazy" || (load !== "inline" && JSON.stringify(state.tools).length > MCP_INLINE_LIMIT)) mcp.lazy.push(server);
-    else
-      for (const spec of uniqueBy(state.tools, spec => spec.name)) {
-        const tool = mcpInlineTool(server, spec);
-        // 名字只留得下字母数字：read.file 与 readfile 会撞成同一个，后来的添个尾巴，不把先来的盖掉（不撞的名字照旧，旧行迹认得出）
-        if (TOOLS.has(tool.name)) tool.name = `${tool.name.slice(0, 57)}_${nameHash(`${server}:${spec.name}`)}`;
-        defineTool(tool);
-      }
+// 件数超限才用已有的目录机制；优先折叠件数最多的服务，减少受影响的服务数量。
+// 不按定义字数猜测，不修改用户配置，也不截掉工具。
+/** @param {{ server: string, count: number }[]} inline @param {number} builtinCount @param {boolean} hasLazy */
+function mcpOverflowServers(inline, builtinCount, hasLazy) {
+  let count = builtinCount + inline.reduce((sum, item) => sum + item.count, 0) + (hasLazy ? 2 : 0);
+  const overflow = [];
+  for (const item of [...inline].sort((a, b) => b.count - a.count)) {
+    if (count <= 128) break;
+    if (!hasLazy && !overflow.length) count += 2;
+    overflow.push(item.server);
+    count -= item.count;
   }
-  if (mcp.lazy.length) MCP_LAZY_TOOLS.forEach(defineTool);
+  return overflow;
+}
+// 这一回该装成什么样：哪些服务逐件摊开、哪些按需给、哪几件要折进目录，以及每一件的身份。
+// 只算不动 TOOLS——先算清楚，才知道现在装会不会动到已经发给模型的那几件（见 mcpRegisterSafe）。
+function planMcpRegister() {
+  const configs = mcpConfigs(),
+    inline = [],
+    lazy = [];
+  for (const [server, state] of Object.entries(mcp.servers)) {
+    if (!state.ok || !configs[server] || configs[server].disabled) continue;
+    if (configs[server].load === "lazy") lazy.push(server);
+    else inline.push({ server, specs: uniqueBy(state.tools, spec => spec.name) });
+  }
+  // 与 server/model/index.js 的 TOOLS_LIMIT 对齐。按可能给出的内置工具数预留，
+  // 以免换对话、预设或旁注时更改整张注册表；只将必要的服务转为目录，不丢工具。
+  // 算的时候 TOOLS 里还留着上一回的 MCP 工具，不能算进内置件数。
+  const builtinCount = [...TOOLS.values()].filter(tool => !tool.mcp && tool.run && tool.offer !== false).length;
+  const overflow = mcpOverflowServers(
+    inline.map(item => ({ server: item.server, count: item.specs.length })),
+    builtinCount,
+    lazy.length > 0
+  );
+  lazy.push(...overflow);
+  /** @type {Map<string, string|undefined>} 名字 → 身份：装进去的每一件 */
+  const tools = new Map();
+  for (const { server, specs } of inline) {
+    if (overflow.includes(server)) continue;
+    for (const spec of specs) {
+      const tool = mcpInlineTool(server, spec);
+      // 极少见的剩余哈希撞名也不覆盖已登记的工具；执行时另核对本答拿到的身份。
+      if (!tools.has(tool.name)) tools.set(tool.name, tool.mcpIdentity);
+    }
+  }
+  if (lazy.length) {
+    const identity = mcpLazyIdentity(lazy);
+    MCP_LAZY_TOOLS.forEach(tool => tools.set(tool.name, identity));
+  }
+  return { inline, lazy, overflow, tools };
+}
+// 现在装安不安全：已登记的每一件 MCP 工具，新表里都还在、身份也一样。
+// 有一件要删或要换身份就不安全——进行中的那一答还拿着旧的那份（见 00-registry.js 的 toolAccessDenied），
+// 它下一步就会撞上「工具已变」，或者干脆在表里找不到。
+function mcpRegisterSafe(plan) {
+  for (const [name, tool] of TOOLS) {
+    if (!tool.mcp) continue;
+    if (!plan.tools.has(name) || plan.tools.get(name) !== tool.mcpIdentity) return false;
+  }
+  return true;
+}
+// 按需给的那两件的身份随清单变：清单变了，模型上一回查到的目录也不再作数
+function mcpLazyIdentity(lazy) {
+  return JSON.stringify(lazy.map(server => [server, mcpConfigs()[server], mcp.servers[server]?.tools]));
+}
+function registerMcpTools({ plan = planMcpRegister() } = {}) {
+  for (const [name, tool] of TOOLS) if (tool.mcp) TOOLS.delete(name);
+  mcp.lazy = plan.lazy;
+  mcp.overflow = plan.overflow;
+  for (const { server, specs } of plan.inline) {
+    if (plan.overflow.includes(server)) continue;
+    for (const spec of specs) {
+      const tool = mcpInlineTool(server, spec);
+      if (TOOLS.has(tool.name)) continue;
+      defineTool(tool);
+    }
+  }
+  if (mcp.lazy.length) {
+    const identity = mcpLazyIdentity(mcp.lazy);
+    MCP_LAZY_TOOLS.forEach(tool => defineTool({ ...tool, mcpIdentity: identity }));
+  }
   // 整张表重建后再同步，免得仍可用的工具闪成「跳过」。
   if (pendingApprovals.size) renderApprovalBar();
   // 接没接浏览器类的服务，定顶栏那枚看台小屏挂不挂
+  if (stage.ws && stage.connectionKey !== stageServiceKey()) stageDisconnect(stage.ws);
   stageSync();
 }
 // 服务自述的 readOnlyHint 不具备授权效力：外部服务只信用户亲自填的工具名（readOnlyTools）。
@@ -111,6 +208,17 @@ function mcpReadOnly(spec, server) {
       (Array.isArray(config.readOnlyTools) && config.readOnlyTools.includes(spec.name)))
   );
 }
+// 这个服务是不是浏览器：游目（内建 stage 配置）算。名册 browserPolicy 为 none 的位，内联、按需两条路都不许摸到它
+function mcpIsBrowser(server) {
+  const config = mcpConfigs()[server];
+  return server === STAGE_SERVER || !!config?.stage;
+}
+// 名册位动得了这个服务吗：browserPolicy 为 none 的位碰不到浏览器服务（内联摊开的按 usesBrowser 在注册表层拦，
+// 按需的 mcp_describe/mcp_call 在目录与调用两处拦）
+/** @param {string} server @param {object|null} bot */
+function mcpBrowserBlocked(server, bot) {
+  return bot?.browserPolicy === "none" && mcpIsBrowser(server);
+}
 // 逐件摊开的：名字写成 mcp__服务__工具（接口只认字母数字与 _-，最长 64），说明与参数用服务端自带的
 /**
  * @param {McpToolSpec} spec
@@ -123,6 +231,9 @@ function mcpInlineTool(server, spec) {
     label: server,
     mcp: true,
     server,
+    // 浏览器服务的内联工具按 usesBrowser 记：browserPolicy 为 none 的名册位在注册表层就被滤掉
+    usesBrowser: mcpIsBrowser(server) || undefined,
+    mcpIdentity: JSON.stringify([server, mcpConfigs()[server], mcpToolIdentity(spec), readOnly]),
     schema: { description: spec.description || spec.title || spec.name, parameters: spec.inputSchema },
     lookup: readOnly,
     parallel: readOnly,
@@ -132,10 +243,29 @@ function mcpInlineTool(server, spec) {
     run: (step, args, ctx) => runMcpTool(step, server, spec.name, args, ctx)
   };
 }
+// 定义身份不随对象原地修改；用于开工时和准许之后的两次核对。
+function mcpToolIdentity(spec) {
+  return JSON.stringify([spec.name, spec.inputSchema, spec.description, spec.title, spec.annotations]);
+}
 function mcpFunctionName(server, tool) {
   const clean = text => text.replace(/[^A-Za-z0-9_-]/g, "");
   const name = `mcp__${clean(server) || `s${nameHash(server)}`}__${clean(tool) || `t${nameHash(tool)}`}`;
-  return name.length <= 64 ? name : `${name.slice(0, 57)}_${nameHash(name)}`;
+  // 原名本来合规且无分隔歧义时保留旧名；否则在原始二元组上取指纹，不能在清洗过的名字上取。
+  if (
+    name.length <= 64 &&
+    server === clean(server) &&
+    tool === clean(tool) &&
+    server &&
+    tool &&
+    !server.includes("__") &&
+    !tool.includes("__") &&
+    !server.endsWith("_") &&
+    !tool.startsWith("_")
+  )
+    return name;
+  return `${name.slice(0, 55)}_${hashText(JSON.stringify([server, tool]))
+    .split(":")[1]
+    .padStart(8, "0")}`;
 }
 // 名字里用的短指纹：接口只认字母数字与 _-，hashText 带着「长度:」的前缀，只取后面的十六进制
 function nameHash(text) {
@@ -155,16 +285,18 @@ const MCP_LAZY_TOOLS = [
     mcp: true,
     // 旁注也给：目录只列只读的几件，mcp_call 也只放这几件（逐件摊开的同此，见 mcpInlineTool 的 lookup）
     lookup: true,
-    offer: ctx => mcpLazyServers(ctx.preset).some(server => mcpServerTools(server, ctx.lookup).length),
-    vars: ctx => ({ directory: mcpDirectory(ctx.preset, ctx.lookup) }),
+    // 浏览器服务对 browserPolicy 为 none 的名册位连目录都不列——看不见也就起不了调它的心
+    offer: ctx =>
+      mcpLazyServers(ctx.preset).some(server => !mcpBrowserBlocked(server, ctx.bot) && mcpServerTools(server, ctx.lookup).length),
+    vars: ctx => ({ directory: mcpDirectory(ctx.preset, ctx.lookup, ctx.bot) }),
     parallel: true,
-    cache: true,
+    // 目录在本机，随时可能撤权；不复用早先的参数表。
     run(step, args, ctx) {
       const state = mcpLazyServers(presetOf(ctx.conversation)).includes(args.server) ? mcp.servers[args.server] : null;
       step.title = `${args.server} · ${args.tools.join("、")}`;
-      if (!state?.ok) return mcpUnknown(args.server, "");
+      if (!state?.ok) return mcpUnknown(args.server, "", ctx);
       const found = args.tools.map(name => mcpServerTools(args.server, ctx.lookup).find(tool => tool.name === name)).filter(Boolean);
-      if (!found.length) return mcpUnknown(args.server, args.tools.join("、"));
+      if (!found.length) return mcpUnknown(args.server, args.tools.join("、"), ctx);
       const text = found
         .map(tool => {
           const mark = mcpReadOnly(tool, args.server) ? t("（只读）") : "";
@@ -180,18 +312,23 @@ const MCP_LAZY_TOOLS = [
     label: "MCP",
     mcp: true,
     lookup: true,
-    offer: ctx => mcpLazyServers(ctx.preset).some(server => mcpServerTools(server, ctx.lookup).length),
+    offer: ctx =>
+      mcpLazyServers(ctx.preset).some(server => !mcpBrowserBlocked(server, ctx.bot) && mcpServerTools(server, ctx.lookup).length),
     sideEffect: true,
     approval: mcpApprovalHtml,
     digest: true,
     run(step, args, ctx) {
+      if (!mcpLazyServers(presetOf(ctx.conversation)).includes(args.server)) return mcpUnknown(args.server, args.tool, ctx);
       const spec = mcp.servers[args.server]?.tools?.find(tool => tool.name === args.tool);
       step.title = `${args.server} · ${args.tool}`;
-      if (!spec) return mcpUnknown(args.server, args.tool);
+      if (!spec) return mcpUnknown(args.server, args.tool, ctx);
+      // 按需这条路的执行闸：目录滤掉了不代表它不会照名字硬调——浏览器服务对 none 档名册位一律不调
+      if (mcpBrowserBlocked(args.server, botOf(ctx.conversation)))
+        return { ok: false, content: t`名册browserPolicy 是 none，${args.server} 是浏览器服务，此处不调`, display: "名册护栏拦下" };
       if (ctx.lookup && !mcpReadOnly(spec, args.server))
         return { ok: false, content: t`旁注只查不改：${args.server} 的 ${args.tool} 不是只读的工具，此处不调`, display: "非只读" };
       // 外层只核了 server / tool；params 对着目标工具自己的参数表再理一遍
-      const { args: inner, problems } = normalizeArguments(spec.inputSchema, args.params);
+      const { args: inner, problems } = normalizeArguments(spec.inputSchema, args.params, true);
       if (problems.length)
         return {
           ok: false,
@@ -217,11 +354,11 @@ function mcpServerTools(server, lookup = false) {
   const tools = mcp.servers[server]?.tools || [];
   return lookup ? tools.filter(tool => mcpReadOnly(tool, server)) : tools;
 }
-// 目录：一服务一段，一件一行（名字与说明的头一句）；只读的标出来
-/** @param {Preset|null} preset @param {boolean} [lookup] */
-function mcpDirectory(preset, lookup = false) {
+// 目录：一服务一段，一件一行（名字与说明的头一句）；只读的标出来。browserPolicy 为 none 的名册位看不到浏览器服务
+/** @param {Preset|null} preset @param {boolean} [lookup] @param {object|null} [bot] */
+function mcpDirectory(preset, lookup = false, bot = null) {
   return mcpLazyServers(preset)
-    .filter(server => mcpServerTools(server, lookup).length)
+    .filter(server => !mcpBrowserBlocked(server, bot) && mcpServerTools(server, lookup).length)
     .map(server => {
       const state = mcp.servers[server],
         head = [state.server?.title || state.server?.name, state.server?.description].filter(Boolean).join("：");
@@ -236,15 +373,16 @@ function mcpDirectory(preset, lookup = false) {
     })
     .join("\n");
 }
-function mcpUnknown(server, tool) {
-  const state = mcp.servers[server];
-  const known = state?.ok
-    ? t`${server} 有：${state.tools.map(t => t.name).join("、")}`
-    : t`已接入的服务：${
-        Object.keys(mcp.servers)
-          .filter(name => mcp.servers[name].ok)
-          .join("、") || t("无")
-      }`;
+/** @param {ToolContext} ctx */
+function mcpUnknown(server, tool, ctx) {
+  const preset = presetOf(ctx.conversation);
+  const allowed = mcpLazyServers(preset).filter(name => mcp.servers[name]?.ok && mcpServerTools(name, ctx.lookup).length);
+  let known;
+  if (allowed.includes(server)) {
+    known = t`${server} 有：${mcpServerTools(server, ctx.lookup)
+      .map(t => t.name)
+      .join("、")}`;
+  } else known = t`已接入的服务：${allowed.join("、") || t("无")}`;
   return { ok: false, content: prompt("mcp.unknown", { server, tool, known }), display: "未找到" };
 }
 // 调一件：服务标了只读的径直跑；其余在「问而后行」里请示一声（配置 autoApprove 里列了的免问），另两档照跑
@@ -256,7 +394,15 @@ async function runMcpTool(step, server, tool, args, ctx) {
   const config = mcpConfigs()[server],
     spec = mcp.servers[server]?.tools?.find(item => item.name === tool);
   // 预设没挑这个服务：照着名字调来的也不跑
-  if (!config || !spec || !presetAllows(presetOf(ctx.conversation), /** @type {Tool} */ ({ server }))) return mcpUnknown(server, tool);
+  if (!config || !spec || !presetAllows(presetOf(ctx.conversation), /** @type {Tool} */ ({ server }))) {
+    return mcpUnknown(server, tool, ctx);
+  }
+  // 执行层的总闸：内联照名字硬调的、按需 mcp_call 拐进来的都过这里——浏览器服务对 none 档名册位一律不调
+  if (mcpBrowserBlocked(server, botOf(ctx.conversation)))
+    return { ok: false, content: t`名册browserPolicy 是 none，${server} 是浏览器服务，此处不调`, display: "名册护栏拦下" };
+  const readOnlyAtStart = mcpReadOnly(spec, server),
+    configAtStart = JSON.stringify(config),
+    identityAtStart = mcpToolIdentity(spec);
   step.title ||= spec.title || tool;
   step.code = JSON.stringify(args, null, 2);
   // 守的关口刚批过这一步（见 keepHook）：不再另问
@@ -264,7 +410,7 @@ async function runMcpTool(step, server, tool, args, ctx) {
     !step.granted &&
     !mcpReadOnly(spec, server) &&
     commandPolicyOf(ctx.conversation) === "ask" &&
-    !(config.autoApprove || []).includes(tool);
+    !(Array.isArray(config.autoApprove) && config.autoApprove.includes(tool));
   if (ask && !(await askApproval(step, ctx))) {
     step.skipped = true;
     return { ok: false, content: prompt("assistant.declined"), display: "" };
@@ -272,38 +418,54 @@ async function runMcpTool(step, server, tool, args, ctx) {
   // 审而后行里的写操作：开了审查就交它判（见 03-review.js）；游目的浏览器只审可能把东西带出去的那几样。
   // 写操作带 kind（mcp:服务:工具）：同类外发前面审准做过几回，审查据此从严（见 reviewCase）
   if (reviewOn(ctx.conversation)) {
-    const stage = server === STAGE_SERVER ? stageReviewWhy(tool, args, ctx.conversation) : "",
+    const stage = server === STAGE_SERVER && config.stage ? stageReviewWhy(tool, args, ctx.conversation) : "",
       // 游目与别的路做同一件事时要记同一个 kind：跳长参网址与 fetch_page 同类，上传、跑代码各归各的
       stageKind =
         tool === "browser_navigate"
-          ? { kind: "http-get", label: "网址里带长参数往外发" }
+          ? { kind: "http-get", label: "网址参数或认证字段往外发" }
           : tool === "browser_file_upload"
             ? { kind: "browser-upload", label: "往网页上传本机文件" }
             : /^browser_(evaluate|run_code_unsafe|webmcp_call)$/.test(tool)
               ? { kind: "browser-code", label: "在网页里跑代码" }
               : null,
       flag =
-        server === STAGE_SERVER
+        server === STAGE_SERVER && config.stage
           ? stage
             ? { why: stage, ...(stageKind || { kind: "", label: "" }) }
             : null
-          : !mcpReadOnly(spec, server) && !(config.autoApprove || []).includes(tool)
+          : !mcpReadOnly(spec, server) && !(Array.isArray(config.autoApprove) && config.autoApprove.includes(tool))
             ? { why: `调外部服务 ${server} 的写操作 ${tool}`, kind: `mcp:${server}:${tool}`, label: `${server} · ${tool}` }
             : null;
-    const denied = flag && (await reviewGate(step, args, ctx, flag));
+    const denied = flag && (await reviewGate(step, server === STAGE_SERVER ? maskedEgressArgs(args, tool) : args, ctx, flag));
     if (denied) return denied;
   }
-  const data = await bridge("/api/mcp/call", { server, config, tool, arguments: args, timeout: config.timeout }, ctx.signal)
+  // 请示与审查可能等很久；清单已变就不拿旧的准许去调用新定义。
+  if (!presetAllows(presetOf(ctx.conversation), /** @type {Tool} */ ({ server }))) return mcpUnknown(server, tool, ctx);
+  const current = mcp.servers[server]?.tools?.find(item => item.name === tool);
+  if (
+    !current ||
+    JSON.stringify(mcpConfigs()[server]) !== configAtStart ||
+    mcpToolIdentity(current) !== identityAtStart ||
+    mcpReadOnly(current, server) !== readOnlyAtStart
+  )
+    return { ok: false, content: t("MCP 工具定义或配置已变，请刷新后重试。"), display: "工具已变" };
+  const expected = JSON.stringify([spec.name, spec.inputSchema]);
+  // 会话编号一并报上：桥接按名册真本反查归属，browserPolicy 的执行闸不凭页面镜像一面之词
+  const data = await bridge(
+    "/api/mcp/call",
+    { server, config, tool, arguments: args, timeout: config.timeout, expected, conversation: ctx.conversation?.id || "" },
+    ctx.signal
+  )
     .catch(error => {
       // 桥接按当前清单拒绝了旧工具：让下一问重新拉清单，不持续展示过期工具。
       if (error.data?.toolsChanged) mcp.key = "";
       throw error;
     })
-    .finally(stageWatch(tool, args, ctx.conversation?.id));
+    .finally(stageWatch(tool, args, ctx.conversation?.id, server));
   // 服务说工具变了：下一问前重拉
   if (data.toolsChanged) mcp.key = "";
   const { names, images } = await mcpResultImages(step, data.result),
-    text = mcpResultText(data.result, names) + stageResultNote(tool, args, data.result);
+    text = mcpResultText(data.result, names) + stageResultNote(tool, args, data.result, server);
   step.output = trimOutput(text);
   return {
     ok: !data.result.isError,
@@ -314,13 +476,13 @@ async function runMcpTool(step, server, tool, args, ctx) {
 }
 // 浏览器类的结果：下载存到了哪，记进游目的下载签；执事若把视口定死了，补一句——不然它下回测完照样拿 setViewportSize「还原」，游目上下留白
 /** @param {string} tool @param {Record<string, any>} args */
-function stageResultNote(tool, args, result) {
+function stageResultNote(tool, args, result, server = stageServer()) {
   if (!/^browser_/.test(tool)) return "";
   const said = (result.content || []).map((/** @type {any} */ item) => (item.type === "text" ? item.text : "")).join("\n");
   for (const [, name, path] of said.matchAll(/- Downloaded file (.+?) to "(.+?)"/g)) stageNoteDownload(name, path);
   const pins = tool === "browser_resize" || (tool === "browser_run_code_unsafe" && /setViewportSize\s*\(/.test(String(args.code || "")));
   if (!pins || result.isError) return "";
-  stageMarkExecutorPinned();
+  if (server === stageServer() && tool === "browser_resize") stageMarkExecutorPinned();
   return `\n\n${prompt("mcp.stagePinned")}`;
 }
 // 结果里的图（游目截的画面之类）：原件照附件存，挂在这一步上，步骤卡里画缩略、点开即看；data: 地址交回轮次循环，随工具结果给模型看（见 attachToolImages）。
@@ -377,7 +539,18 @@ function mcpResultText(result, names = []) {
               ? (item.resource.text ?? t`[资源 ${item.resource.uri}（${item.resource.mimeType || t("二进制")}）]`)
               : JSON.stringify(item)
   );
-  if (!parts.length && result.structuredContent) parts.push(JSON.stringify(result.structuredContent, null, 2));
+  if (result.structuredContent !== undefined) {
+    const compact = JSON.stringify(result.structuredContent);
+    const duplicate = (result.content || []).some(item => {
+      if (item.type !== "text") return false;
+      try {
+        return JSON.stringify(JSON.parse(item.text)) === compact;
+      } catch {
+        return false;
+      }
+    });
+    if (!duplicate) parts.push(JSON.stringify(result.structuredContent, null, 2));
+  }
   return parts.join("\n\n") || t("（无输出）");
 }
 // 设置里那份 MCP 配置也在模型手里：能看、能改——与设置页改的是同一份 store.settings.mcpServers，存在 配置.json，
@@ -387,6 +560,7 @@ function mcpResultText(result, names = []) {
 const MCP_CONFIG_WAIT = 20000;
 defineTool({
   name: "mcp_config",
+  group: "work",
   label: "MCP",
   mainOnly: true,
   sideEffect: true,
@@ -429,6 +603,7 @@ defineTool({
         return { ok: false, content: String(error.message || error), display: "未改" };
       }
       step.code = mcpChangePreview(patch, remove);
+      syncPresetMcpReferences(current, servers);
       store.settings.mcpServers = servers;
       saveStore();
       for (const name of touched) delete mcp.servers[name];
@@ -453,7 +628,7 @@ defineTool({
     return {
       ok: true,
       content: [...notes, text].filter(Boolean).join("\n\n"),
-      display: t`${Object.keys(mcpUserConfigs()).length} 个服务`
+      display: `${Object.keys(mcpUserConfigs()).length} 个服务`
     };
   }
 });
@@ -469,12 +644,12 @@ function mcpConfigReport(reveal = false) {
       state = mcp.servers[name],
       status = config.disabled
         ? t("停用")
-        : !state
+        : !state || state.pending
           ? t("未连")
           : state.ok
             ? t`已连接 · ${state.tools.length} 件工具${mcp.lazy.includes(name) ? t("（按需给）") : ""}`
             : t`连接失败：${state.error}`;
-    return `【${name}】${config.command ? t("本机") : t("远端")} · ${status}\n${JSON.stringify(mcpMask(config, reveal), null, 2)}`;
+    return `【${name}】${config.command ? t("本机") : t("远端")} · ${status}\n${JSON.stringify(mcpReportMask(config, reveal), null, 2)}`;
   });
   // 游目是随设置开合的内置服务，不在这份配置里；开着就说一句，免得模型去找它
   if (mcp.servers[STAGE_SERVER]) parts.push(t`【游目】在设置 → 游目里开合，不在这份配置里`);
@@ -484,7 +659,7 @@ function mcpConfigReport(reveal = false) {
 function mcpChangePreview(patch, remove) {
   const masked = patch
     ? Object.fromEntries(
-        Object.entries(patch).map(([name, config]) => [name, mcpMask(config && typeof config === "object" ? config : {}, false)])
+        Object.entries(patch).map(([name, config]) => [name, mcpReportMask(config && typeof config === "object" ? config : {}, false)])
       )
     : null;
   return JSON.stringify({ ...(masked ? { servers: masked } : {}), ...(remove.length ? { remove } : {}) }, null, 2);
@@ -495,7 +670,7 @@ function mcpMaskedArgs(args) {
   return {
     ...args,
     servers: Object.fromEntries(
-      Object.entries(args.servers).map(([name, config]) => [name, mcpMask(config && typeof config === "object" ? config : {}, false)])
+      Object.entries(args.servers).map(([name, config]) => [name, mcpReportMask(config && typeof config === "object" ? config : {}, false)])
     )
   };
 }

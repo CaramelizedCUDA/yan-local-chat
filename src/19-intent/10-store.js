@@ -2,7 +2,7 @@
 // （见 15-tools/21-files.js 的 ledgerNote）：附在问上而不进系统提示，图改了也不冲掉前面的缓存；这一答里再改，改完的那份由工具结果交回。
 // 写只经桥接（/api/work/intent），带上读到的版本：别处刚写过就照新的那份重算再写
 const INTENT_FILE = ".yan/图.json";
-/** @type {Map<string, { intent: Intent, now: IntentPrints, closed?: Set<string> }>} 按对话：这一答开工时读到的图与指纹、那时已了结的 */
+/** @type {Map<string, { intent: Intent, now: IntentPrints, closed?: Set<string>, version?: string }>} 按对话：这一答开工时读到的图与指纹、那时已了结的、图文件的版本 */
 const intents = new Map();
 /** 这一答眼里了结的：开工时已了结、此刻也还了结的。这一答才立住的留到它收尾：标完成立还要拿原问对照、进度也不至于一下归零 @param {Conversation} conversation @param {Intent} intent */
 const answerClosed = (conversation, intent) => intentClosed(intent, intents.get(conversation.id)?.closed);
@@ -25,11 +25,11 @@ async function intentPrints(conversation, keys, signal, cadence = "answer") {
 async function loadIntent(conversation, signal) {
   if (!isWork(conversation)) return void intents.delete(conversation.id);
   try {
-    const { intent } = await readIntent(conversation, signal),
+    const { intent, version } = await readIntent(conversation, signal),
       closed = intentClosed(intent),
       now = await intentPrints(conversation, intentSealedAnchors(intent, closed), signal);
-    intents.set(conversation.id, { intent, now, closed });
-    noteIntentGlance(conversation, intent, now);
+    intents.set(conversation.id, { intent, now, closed, version });
+    noteIntentGlance(conversation, intent, now, version);
   } catch (error) {
     if (error.name === "AbortError") throw error;
     intents.delete(conversation.id);
@@ -87,24 +87,37 @@ async function intentGate(conversation, assistant, watch, signal) {
   if (!touched && !rechecked) return null;
   watch.gated = true;
   // 别的对话这一答期间也可能改过：重读一回，以文件为准
-  let intent = intents.get(conversation.id).intent;
+  const held = intents.get(conversation.id),
+    before = held.now,
+    workdir = conversation.workdir,
+    key = glanceKey(conversation),
+    shown = intentGlances.get(key);
+  let intent = held.intent,
+    version = held.version || "";
   try {
-    intent = (await readIntent(conversation, signal)).intent;
+    const reread = await readIntent(conversation, signal);
+    intent = reread.intent;
+    version = reread.version;
   } catch (error) {
     if (error.name === "AbortError") throw error;
   }
-  if (!Object.keys(intent.nodes).length) return null;
+  if (conversation.workdir !== workdir || !Object.keys(intent.nodes).length) return null;
   const closed = answerClosed(conversation, intent),
-    // 刚重跑过的（测试可能跑上几分钟）不再跑一遍
+    // 刚查过的凭据只在同版图内复用；重新读到另一版，由那一版决定查什么。
+    checked = rechecked && sameIntentGlance({ intent, version }, held.intent, rechecked.version) ? rechecked : null,
     now = {
       ...(await intentPrints(
         conversation,
-        intentSealedAnchors(intent, closed).filter(key => !rechecked || !(key in rechecked.prints)),
+        intentSealedAnchors(intent, closed).filter(key => !checked || !(key in checked.prints)),
         signal
       )),
-      ...rechecked?.prints
+      ...checked?.prints
     };
-  keepIntent(conversation, intent, now);
+  if (conversation.workdir !== workdir) return null;
+  if (!rechecked || (intents.get(conversation.id) === held && held.now === before)) {
+    // 本答的对照照常做，不趁对照重读把已经不同步的目录显示盖回去。
+    keepIntent(conversation, intent, now, version, !rechecked || (rechecked.published && intentGlances.get(key) === shown));
+  }
   // 已动过图时走上面的整体验证，也要据最终指纹记下守的失败；先重查过的那几条不重复算一回。
   const broken = intentKeeps(intent, closed).filter(id => intentState(intent, id, now) === "stale");
   for (const id of broken)
@@ -147,22 +160,55 @@ async function intentGate(conversation, assistant, watch, signal) {
  * 动过手的那一答（写过、改过文件，或跑过指令——帮手做的也算），收尾前重取守挂的探针与测试；有条新转待复核就记进 bounces（收尾对照里列出），
  * 交回重取到的指纹与转待复核的几条，否则 null
  * @param {Conversation} conversation @param {Message} assistant @param {ReturnType<typeof intentWatch>} watch @param {AbortSignal} [signal]
- * @returns {Promise<{ prints: IntentPrints, fresh: string[] }|null>}
+ * @returns {Promise<{ prints: IntentPrints, fresh: string[], version: string, published: boolean }|null>}
  */
 async function intentRecheck(conversation, assistant, watch, signal) {
   const held = intents.get(conversation.id),
-    closed = answerClosed(conversation, held.intent),
-    keeps = intentKeeps(held.intent, closed),
-    keys = keepAnchors(held.intent, closed),
+    keys = keepAnchors(held.intent, answerClosed(conversation, held.intent)),
     acted = allSteps(assistant).some(
       step => step.status === "done" && TOOLS.get(step.name)?.group === "work" && (step.effect ?? TOOLS.get(step.name)?.sideEffect === true)
     );
   if (!keys.length || !acted) return null;
-  const prints = await intentPrints(conversation, keys, signal);
-  held.now = { ...held.now, ...prints };
-  const fresh = keeps.filter(id => intentState(held.intent, id, held.now) === "stale" && !watch.stale.has(id));
+  const refreshed = await refreshIntentKeeps(conversation, held, keys, signal);
+  if (!refreshed) return null;
+  const { live, prints, version, published } = refreshed,
+    fresh = intentKeeps(live.intent, answerClosed(conversation, live.intent)).filter(
+      id => intentState(live.intent, id, live.now) === "stale" && !watch.stale.has(id)
+    );
   for (const id of fresh) watch.bounces.set(id, (watch.bounces.get(id) || 0) + 1);
-  return fresh.length ? { prints, fresh } : null;
+  return fresh.length ? { prints, fresh, version, published } : null;
+}
+/**
+ * 收尾与收工补查共用：有版本认版本，无版本只认原记录。图卡同版本重读只重取文件、目录指纹；
+ * 本答与目录显示分别查凭据有没有更新，各自保留本趟没跑的指纹。目录显示不同步不妨碍本答记回归；
+ * 收工补查只为刷新显示，没有可更新的目录记录就不必交回。
+ * @param {Conversation} conversation @param {ReturnType<typeof intents.get>} held @param {string[]} keys @param {AbortSignal} [signal] @param {boolean} [settling]
+ */
+async function refreshIntentKeeps(conversation, held, keys, signal, settling = false) {
+  const workdir = conversation.workdir,
+    key = glanceKey(conversation),
+    version = held.version || "",
+    before = held.now,
+    shown = intentGlances.get(key),
+    matched = !shown || sameIntentGlance(shown, held.intent, version);
+  if (!key || (settling && !matched)) return null;
+  const prints = await intentPrints(conversation, keys, signal),
+    live = intents.get(conversation.id),
+    latest = intentGlances.get(key),
+    checked = Object.keys(prints);
+  if (!checked.length || conversation.workdir !== workdir || !live || (version ? live.version !== version : live !== held)) return null;
+  if ((live === held && live.now !== before) || checked.some(anchor => live.now[anchor] !== before[anchor])) return null;
+  const shownPrints = shown?.now || before,
+    published =
+      matched &&
+      (latest ? sameIntentGlance(latest, live.intent, version) : !shown) &&
+      (!latest || checked.every(anchor => (!shown && !Object.hasOwn(latest.now, anchor)) || latest.now[anchor] === shownPrints[anchor]));
+  if (settling && !published) return null;
+  const now = live.now;
+  live.now = { ...now, ...prints };
+  if (published)
+    noteIntentGlance(conversation, live.intent, latest && latest.now !== now ? { ...latest.now, ...prints } : live.now, version);
+  return { live, prints, version, published };
 }
 /** 守挂的、要跑指令的凭据（探针、测试）；钩子挂的测试不在其中 @param {Intent} intent @param {Set<string>} [closed] */
 function keepAnchors(intent, closed) {
@@ -177,24 +223,29 @@ function keepAnchors(intent, closed) {
 }
 // 守的钩子：写了 on 的守，有副作用的一步（指令、写文件、调接口……帮手做的也算）对得上它，动手前（请示之前）先跑它挂的测试，
 // 将要做的经环境变量交给测试：YAN_TOOL 是工具名，YAN_TARGET 是指令原文、路径或网址（别的工具即整份参数）。不过即不做这一步，测试的输出作这一步的结果回给模型。
-// 跟探针一样随档位：问而后行里只自动跑明确只读的，别的不跑——那一步本就要人批。跑不成的这回不拦。改图不过钩子：写宽了的 on 不能连撤它的那一步也拦下。
+// 问而后行只自动跑明确只读的测试；审而后行开启审查时，标疑的测试不自动跑。测试未能验证时也不放行。改图不过钩子。
 // 没挂测试的即禁令，对上就不做；标了 ask 的是关口：测试过了（或没挂）还要请用户批，不论档位——径行也问，批了这一步不再另问。
 // 对上的几条先过禁令、再跑测试，都过了才请人批：批完又被另一条的测试拦下，那回准许就白费了，改好重来还得再批一回
 /** @param {Step} step @param {Record<string, any>} args @param {ToolContext} ctx @returns {Promise<ToolOutcome|null>} 拦下即交回这一步的结果 */
 async function keepHook(step, args, ctx) {
   const held = intents.get(ctx.conversation.id);
-  if (!held || step.name === "update_intent" || !sideEffectOf(TOOLS.get(step.name), args)) return null;
+  if (step.name === "update_intent" || !sideEffectOf(TOOLS.get(step.name), args)) return null;
   // 守是目录共用的：每一步动手前从盘上取最新的约束，不沿用开工时的图。
-  // 只更新本步的判据，不覆盖这一答的指纹、收尾与已了结快照；读不到仍沿用旧图。
-  let intent = held.intent;
+  // 只更新本步的判据，不覆盖这一答的指纹、收尾与已了结快照；读取失败不能用过期的守放行。
+  let intent = held?.intent;
   if (isWork(ctx.conversation))
     try {
       intent = (await readIntent(ctx.conversation, ctx.signal)).intent;
     } catch (error) {
       if (error.name === "AbortError") throw error;
+      return {
+        ok: false,
+        content: "未能读取目录最新的守，没有执行这一步：" + String(error.message || error),
+        display: "守拦下"
+      };
     }
+  if (!intent) return null;
   const target = String(args.command ?? args.path ?? args.url ?? JSON.stringify(args)),
-    policy = commandPolicyOf(ctx.conversation),
     hit = intentKeeps(intent, answerClosed(ctx.conversation, intent))
       .map(id => ({ id, node: intent.nodes[id] }))
       .filter(({ node }) => {
@@ -207,20 +258,33 @@ async function keepHook(step, args, ctx) {
       return { ok: false, content: prompt("work.keepBan", { id, claim: node.claim }).trim(), display: `守拦下 · ${id}` };
   for (const { id, tests } of hit)
     for (const key of tests) {
-      const command = anchorParts(key)[1];
-      if (policy === "ask" && !isReadOnlyCommand(command)) continue;
+      const command = anchorParts(key)[1],
+        scope = workScope(ctx.conversation),
+        unavailable = reason => ({
+          ok: false,
+          content: prompt("work.keepBan", { id, claim: anchorLabel(key) + "未能验证：" + reason }).trim(),
+          display: `守拦下 · ${id}`
+        });
+      if (commandPolicyOf(ctx.conversation) === "ask" && !isReadOnlyCommand(command)) {
+        return unavailable("问而后行不自动执行非只读测试");
+      }
       let data;
       try {
+        // 钩子不是独立授权，不自动执行本来要交审查模型定夺的测试。
+        if (reviewOn(ctx.conversation)) {
+          const screened = await bridge("/api/work/screen", { ...scope, command }, ctx.signal);
+          if (!screened || screened.why || screened.hard) return unavailable(screened?.why || "未取得筛查结果");
+        }
         data = await bridge(
           "/api/work/run",
-          { ...workScope(ctx.conversation), command, timeout: 300, hook: { tool: step.name, target } },
+          { ...scope, command, readOnly: isReadOnlyCommand(command), timeout: 300, hook: { tool: step.name, target } },
           ctx.signal
         );
       } catch (error) {
         if (error.name === "AbortError") throw error;
-        continue;
+        return unavailable(String(error.message || error));
       }
-      if (data.exitCode === 0) continue;
+      if (data.exitCode === 0 && !data.timedOut && !data.aborted) continue;
       const output = [data.stdout, data.stderr].filter(text => String(text || "").trim()).join("\n");
       return {
         ok: false,
@@ -251,16 +315,10 @@ async function keepHook(step, args, ctx) {
  */
 async function intentSettleKeeps(conversation) {
   const held = intents.get(conversation.id),
-    key = glanceKey(conversation),
-    shown = intentGlances.get(key),
     keys = held ? keepAnchors(held.intent) : [];
-  if (!keys.length || (shown && shown.intent !== held.intent)) return;
+  if (!keys.length) return;
   try {
-    const prints = await intentPrints(conversation, keys);
-    // 测试可能跑很久：下一答、同目录的另一段对话或改绑目录后，旧结果不能盖回新的记录。
-    if (intents.get(conversation.id) !== held || glanceKey(conversation) !== key || intentGlances.get(key) !== shown) return;
-    held.now = { ...held.now, ...prints };
-    noteIntentGlance(conversation, held.intent, held.now);
+    await refreshIntentKeeps(conversation, held, keys, undefined, true);
   } catch {
     // 桥接不在、指令跑不成：照旧挂着，下一问开工再取
   }
@@ -270,10 +328,12 @@ function keepWhy(intent, now, ids) {
   const failed = ids.some(id => intent.nodes[id]?.anchors.some(key => anchorParts(key)[0] === "test" && now[key] === "不过"));
   return failed ? "测试不过" : "凭据已变";
 }
-/** 这一答里改过图：记下改完的那份，往后几轮据它比（作答途中压了前文要重装时，附的也是它）；题下与书眉跟着换 @param {Conversation} conversation @param {Intent} intent @param {IntentPrints} now */
-function keepIntent(conversation, intent, now) {
-  intents.set(conversation.id, { intent, now, closed: intents.get(conversation.id)?.closed });
-  noteIntentGlance(conversation, intent, now);
+/** 这一答里改过图：记下改完的那份（连同写的版本），往后几轮据它比（作答途中压了前文要重装时，附的也是它）；题下与书眉跟着换 @param {Conversation} conversation @param {Intent} intent @param {IntentPrints} now @param {string} [version] @param {boolean} [publish] */
+function keepIntent(conversation, intent, now, version = "", publish = true) {
+  const prior = intents.get(conversation.id),
+    kept = version || prior?.version || "";
+  intents.set(conversation.id, { intent, now, closed: prior?.closed, version: kept });
+  if (publish) noteIntentGlance(conversation, intent, now, kept);
 }
 /** 附在这一问之后的一段；图里一项都没有就不附 @param {Conversation} conversation */
 function intentNote(conversation) {
@@ -287,7 +347,7 @@ function intentNote(conversation) {
  * @param {Conversation} conversation
  * @param {AbortSignal} signal
  * @param {(intent: Intent) => Promise<{ next?: Intent } & T>} change 给出 next 即写；不给即不写，原样交回
- * @returns {Promise<{ next?: Intent } & T>}
+ * @returns {Promise<T & { next?: Intent, version?: string }>}
  */
 async function changeIntent(conversation, signal, change) {
   for (let tries = 0; tries < 5; tries++) {
@@ -295,7 +355,11 @@ async function changeIntent(conversation, signal, change) {
       result = await change(intent);
     if (!result.next) return result;
     const data = await bridge("/api/work/intent", { ...workScope(conversation), data: result.next, base: version }, signal);
-    if (!data.conflict) return result;
+    if (!data.conflict) {
+      // 没带版本又没报冲突：多半是回执坏了，写入往往已经落地——别与真冲突同一句，模型分不出该重读还是该放弃
+      if (typeof data.version !== "string" || !data.version) throw Error(t("图的回执读不出，可能已经写入，刷新后再看"));
+      return { ...result, version: data.version };
+    }
   }
   throw Error(t("图被别处接连改动，没写成，稍后再试"));
 }

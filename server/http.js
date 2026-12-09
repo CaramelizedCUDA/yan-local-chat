@@ -15,7 +15,11 @@ function sendJson(res, status, data) {
   });
   res.end(body);
 }
-function readJson(req, limit = 128 * 1024 * 1024) {
+// 总线外层与模型对话的 JSON 上限。
+const LARGE_REQUEST_LIMIT = 32 * 1024 * 1024;
+// 请求体上限默认 16 MB：桥接就在本机，绝大多数接口带的是几句交代，整份读进内存再 JSON.parse 的那一下是同步的，
+// 上限越大越容易被一份离谱的请求体卡住事件循环。确需大载荷的路由（存对话、写文件）在注册时显式放宽。
+function readJson(req, limit = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -45,7 +49,7 @@ function errorText(error, limit = 500) {
   return String(error?.message || error).slice(0, limit);
 }
 // 接口的常见形状：读请求体，办完回 200 与结果；中途抛错就回 400，那句话由 describe 定（各模块的前缀、截断长度不同）。
-// handle(body, req, res) 返回的值即响应；自己写了响应（别的状态码、流）就返回 undefined；limit 是请求体上限，缺省同 readJson
+// handle(body, req, res) 返回的值即响应；自己写了响应（别的状态码、流）就返回 undefined；limit 是请求体上限，缺省同 readJson（16 MB）
 // 对方在响应写出之前走了（页面点停止、断线；走总线时是 BusResponse 被 destroy）：接口据此放弃还没开始的事，如排队等锁
 function requestSignal(res) {
   const abort = new AbortController();
@@ -120,14 +124,19 @@ async function receiveUpload(req, limit, place) {
       }
       size += rest.length;
       if (size > limit) throw Object.assign(Error("请求内容过大"), { tooLarge: true });
-      if (rest.length) await out?.write(rest);
+      // FileHandle.write 可以短写，必须把这一块的剩余字节补全才能确认收到了 size 字节。
+      for (let offset = 0; offset < rest.length; ) {
+        const { bytesWritten } = await out.write(rest, offset, rest.length - offset);
+        if (!bytesWritten) throw Error("上传原件写盘没有进展");
+        offset += bytesWritten;
+      }
     }
     if (!out) throw Error("上传的内容不完整");
     await out.close();
     return { head: meta, file: temp, bytes: size };
   } catch (error) {
     await out?.close().catch(() => {});
-    if (temp) fs.rmSync(temp, { force: true });
+    if (out && temp) fs.rmSync(temp, { force: true });
     if (error.tooLarge) req.destroy();
     throw error;
   }
@@ -149,11 +158,18 @@ function replaceFile(temp, file) {
 function uniqueStamp() {
   return `${process.pid}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
-// 先写临时文件再改名：写临时文件时中断，不会把正本截成半截；这里不保证断电后的持久性
-function writeAtomic(file, data) {
+// 先写临时文件再改名：写临时文件时中断，不会把正本截成半截。关键提交可先刷稳临时文件，
+// 但各平台的目录改名持久性仍不同，不能承诺断电后一定保留这次提交。
+// mode 只给 POSIX 用：带秘密的落盘（配置、配置备份、登录凭证）传 0o600，别照 umask 给同机其他用户留一份；
+// Windows 没有这套权限位，传了也不生效
+function writeAtomic(file, data, durable = false, mode = 0) {
   const temp = `${file}.${uniqueStamp()}.tmp`;
   try {
-    fs.writeFileSync(temp, data, typeof data === "string" ? "utf8" : undefined);
+    fs.writeFileSync(temp, data, {
+      encoding: typeof data === "string" ? "utf8" : undefined,
+      flush: durable,
+      ...(mode ? { mode } : {})
+    });
     replaceFile(temp, file);
   } catch (error) {
     try {
@@ -213,42 +229,59 @@ function fileMime(name) {
   return FILE_MIME[extension] || "application/octet-stream";
 }
 // 送出一件文件：带 Range（音视频拖进度条只取那一段），?download 时让浏览器另存
-async function sendFile(req, res, file, { name, download = false }) {
-  const stat = await fs.promises.stat(file).catch(() => null);
-  if (!stat?.isFile()) throw Error("文件不存在");
-  const size = stat.size,
-    range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
-  let start = 0,
-    end = size - 1;
-  if (range && size && (range[1] || range[2])) {
-    if (range[1]) {
-      start = Number(range[1]);
-      if (range[2]) end = Math.min(Number(range[2]), size - 1);
-    } else start = Math.max(0, size - Number(range[2]));
-    if (start > end) {
-      res.writeHead(416, { "Content-Range": `bytes */${size}` });
-      return res.end();
+async function sendFile(
+  req,
+  res,
+  file,
+  { name, download = false, maxBytes = Infinity, headers = {}, handle = /** @type {import("node:fs/promises").FileHandle|null} */ (null) }
+) {
+  let source;
+  try {
+    const stat = await (handle ? handle.stat() : fs.promises.stat(file)).catch(() => null);
+    if (!stat?.isFile()) throw Error("文件不存在");
+    if (stat.size > maxBytes) throw Error("文件超出大小限制");
+    const size = stat.size,
+      range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
+    let start = 0,
+      end = size - 1;
+    // Range 只对 GET 有意义；空文件上的任何有效字节范围都不可满足。
+    const partial = req.method === "GET" && Boolean(range && (range[1] || range[2]));
+    if (partial && range) {
+      if (range[1]) {
+        start = Number(range[1]);
+        if (range[2]) end = Math.min(Number(range[2]), size - 1);
+      } else start = Math.max(0, size - Number(range[2]));
+      if (start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${size}` });
+        return res.end();
+      }
     }
+    res.writeHead(partial ? 206 : 200, {
+      "Content-Type": fileMime(name),
+      "Content-Length": size ? end - start + 1 : 0,
+      "Accept-Ranges": "bytes",
+      ...(partial ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}),
+      "Cache-Control": "no-cache",
+      "Last-Modified": stat.mtime.toUTCString(),
+      // 秒级不够：同一秒里改成长短一样的内容，Last-Modified 与 Content-Length 都看不出（预览的抽取缓存据此判原件改没改）。
+      // 弱 ETag 正好担这件事——只判「还是不是同一份」，不逐字节校验
+      ETag: `W/"${size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
+      "Content-Security-Policy": "sandbox",
+      "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+      ...headers
+    });
+    if (req.method === "HEAD" || !size) return res.end();
+    // 读到一半文件没了（预览途中被删、被移走）：头已发出，只能掐断这条连接，不然页面那头一直等着
+    if (res.destroyed) return;
+    source = handle ? handle.createReadStream({ start, end }) : fs.createReadStream(file, { start, end });
+    const stop = () => source.destroy();
+    res.once("close", stop);
+    source.once("close", () => res.removeListener("close", stop));
+    source.on("error", () => res.destroy()).pipe(res);
+  } finally {
+    // 预览可交进已核验的句柄；起流后由流关闭，HEAD、空文件与失败由这里关闭。
+    if (!source) await handle?.close();
   }
-  const partial = start > 0 || end < size - 1;
-  res.writeHead(partial ? 206 : 200, {
-    "Content-Type": fileMime(name),
-    "Content-Length": size ? end - start + 1 : 0,
-    "Accept-Ranges": "bytes",
-    ...(partial ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}),
-    "Cache-Control": "no-cache",
-    "Last-Modified": stat.mtime.toUTCString(),
-    // 秒级不够：同一秒里改成长短一样的内容，Last-Modified 与 Content-Length 都看不出（预览的抽取缓存据此判原件改没改）。
-    // 弱 ETag 正好担这件事——只判「还是不是同一份」，不逐字节校验
-    ETag: `W/"${size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
-    "Content-Security-Policy": "sandbox",
-    "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`
-  });
-  if (req.method === "HEAD" || !size) return res.end();
-  // 读到一半文件没了（预览途中被删、被移走）：头已发出，只能掐断这条连接，不然页面那头一直等着
-  fs.createReadStream(file, { start, end })
-    .on("error", () => res.destroy())
-    .pipe(res);
 }
 
 // 交给系统的默认程序打开一件文件（预览认不得、或只抽得出结构时，看原样）。
@@ -289,6 +322,11 @@ const RUNNABLE = new Set([
 function openWithSystem(file) {
   if (RUNNABLE.has(path.extname(file).slice(1).toLowerCase())) throw Error("可执行的文件不在此打开，请到资源管理器里自行处理");
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw Error("文件不存在");
+  const real = fs.realpathSync(file);
+  const runnable = RUNNABLE.has(path.extname(real).slice(1).toLowerCase());
+  // POSIX 下扩展名不能代表是否可执行；原件有执行位时交给人自行处理。
+  const executable = process.platform !== "win32" && Boolean(fs.statSync(real).mode & 0o111);
+  if (runnable || executable) throw Error("可执行的文件不在此打开，请到资源管理器里自行处理");
   openPath(file);
 }
 // 读盘上的 JSON 文本：带 UTF-8 BOM 的（PowerShell 5.1 的 -Encoding UTF8、旧记事本都会写）先去掉，不然 JSON.parse 认不得
@@ -304,12 +342,13 @@ function readJsonFile(file, fallback = null) {
   }
 }
 // 一件文件内容的 SHA-1：边读边算，不把整份读进内存
-async function fileHash(file) {
+async function fileHash(file, signal = undefined) {
   const hash = crypto.createHash("sha1");
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  for await (const chunk of fs.createReadStream(file, { signal })) hash.update(chunk);
   return hash.digest("hex");
 }
 module.exports = {
+  LARGE_REQUEST_LIMIT,
   sendJson,
   readJson,
   jsonRoute,
@@ -321,6 +360,7 @@ module.exports = {
   writeAtomic,
   replaceFile,
   receiveUpload,
+  fileMime,
   sendFile,
   openWithSystem,
   parseJsonText,

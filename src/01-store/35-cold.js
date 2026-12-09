@@ -188,6 +188,25 @@ async function warmTrails(c, messages) {
   }
   return ready;
 }
+// 导出用的一份浅拷贝：另存的行迹接在副本上，store 里的消息对象一个字节不动。
+// 导出（尤其勾了附件原件那条长路）原本把整库冷行迹一次性接回页面，此后这一页的内存就按
+// 「库里冷行迹总量」一直挂着；导出是低频操作，不该付这个常驻成本。已接回的不必再拷——
+// 收了尾的一答此后不再变（settledMessage），原对象本就带着那几样。
+/** @param {Conversation} c @returns {{ copy: Conversation, messages: Message[] }} */
+function trailCopies(c) {
+  const one = (/** @type {Message} */ m) => {
+    if (!m?.cold || warmMessages.has(m)) return m;
+    const copy = { ...m };
+    // applyColdPiece 会往 step.sub 里写 steps / reasoning，所以连 sub 一起浅拷；只拷 { ...m } 会把内容写回 store
+    if (m.steps) copy.steps = m.steps.map(step => (step.sub ? { ...step, sub: { ...step.sub } } : step));
+    return copy;
+  };
+  const list = (/** @type {Message[]} */ messages) => messages.map(one),
+    nested = (/** @type {any[]} */ items) =>
+      items.map(item => (Array.isArray(item?.messages) ? { ...item, messages: list(item.messages) } : item)),
+    copy = { ...c, messages: list(c.messages), forks: nested(c.forks || []), threads: nested(c.threads || []) };
+  return { copy, messages: everyMessage(copy) };
+}
 // 目录里的新份换下了手上这段（见 catchUpConversation）：同一份另存的几答，手上已接回的那几样搬过去，不必再取
 /** @param {Conversation} prev @param {Conversation} next */
 function carryWarm(prev, next) {
@@ -210,7 +229,7 @@ function carryWarm(prev, next) {
 async function warmInView(c, thought = null) {
   const scope = bootstrap.store,
     root = chatsDir(),
-    messages = thought ? [thought] : everyMessage(c).filter(m => !unreadThought(m) || m.reasoningOpen),
+    messages = thought ? [thought] : everyMessage(c).filter(m => !unreadThought(m) || (m.firstThoughtOpen ?? m.reasoningOpen)),
     thoughts = (thought ? [thought] : messages.filter(unreadThought)).map(m => ({ m, key: m.cold?.key }));
   for (const { m } of thoughts) coldThoughtDetails(c, m)?.setAttribute("aria-busy", "true");
   const ready = await warmTrails(c, messages);
@@ -225,8 +244,9 @@ async function warmInView(c, thought = null) {
     const details = coldThoughtDetails(c, m);
     details?.removeAttribute("aria-busy");
     if (!unreadThought(m)) shown ||= !!details;
-    else if (m.reasoningOpen) {
-      m.reasoningOpen = false;
+    else if (m.firstThoughtOpen ?? m.reasoningOpen) {
+      if (m.firstThoughtOpen !== undefined) m.firstThoughtOpen = false;
+      else m.reasoningOpen = false;
       failed = true;
       if (details) {
         setProcessDetails(details, false, false);
@@ -240,6 +260,8 @@ async function warmInView(c, thought = null) {
     // 旧版可能把帮手仍在执行的后台指令另存了：接回后补上入口与监听。
     rewatchBackground();
     renderClepsydra();
+    // 接回的帮手步骤可能带着这一答没记在手上的改动：工作区若开着，照工具完成那条路重算一次。
+    workQueueRefresh(c);
   }
   // 备份可能早已把正文接回，但画面仍是冷思绪壳；手动展开也要重画。
   if (!(thought ? shown : ready) || currentConversation() !== c || view !== "chat") return;

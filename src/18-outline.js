@@ -24,18 +24,16 @@ function contextEstimate(c, draft = "", pending = null, profile = activeProfile(
     // 用户发的图只留最新的一批（见 keptImageQuestion）
     pictured = keptImageQuestion(source, lastUser?.id);
   const filesOf = (files, latest, images = latest) => {
-    let sum = 0;
-    for (const file of files || [])
-      sum +=
-        file.kind === "image"
-          ? images
-            ? 1000
-            : 20
-          : file.kind === "text" || file.extracted
-            ? attachmentTokens(file, latest, budget)
-            : latest
-              ? 2000
-              : 20;
+    let sum = 0,
+      remaining = budget;
+    for (const file of files || []) {
+      if (file.kind === "image") sum += images ? 1000 : 20;
+      else if (file.kind === "text" || file.extracted) {
+        const cost = attachmentTokens(file, latest, Infinity);
+        sum += attachmentTokens(file, latest, remaining);
+        if (latest && cost <= remaining) remaining -= cost;
+      } else sum += latest ? 2000 : 20;
+    }
     return sum;
   };
   for (const m of source) {
@@ -145,17 +143,32 @@ function renderOutline() {
     users = c && view === "chat" ? c.messages.slice(foldAt + 1).filter(m => m.role === "user" && !m.relay) : [];
   if (users.length < 2) {
     rail.classList.add("hidden");
-    rail.innerHTML = "";
+    setHtmlIfChanged(rail, "");
     return;
   }
   rail.classList.remove("hidden");
   rail.classList.toggle("dense", users.length > 18);
-  rail.innerHTML = users
-    .map(
-      (m, i) =>
-        `<button type="button" class="outline-item" data-target="${escapeHtml(m.id)}" title="${t`第 ${i + 1} 问 · ${escapeHtml(outlineLabel(m).slice(0, 80))}`}"><span class="outline-label"><span>${escapeHtml(outlineLabel(m).slice(0, 16))}</span></span><span class="outline-tick" aria-hidden="true"></span></button>`
-    )
-    .join("");
+  syncList(
+    rail,
+    users.map((m, i) => {
+      const plainTitle = t`第 ${i + 1} 问 · ${outlineLabel(m).slice(0, 80)}`,
+        labelText = outlineLabel(m).slice(0, 16),
+        titleAttr = escapeHtml(plainTitle),
+        labelHtml = escapeHtml(labelText);
+      return {
+        key: m.id,
+        sig: `${i}|${plainTitle}|${labelText}`,
+        html: () =>
+          `<button type="button" class="outline-item" data-target="${escapeHtml(m.id)}" title="${titleAttr}"><span class="outline-label"><span>${labelHtml}</span></span><span class="outline-tick" aria-hidden="true"></span></button>`,
+        paint: (el, created) => {
+          if (created) return;
+          el.setAttribute("title", plainTitle);
+          const span = el.querySelector(".outline-label > span");
+          if (span && span.textContent !== labelText) span.textContent = labelText;
+        }
+      };
+    })
+  );
   syncOutline();
 }
 function syncOutline() {
@@ -212,10 +225,19 @@ function bindOutlineEvents() {
     if (!button) return;
     const c = currentConversation();
     if (!c) return;
-    c.showCompacted = !c.showCompacted;
-    foldCompacted(c);
-    renderOutline();
-    if (!c.showCompacted) scrollChatTo(button.closest(".context-divider"), "center");
+    const divider = button.closest(".context-divider");
+    if (c.showCompacted) {
+      setCompactedOpen(c, false);
+      return scrollChatTo(divider, "center");
+    }
+    // 展开会在分隔线上方添进整段前文：托住这条线，不让贴底或新插的正文夺走视线。
+    const host = $("#chatScroll"),
+      top = divider.getBoundingClientRect().top;
+    followBottom = false;
+    autoScrolling = false;
+    setCompactedOpen(c, true);
+    host.scrollTop += divider.getBoundingClientRect().top - top;
+    holdChatAnchor(divider);
   });
   $("#outline").addEventListener("click", event => {
     const item = event.target.closest(".outline-item");

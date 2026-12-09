@@ -20,6 +20,23 @@ const wd = "E:\\项目\\言",
   screen = command => screenCommand(command, wd, win);
 
 const mac = command => screenCommand(command, "/Users/a/proj", { platform: "darwin" });
+// 长串筛查的时限：防的是「每个记号重扫整段」那类回溯爆炸（秒级以上），不是毫秒级调优。
+// 本机 `:;`×5000 首回约 104ms（V8 编译正则的冷启动）、其后约 15ms；2026-11-29 共享 runner 上冷启算到 327ms，
+// 原来 200ms 的红线把与筛查无关的改动拦了下来。这三条先跑热，再留足一台慢机的余量。
+const SCREEN_BUDGET_MS = 1000;
+// 先把各档的正则跑热：首次使用要付一次性的编译开销，时限量的是筛查耗时而不是 JIT
+function warmScreens() {
+  for (const platform of ["win32", "darwin"]) {
+    const options = { platform };
+    for (const check of [
+      c => screenCommand(c, platform === "win32" ? wd : "/Users/a/proj", options),
+      screenLoose,
+      screenAutoReview,
+      screenUnreviewable
+    ])
+      check("true", options);
+  }
+}
 
 test("Homebrew 安装只在 macOS 严档转单条出沙箱请示", () => {
   const darwin = { platform: "darwin" };
@@ -47,18 +64,8 @@ test("Homebrew 安装只在 macOS 严档转单条出沙箱请示", () => {
     assert.equal(mac(command), null, command);
 });
 
-test("注释与空行：两种平台的四档筛查各自 200ms 内返回", () => {
-  // 先把各档的正则跑热：首次使用要付一次性的编译开销，200ms 量的是筛查耗时而不是 JIT
-  for (const platform of ["win32", "darwin"]) {
-    const options = { platform };
-    for (const check of [
-      c => screenCommand(c, platform === "win32" ? wd : "/Users/a/proj", options),
-      screenLoose,
-      screenAutoReview,
-      screenUnreviewable
-    ])
-      check("true", options);
-  }
+test("注释与空行：两种平台的四档筛查不在长串上回溯", () => {
+  warmScreens();
   for (const command of [
     "# c\n".repeat(2000),
     "\n".repeat(4000),
@@ -79,13 +86,14 @@ test("注释与空行：两种平台的四档筛查各自 200ms 内返回", () =
         const result = check(command, options);
         const elapsed = performance.now() - start;
         assert.equal(result, null, `${platform} ${tier}`);
-        assert.ok(elapsed < 200, `${platform} ${tier}: ${command.length} 字符耗时 ${elapsed.toFixed(1)}ms`);
+        assert.ok(elapsed < SCREEN_BUDGET_MS, `${platform} ${tier}: ${command.length} 字符耗时 ${elapsed.toFixed(1)}ms`);
       }
     }
   }
 });
 
-test("未收尾的引号与 $()：两种平台的四档筛查各自 200ms 内返回", () => {
+test("未收尾的引号与 $()：两种平台的四档筛查不在长串上回溯", () => {
+  warmScreens();
   for (const command of ['"$('.repeat(2000), 'echo "$('.repeat(2000), "\"$('".repeat(2000), '"$(x"'.repeat(2000)]) {
     for (const platform of ["win32", "darwin"]) {
       const options = { platform };
@@ -99,13 +107,14 @@ test("未收尾的引号与 $()：两种平台的四档筛查各自 200ms 内返
         const result = check(command, options);
         const elapsed = performance.now() - start;
         assert.equal(result, null, `${platform} ${tier}: ${command.slice(0, 10)}…`);
-        assert.ok(elapsed < 200, `${platform} ${tier}: ${command.slice(0, 10)}… 耗时 ${elapsed.toFixed(1)}ms`);
+        assert.ok(elapsed < SCREEN_BUDGET_MS, `${platform} ${tier}: ${command.slice(0, 10)}… 耗时 ${elapsed.toFixed(1)}ms`);
       }
     }
   }
 });
 
-test("长串经 withoutExeDir 后的四种完整筛查各自 200ms 内返回", () => {
+test("长串经 withoutExeDir 后的四种完整筛查不在长串上回溯", () => {
+  warmScreens();
   for (const command of [
     "a=1 ".repeat(1000) + "x",
     "then ".repeat(800),
@@ -127,7 +136,7 @@ test("长串经 withoutExeDir 后的四种完整筛查各自 200ms 内返回", (
       const result = check(command, { platform: "darwin" });
       const elapsed = performance.now() - start;
       assert.equal(!!result, command.startsWith('"a" sudo') && check !== screenUnreviewable);
-      assert.ok(elapsed < 200, `${check.name}: ${command.slice(0, 10)}… 耗时 ${elapsed.toFixed(1)}ms`);
+      assert.ok(elapsed < SCREEN_BUDGET_MS, `${check.name}: ${command.slice(0, 10)}… 耗时 ${elapsed.toFixed(1)}ms`);
     }
   }
 });
@@ -1074,7 +1083,7 @@ const TABLE = [
     "sed --in-place '' 's/a/b/' /Users/a/x",
     "sed -i '' -e 's/a/b/' /Users/a/x"
   ].map(command => [command, "x", "o", "o", "o", { win32: "oooo" }]),
-  ["rsync --backup-dir=/etc/x ./src ./out", "x", "x", "x", "o", { win32: "oxxo" }],
+  ["rsync --backup-dir=/etc/x ./src ./out", "x", "x", "x", "o"],
   ...[
     String.raw`rsync --log-file=C:\Windows\a ./src ./out`,
     String.raw`rsync --backup-dir=C:\Windows\a ./src ./out`,
@@ -2164,12 +2173,31 @@ test("构建与包管理器的输出目录参数算写：严档据它看越界�
 test("审档：递归删工作目录之外的整个目录回绝，工作目录里的照旧放行", () => {
   const review = command => screenAutoReview(command, { platform: atPlatform, workdir: atDir });
   for (const command of atWin
-    ? ["Remove-Item D:\\data -Recurse -Force", "Remove-Item C:\\Users\\me\\AppData -Recurse", "rd /s /q C:\\Users\\me"]
-    : ["rm -rf /Users/a/other", "rm -r /etc/x", "rd /s /q /Users/a/other"])
+    ? [
+        "Remove-Item D:\\data -Recurse -Force",
+        "Remove-Item C:\\Users\\me\\AppData -Recurse",
+        "rd /s /q C:\\Users\\me",
+        // del、erase、rm 在 PowerShell 里都是 Remove-Item 的别名；参数缩写与 -Recurse:$true 也是递归
+        "del D:\\data -Recurse -Force",
+        "erase -Recurse D:\\data",
+        "rm D:\\data -Recurse",
+        "ri D:\\data -Recurse:$true",
+        "Remove-Item D:\\data -Rec",
+        // cmd 的 del /s
+        "del /s /q D:\\data",
+        // 目标在管道左侧或括号表达式里：静态判不出落在哪，按出去了算
+        "Get-ChildItem D:\\data | Remove-Item -Recurse",
+        "Remove-Item (Join-Path 'D:\\' 'data') -Recurse"
+      ]
+    : ["rm -rf /Users/a/other", "rm -r /etc/x", "rd /s /q /Users/a/other", "rm -R /Users/a/other", "rm --recursive /Users/a/other"])
     assert.match(review(command), /整个目录/, command);
   // 写得出完整路径的递归删才按目录判，工作目录里的寻常清理照旧
   assert.equal(review("Remove-Item ./build -Recurse -Force"), null);
   assert.equal(review(atWin ? "Remove-Item E:\\项目\\言\\dist -Recurse" : "Remove-Item /Users/a/proj/dist -Recurse"), null);
+  for (const command of atWin
+    ? ["del .\\build -Recurse", "Remove-Item .\\build -Rec", "ri -r .\\build", "Remove-Item -Recurse:$false D:\\data"]
+    : ["rm -rf ./build", "rm -R ./build"])
+    assert.equal(review(command), null, command);
   // 相对路径要按工作目录解析后判：`..\other` 一个绝对路径都没有，只找绝对路径的话它就漏过去了
   for (const command of atWin
     ? ["Remove-Item ..\\other -Recurse -Force", "Remove-Item -Path ..\\other -Recurse", "ri ..\\other -r -fo"]
@@ -2248,4 +2276,35 @@ test("审档：POSIX 的 ${VAR:-默认} 不算程序目录，家目录递归删�
   // `{ … }` 仍是语句起点：组里的家目录删除一样拦，只是不认 `${` 里的那一个
   assert.match(review("{ rm -rf $HOME; }"), /整个目录/);
   assert.equal(review("echo ${HOME:-./x}; rm -rf ./build"), null);
+});
+
+test("三档单调性：schtasks 只按命令位判，且系统目录保护不因工作目录而失效", () => {
+  const strict = (command, dir = atDir) => screenCommand(command, dir, { platform: atPlatform }),
+    loose = command => screenLoose(command, { platform: atPlatform }),
+    review = (command, dir = atDir) => screenAutoReview(command, { platform: atPlatform, workdir: dir });
+  // schtasks：搜字放行，真执行时严档全拦、审与宽拦改动与触发（含先给 /s 再给 /create 的顺序）
+  for (const command of ['rg "schtasks /create" src', 'echo "schtasks /delete"']) {
+    assert.equal(strict(command), null, command);
+    assert.equal(loose(command), null, command);
+    assert.equal(review(command), null, command);
+  }
+  for (const command of ["schtasks /s srv /create /tn x", 'schtasks "/delete" /tn x /f']) {
+    assert.match(strict(command), /计划任务/, command);
+    assert.match(loose(command), /计划任务/, command);
+    assert.match(review(command), /计划任务/, command);
+  }
+  assert.match(strict("schtasks /query"), /计划任务/);
+  assert.equal(loose("schtasks /query"), null);
+  assert.equal(review("schtasks /query"), null);
+
+  // 系统目录保护三档一致，不因绑定工作目录而放宽
+  const sysWorkdir = atWin ? "C:\\ProgramData\\yan-proj" : "/opt/yan-proj",
+    insideCmd = atWin ? 'Set-Content "C:\\ProgramData\\yan-proj\\out.txt" x' : "echo x > /opt/yan-proj/out.txt",
+    outsideCmd = atWin ? 'Set-Content "C:\\ProgramData\\other\\out.txt" x' : "echo x > /opt/other/out.txt";
+  assert.match(strict(insideCmd, sysWorkdir), /系统目录/);
+  assert.match(loose(insideCmd), /系统目录/);
+  assert.match(review(insideCmd, sysWorkdir), /系统目录/);
+  assert.match(strict(outsideCmd, sysWorkdir), /越出了工作目录/);
+  assert.match(loose(outsideCmd), /系统目录/);
+  assert.match(review(outsideCmd, sysWorkdir), /系统目录/);
 });

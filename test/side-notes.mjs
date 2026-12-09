@@ -107,6 +107,52 @@ check(
     `document.querySelectorAll("#messages .note-mark").length === 1 && document.querySelector("#sidePanel").classList.contains("hidden")`
   )
 );
+// 旁注草稿与正文草稿同一本：写了没寄出，刷新、重开那条旁注都还在
+await evalJs(`document.querySelector("#messages .note-mark").click(); true`);
+await sleep(250);
+await evalJs(
+  `(i => { i.value = "旁注草稿-刷新后应还在"; i.dispatchEvent(new Event("input")); })(document.querySelector("#sideInput")); true`
+);
+await sleep(700); // 输入后的存盘有 300ms 节流
+await send("Page.navigate", { url: PAGE });
+await sleep(1300);
+await evalJs(`document.querySelector("#history [data-conversation] .history-open").click(); true`);
+await sleep(400);
+check(
+  "an unsent side-note draft survives reload",
+  await evalJs(
+    `(s => s.drafts["thread:" + s.conversations[0].id + ":" + s.conversations[0].threads[0].id]?.text === "旁注草稿-刷新后应还在")(__yanState())`
+  )
+);
+await evalJs(`document.querySelector("#messages .note-mark").click(); true`);
+await sleep(250);
+check(
+  "reopening the note brings the draft back into the input",
+  await evalJs(`document.querySelector("#sideInput").value === "旁注草稿-刷新后应还在"`)
+);
+// 另一页把同一条旁注的稿存进配置：本页回到前台收下新版，但没动过输入框。
+const otherDraft = "旁注草稿-另一页的新版",
+  sideDraftKey = await evalJs(`(c => "thread:" + c.id + ":" + c.threads[0].id)(__yanState().conversations[0])`);
+const savedOtherDraft = await evalJs(`(async () => {
+  const call = (route, data) => fetch("/api/store/config/" + route, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+  const { config, savedAt } = await (await call("load", {})).json();
+  config.drafts[${JSON.stringify(sideDraftKey)}] = { text: ${JSON.stringify(otherDraft)}, updatedAt: new Date().toISOString() };
+  const result = await call("save", { config, base: savedAt, savedAt: Math.max(Date.now(), savedAt + 1) });
+  await result.text();
+  return result.status;
+})()`);
+check("another page can save a newer side-note draft", savedOtherDraft === 200, String(savedOtherDraft));
+await waitFor(
+  `(document.dispatchEvent(new Event("visibilitychange")), __yanState().drafts[${JSON.stringify(sideDraftKey)}]?.text === ${JSON.stringify(otherDraft)})`
+);
+const openDraft = await evalJs(`document.querySelector("#sideInput").value`);
+await evalJs(`document.querySelector("#sideClose").click(); document.querySelector("#messages .note-mark").click(); true`);
+const reopenedDraft = await evalJs(`document.querySelector("#sideInput").value`);
+check("closing and reopening an untouched note does not replace another page's newer draft", reopenedDraft === otherDraft, reopenedDraft);
+check("an open note follows the newer draft when its configuration is adopted", openDraft === otherDraft, openDraft);
+// 用完撤掉，后面的用例仍从空输入框起
+await evalJs(`(i => { i.value = ""; i.dispatchEvent(new Event("input")); })(document.querySelector("#sideInput")); true`);
+await sleep(700);
 
 // 落点：锚文本被包成 mark，点它打开旁注；面板开着时高亮
 check(
@@ -356,7 +402,7 @@ const look = await evalJs(
 );
 check(
   "side note ran a lookup round and answered from it",
-  look.text.endsWith("SIDELOOK|call_sl") && look.steps === "done",
+  /SIDELOOK\|call_[0-9a-z]+$/i.test(look.text) && look.steps === "done",
   JSON.stringify(look)
 );
 const lookCost = await evalJs(

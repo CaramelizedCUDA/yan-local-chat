@@ -9,7 +9,7 @@ const { WORK_SKIP, SCRATCH_DIR, INTENT_PATH, INTENT_LEGACY_PATH, describeFsError
 const writeTextAtomic = require("./atomic.js");
 
 module.exports = function createIntent(work) {
-  const { failed, resolveWorkdir, targetOf, lockFile } = work;
+  const { failed, resolveWorkdir, targetOf, lockFile, lockWrite } = work;
   // ---- 图：一件工程要成立的结论图，存在目录的 .yan/图.json（INTENT_PATH），跨对话沿用（页面怎么折、怎么判见 src/19-intent/）。
   // 桥接是唯一的写者：几段对话、几个页面同时改，写时带上读到的版本，对不上就把此刻的那份交回、由页面重算再写，不会互相覆盖。
   // 旧名 .yan/意.json（2026-11-23 之前）读时兼容：新名还没有就读它，写下第一笔时迁到新名、旧文件删去
@@ -37,7 +37,8 @@ module.exports = function createIntent(work) {
       const current = await readIntent(file);
       return current.data === null ? readIntent(legacy, INTENT_LEGACY_PATH) : current;
     }
-    const release = await lockFile(file, signal);
+    // 名册写护栏同文件写一路：只读档不许写，写型档随整目录串行（lockWrite 内对普通对谈退为文件锁）
+    const release = await lockWrite(workdir, body, file, signal);
     try {
       const current = await readIntent(file),
         from = current.data === null ? { ...(await readIntent(legacy, INTENT_LEGACY_PATH)), legacy: true } : current;
@@ -60,16 +61,18 @@ module.exports = function createIntent(work) {
   const PRINT_DIR_FILES = 2000,
     PRINT_DIR_BYTES = 32 * 1024 * 1024;
   const missing = error => error?.code === "ENOENT" || error?.code === "ENOTDIR" || error?.code === "EISDIR";
-  async function dirHash(dir, readDir, readStat, hashFile) {
+  async function dirHash(dir, readDir, readStat, hashFile, signal) {
     const files = [],
       directories = [];
     const walk = async at => {
+      signal.throwIfAborted();
       const entries = await readDir(at).catch(error => {
         // 根不存在才是整个目录消失；遍历途中某个子目录消失视为本次快照不完整。
         if (at === dir) throw error;
         throw Error(describeFsError(error, at));
       });
       for (const entry of entries) {
+        signal.throwIfAborted();
         const full = path.join(at, entry.name);
         if (
           entry.isDirectory() &&
@@ -89,6 +92,7 @@ module.exports = function createIntent(work) {
     for (const directory of directories.sort()) hash.update(`dir:${directory}\u0000\n`);
     let bytes = 0;
     for (const file of files) {
+      signal.throwIfAborted();
       const stat = await readStat(file).catch(error => {
         throw Error(describeFsError(error, file));
       });
@@ -98,7 +102,7 @@ module.exports = function createIntent(work) {
           ? await hashFile(file).catch(error => {
               throw Error(describeFsError(error, file));
             })
-          : `${stat.size}:${stat.mtimeMs}`;
+          : `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
       hash.update(`${relPath(dir, file)}\u0000${content}\n`);
     }
     return hash.digest("hex");
@@ -119,10 +123,12 @@ module.exports = function createIntent(work) {
       dirs = Object.create(null),
       readDir = oncePerPath(at => fs.promises.readdir(at, { withFileTypes: true })),
       readStat = oncePerPath(file => fs.promises.stat(file)),
-      hashFile = oncePerPath(fileHash),
+      hashFile = oncePerPath(file => fileHash(file, signal)),
       take = async (given, into, read) => {
         try {
+          signal.throwIfAborted();
           const target = await targetOf(workdir, { ...body, path: given });
+          signal.throwIfAborted();
           into[given] = await read(target);
         } catch (error) {
           if (missing(error)) into[given] = null;
@@ -130,14 +136,13 @@ module.exports = function createIntent(work) {
       },
       jobs = [
         ...list("paths").map(given => () => take(given, prints, hashFile)),
-        ...list("dirs").map(given => () => take(given, dirs, dir => dirHash(dir, readDir, readStat, hashFile)))
+        ...list("dirs").map(given => () => take(given, dirs, dir => dirHash(dir, readDir, readStat, hashFile, signal)))
       ];
     // 限并发，避免 400 条凭据同时打开文件；目录内部仍顺序读取。
     let cursor = 0;
     await Promise.all(
       Array.from({ length: Math.min(8, jobs.length) }, async () => {
-        while (cursor < jobs.length) {
-          signal.throwIfAborted();
+        while (!signal.aborted && cursor < jobs.length) {
           await jobs[cursor++]();
         }
       })

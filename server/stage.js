@@ -15,7 +15,7 @@ const path = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { sendJson, readJson, openWithSystem, sendFile } = require("./http.js");
 const platform = require("./platform.js");
-const { stylesAt } = require("./build.js");
+const { scriptAt, stylesAt } = require("./build.js");
 
 // 参数里哪一项都没写调试口时的默认（见 docs/stage.md：避开常被端口转发占着的 9222 / 9223）
 const DEFAULT_PORT = 9288;
@@ -38,12 +38,22 @@ function browserOf(raw, cwd = "") {
   } catch {}
   const launch = (file.launchOptions?.args || []).map(String),
     endpoint = arg("--cdp-endpoint") || String(file.cdpEndpoint || ""),
-    port =
-      Number(endpoint.match(/:(\d+)/)?.[1]) ||
-      Number(launch.find(item => item.startsWith("--remote-debugging-port="))?.split("=")[1]) ||
-      DEFAULT_PORT;
+    port = endpoint
+      ? localCdpPort(endpoint)
+      : Number(launch.find(item => item.startsWith("--remote-debugging-port="))?.split("=")[1]) || DEFAULT_PORT;
   const output = arg("--output-dir") || String(file.outputDir || "") || (cwd ? path.join(cwd, ".playwright-mcp") : "");
   return { port, dir: arg("--user-data-dir") || String(file.userDataDir || ""), output: output && path.resolve(cwd || ".", output) };
+}
+// 游目目前只连本机的 IPv4 调试口；外部接法照常由 MCP 使用，不能拿远端端口误连本机。
+/** @param {string} endpoint */
+function localCdpPort(endpoint) {
+  try {
+    const url = new URL(endpoint);
+    if (!["localhost", "127.0.0.1"].includes(url.hostname) || !/^(https?|wss?):$/.test(url.protocol)) return 0;
+    return Number(url.port) || (/^(https|wss):$/.test(url.protocol) ? 443 : 80);
+  } catch {
+    return 0;
+  }
 }
 // ---------- 接法由言补齐 ----------
 // 游目要那个浏览器开着调试口、放行言的页面（与调试口自己——开发者工具的前端由它供出）、窗口挪到屏幕外。先前要人自己写一份 stage.json 挂在 --config 上，
@@ -66,9 +76,11 @@ function prepareBrowser(config, where) {
     userFile = at < 0 ? "" : args[at] === "--config" ? args[at + 1] || "" : args[at].slice("--config=".length);
   /** @type {any} */
   let file = {};
-  try {
-    if (userFile) file = JSON.parse(fs.readFileSync(path.resolve(cwd || ".", userFile), "utf8")) || {};
-  } catch {}
+  if (at >= 0) {
+    if (!userFile || userFile.startsWith("--")) throw Error("Playwright --config requires a file");
+    file = JSON.parse(fs.readFileSync(path.resolve(cwd || ".", userFile), "utf8"));
+    if (!file || typeof file !== "object" || Array.isArray(file)) throw Error("Invalid Playwright config");
+  }
   const browser = (file.browser ||= {}),
     launch = (browser.launchOptions ||= {}),
     extra = (launch.args = (launch.args || []).map(String));
@@ -162,9 +174,10 @@ function sweepOutputs(dir, pattern = AUTO_OUTPUT) {
 // 浏览器只会把 Office 文档当下载：人点开一个 docx，只落得本机 Word 弹出窗口，在游目里看不见内容。要看内容就得把言的抽取搬过来——
 // 页面取原件（raw）、用与预览同一套抽正文（src/13-files/30-extract.js），正文交给 docpage；这里包成一份自足的文档页落进 工作/，
 // 页面再以 file:// 打开。样式取自言自己的 styles/，与言里的预览同一副样子，改一处两处都变。
-// 只认下面六种：抽得出正文的现代 Office 与 ODF。旧格式 doc/xls/ppt 抽不出、压缩包也无正文，仍交本机程序。
-// raw 是个窄口——页面万一被人借手，也只读得走这六种，读不到密钥、配置这类东西
-const DOC_VIEWABLE = new Set([".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".ipynb"]),
+// 只认下面这几种：抽得出正文的现代 Office 与 ODF，另加 md（工作区里点开一份 md，排好的那一页由预览器那套渲染摊出来）。
+// 旧格式 doc/xls/ppt 抽不出、压缩包也无正文，仍交本机程序。
+// raw 是个窄口——页面万一被人借手，也只读得走这几种，读不到密钥、配置这类东西
+const DOC_VIEWABLE = new Set([".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".ipynb", ".md", ".markdown", ".mdx"]),
   DOCPAGE_STYLES = ["00-base.css", "30-chat/40-markdown.css", "85-components.css"],
   // 摊开的文档页的名字（docpage 写的那一份）。工作/ 里还落着模型给人起的名字（报告、截图），清理只认这一式
   DOCPAGE_FILE = /^view-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.html$/,
@@ -207,6 +220,8 @@ body.docpage { margin: 0; min-height: 100%; overflow: auto; background: var(--pa
 /* 工作表页签要真把别的表收起来：.hidden 那条规则在设置页那一片（styles/70-settings/30-panels.css），文档页没带它 */
 .docpage .hidden { display: none !important; }
 .docpage a { overflow-wrap: anywhere; }
+.docpage-paper:has(> .file-viewer-slides) { max-width: none; min-height: 0; padding: 16px clamp(12px, 4vw, 40px); background: none; }
+.docpage-paper > .file-viewer-slides { height: max(260px, calc(100dvh - 32px)); margin: 0 auto; }
 </style>
 </head>
 <body class="docpage">
@@ -214,14 +229,8 @@ body.docpage { margin: 0; min-height: 100%; overflow: auto; background: var(--pa
 ${body}
 </main>
 <script nonce="${nonce}">
-// 工作表的页签：文档页里没有预览浮层那套事件，就地绑一份（只这一件事，别的照旧不动）
-document.addEventListener("click", event => {
-  const tab = event.target.closest("[data-viewer-tab]");
-  if (!tab) return;
-  const box = tab.closest(".file-viewer-wide") || document;
-  for (const one of box.querySelectorAll("[data-viewer-tab]")) one.classList.toggle("active", one === tab);
-  for (const panel of box.querySelectorAll("[data-viewer-panel]")) panel.classList.toggle("hidden", panel.dataset.viewerPanel !== tab.dataset.viewerTab);
-});
+${scriptAt("13-files/19-doc-paging.js")}
+bindDocPreviewPaging(document);
 </script>
 </body>
 </html>
@@ -469,8 +478,9 @@ module.exports = function createStage({ root = () => "" } = {}) {
   async function locate(req, res) {
     const body = await readJson(req),
       service = serviceOf(body, root()),
-      { port, dir, output } = browserOf(service.args, service.cwd);
+      { port, dir } = browserOf(service.args, service.cwd);
     const marks = !!dir && fs.existsSync(bookmarksFile(dir));
+    if (!port) return sendJson(res, 200, { ws: "", port, marks });
     const get = path =>
       fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(1500) }).then(r => /** @type {any} */ (r.json()));
     try {
@@ -480,12 +490,11 @@ module.exports = function createStage({ root = () => "" } = {}) {
         ws: version.webSocketDebuggerUrl || "",
         front: list.find(t => t.type === "page")?.id || "",
         port,
-        marks,
-        output
+        marks
       });
     } catch {
       // 浏览器没开：不算错，页面等下一次
-      sendJson(res, 200, { ws: "", port, marks, output });
+      sendJson(res, 200, { ws: "", port, marks });
     }
   }
   // 只回 id、名字、网址与夹的层次（改收藏时按 id 认），读不到就是空的
@@ -548,7 +557,7 @@ module.exports = function createStage({ root = () => "" } = {}) {
     if (!process.env.YAN_NO_EXTERNAL) platform.openUrl(url);
     sendJson(res, 200, { ok: true });
   }
-  // 原件直取：GET /api/stage/raw?url=file:///…，页面抽正文用。Office/ODF 六种加 ipynb（#169）、只认盘上的普通文件：
+  // 原件直取：GET /api/stage/raw?url=file:///…，页面抽正文用。Office/ODF 六种加 ipynb（#169）与 md、只认盘上的普通文件：
   // 路径从 file: 地址解出来；在碰文件系统前先挡掉远程主机与 UNC。
   async function raw(req, res) {
     let file = "";

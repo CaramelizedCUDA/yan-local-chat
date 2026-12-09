@@ -10,6 +10,8 @@ defineTool({
   offer: ctx => ctx.work,
   mainOnly: true,
   sideEffect: true,
+  // 写 .yan/图.json 也是写目录：只读档名册位拿不到它（00-registry 的 offer 闸与 04-bots 的运行闸都认 writes）
+  writes: true,
   html: step => intentStepHtml(step, "update_intent"),
   digest: step => t`图 → ${step.title || ""}`,
   // 凭据的写法出自登记表（见 19-intent/05-anchors.js）：加一种凭据，这里的说明随之多一样
@@ -66,7 +68,7 @@ defineTool({
         ? t`\n\n这几条凭据此刻取不到指纹，未记下，日后也不据它判：${outcome.unread.map(anchorLabel).join("、")}（问而后行里探针只自动跑明确只读的指令）`
         : "",
       tidied = outcome.tidied.length ? t`\n\n名字照规矩改写了：${outcome.tidied.map(([said, id]) => `「${said}」→ ${id}`).join("、")}` : "";
-    keepIntent(conversation, next, now);
+    keepIntent(conversation, next, now, outcome.version);
     // 存中文原文，画出来时照语言换（见 intentStepHtml）
     step.title = `已立 ${standing} / ${live} · ${outcome.ops.map(intentOpId).join("、")}`.slice(0, 80);
     return {
@@ -91,5 +93,5 @@ defineTool({
 function intentStepHtml(step, name) {
   const status = step.status || "done",
     open = status === "done";
-  return `<div class="tool-step tool-step-intent" data-tool="${name}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}"><div class="tool-step-head"${open ? t` data-intent-open role="button" tabindex="0" title="打开图"` : ""}><span class="tool-label">${t(`图`)}</span><span class="tool-title">${escapeHtml(stepText(step.title))}</span><span class="tool-meta${step.keep ? " intent-keep-why" : ""}" title="${status === "error" ? escapeHtml(stepText(step.result)) : ""}">${escapeHtml(stepText(step.result))}</span>${stepStateHtml(status)}</div></div>`;
+  return `<div class="tool-step tool-step-intent" data-tool="${name}" data-step-id="${escapeHtml(step.id)}" data-status="${escapeHtml(status)}"><div class="tool-step-head"${open ? t` data-intent-open role="button" tabindex="0" title="打开图"` : ""}>${trailLabelHtml(name, t(`图`), true)}<span class="tool-title">${escapeHtml(stepText(step.title))}</span><span class="tool-meta${step.keep ? " intent-keep-why" : ""}" title="${status === "error" ? escapeHtml(stepText(step.result)) : ""}">${escapeHtml(stepText(step.result))}</span>${stepStateHtml(status)}</div></div>`;
 }

@@ -392,16 +392,18 @@ button.source-local {
 .image-viewer.has-strip .image-viewer-image {
   max-height: calc(100dvh - 106px - 79px);
 }
-.image-viewer-strip {
-  flex: none;
+:is(.image-viewer-strip, .viewer-slide-strip) {
   display: flex;
   justify-content: safe center;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.image-viewer-strip {
+  flex: none;
   gap: 8px;
   padding: 10px 18px 14px;
-  overflow-x: auto;
   border-top: 1px solid color-mix(in srgb, var(--line) 78%, transparent);
   background: color-mix(in srgb, var(--paper) 88%, transparent);
-  scrollbar-width: thin;
 }
 .image-viewer-strip button {
   flex: none;
@@ -472,6 +474,16 @@ button.source-local {
 .file-viewer-actions button:hover {
   background: var(--paper-2);
   color: var(--ink);
+}
+/* 本机打开只用一枚笔意小画（一页纸、一笔斜挑出去的箭；src/03-brush.js 的 open），名字在 title 与 aria-label 里 */
+.file-viewer-actions button.icon-cta {
+  display: flex;
+  align-items: center;
+  padding: 4px 5px;
+}
+.file-viewer-actions .icon-cta .brush {
+  width: 19px;
+  height: 19px;
 }
 .file-viewer-close {
   width: 30px !important;
@@ -559,11 +571,16 @@ button.source-local {
   border-collapse: collapse;
   font-size: var(--fs-small);
 }
-.file-viewer-table th,
-.file-viewer-table td {
-  padding: 5px 16px 5px 2px;
+/* 表格文件是单元格网格，不是答复里的三线表；沿用纸墨色，只让行列边界明确。 */
+:is(.file-viewer-table, .viewer-sheet table) :is(th, td) {
+  border: 1px solid color-mix(in srgb, var(--ink-3) 65%, transparent);
+  padding: 5px 10px;
   text-align: left;
   vertical-align: top;
+}
+:is(.file-viewer-table, .viewer-sheet table) th {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
 }
 /* 一件文件在这一答里的改动：各步一段红绿，前面一行小注说是哪一步 */
 .change-diff .file-viewer-note:first-child {
@@ -584,6 +601,29 @@ button.source-local {
   margin: 12px 0 0;
   color: var(--ink-3);
   font-size: var(--fs-note);
+}
+/* 抽取说明在浮层里摆在顶栏：本机打开键的左边，一行小字、淡墨，长了截断。只说截断这一类话（「本机按…」与
+   「以本机程序打开」已由那枚小画与名字交代），纸面那一份挪走、不删（独立文档页还要用） */
+.file-viewer-head .file-viewer-note {
+  margin: 0;
+  min-width: 0;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+.file-viewer-head .file-viewer-note .viewer-open-link {
+  text-decoration: underline dotted;
+}
+/* 纸面那一份挪走时不能 display:none——预览台的栅格按行的次序摆，抽掉一格会让纸落到说明那一行、高变成 0。
+   留在流里、高度收成 0：行还在，纸仍占中间那一行。只在浮层里如此：独立文档页（游目铺满整屏那份）没有顶栏，
+   说明仍写在纸上，而那一页也共用这份样式表 */
+#fileViewer .file-viewer-stage .file-viewer-slides > .file-viewer-note.moved {
+  visibility: hidden;
+  height: 0;
+  margin: 0;
+  overflow: hidden;
 }
 /* 文档按结构抽出后（见 13-files/30-extract.js 的 docxMarkdown 等）：一行小注在前，「以本机程序打开」看原样 */
 .file-viewer-text > .file-viewer-note:first-child,
@@ -657,31 +697,233 @@ button.source-local {
   max-width: 22em;
   white-space: normal;
 }
-/* 演示文件：一页一张 16:9 的卡，两张一排 */
+/* 演示像看图：案上居中一页，下面另放一条页码。按可用宽高一起收纸，字多只滚这一页。
+   宽给到 1560：16:9 在高 1080 的屏上还够大（纸约 1400×790），再宽就只剩两边的空白了 */
 .file-viewer-slides {
-  width: min(100%, 980px);
-  align-self: flex-start;
+  width: min(100%, 1560px);
+  min-height: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
-  gap: 14px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 10px;
 }
-.file-viewer-slides > .file-viewer-note {
-  grid-column: 1 / -1;
+.file-viewer-slides > .file-viewer-note:first-child {
+  margin: 0;
+  text-align: center;
+}
+.viewer-slide-well {
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+.viewer-slide-stage {
+  position: relative;
+  width: min(100cqw, calc(100cqh * var(--slide-ratio)));
+  aspect-ratio: var(--slide-ratio);
 }
 .viewer-slide {
-  aspect-ratio: 16 / 9;
+  position: absolute;
+  inset: 0;
   overflow: auto;
-  padding: 16px 20px;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: clamp(12px, 3cqw, 32px);
   border: 1px solid var(--line);
   border-radius: var(--radius-m);
   background: var(--paper);
-  box-shadow: 0 6px 22px rgba(35, 30, 22, 0.06);
-  font-size: var(--fs-small);
+  box-shadow: 0 8px 32px rgba(35, 30, 22, 0.12);
+  font-size: var(--fs-mid);
+  line-height: 1.75;
+}
+.viewer-slide[hidden] {
+  display: none;
+}
+.viewer-slide h2:first-child {
+  margin-top: 0;
+}
+/* 画布：照原件的画面摆字。底色随这一页来，长短一律按纸宽折算（cqw），纸一缩字一起缩 */
+.viewer-slide-canvas {
+  container-type: size;
+  padding: 0;
+  border: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.2;
+  overflow: auto;
+}
+/* 纸面单独一层：翻页时只换这一层，页下的备注留在原地 */
+.viewer-slide-canvas .pv-page {
+  position: relative;
+  width: 100%;
+  aspect-ratio: var(--slide-ratio);
+  overflow: clip;
+  overflow-clip-margin: 8px;
+}
+/* 备注：收起时只占一行，点开才摊 */
+.viewer-slide-canvas .pv-notes {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-note);
+  color: var(--ink-2);
+}
+.viewer-slide-canvas .pv-notes summary {
+  cursor: pointer;
+  color: var(--ink-3);
+}
+.viewer-slide-canvas .pv-notes .markdown {
+  margin-top: 4px;
+  font-size: var(--fs-note);
   line-height: 1.7;
 }
-.viewer-slide h2 {
-  margin: 0 0 8px;
-  font: 600 14px var(--title);
+.viewer-slide-canvas * {
+  box-sizing: border-box;
+}
+.viewer-slide-canvas .pv-text,
+.viewer-slide-canvas .pv-shape,
+.viewer-slide-canvas .pv-img,
+.viewer-slide-canvas .pv-imgclip,
+.viewer-slide-canvas .pv-table,
+.viewer-slide-canvas .pv-chart {
+  position: absolute;
+}
+/* 图表：照包里的数据缓存重画的一张 SVG（折线、柱、饼、环形、雷达），尺寸由那一层的 viewBox 定 */
+.viewer-slide-canvas .pv-chart {
+  display: block;
+  overflow: visible;
+}
+.viewer-slide-canvas .pv-text {
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.viewer-slide-canvas .pv-img {
+  object-fit: fill;
+}
+/* 裁过的图：外框裁齐，里面的图放大后偏出去（srcRect） */
+.viewer-slide-canvas .pv-imgclip {
+  overflow: hidden;
+}
+.viewer-slide-canvas .pv-imgclip img {
+  position: absolute;
+  max-width: none;
+}
+/* 一页的底图（模板的雪景、底纹）：铺满纸面，字画在它上面 */
+.viewer-slide-canvas .pv-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+/* 智能图形与认不出的图表只留一块淡虚线框，写着这里本来是什么 */
+.viewer-slide-canvas .pv-blank {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed color-mix(in srgb, currentColor 30%, transparent);
+  font-size: 1.6cqw;
+  letter-spacing: 0.06em;
+  color: color-mix(in srgb, currentColor 65%, transparent);
+}
+.viewer-slide-canvas .pv-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  overflow: hidden;
+}
+.viewer-slide-canvas .pv-table td {
+  padding: 0.3em 0.5em;
+  vertical-align: middle;
+  overflow: hidden;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+/* 连线：一条带色边的零高盒，按角度转；箭头用伪元素，随线一起转 */
+.viewer-slide-canvas .pv-line {
+  position: absolute;
+  height: 0;
+  transform-origin: 0 0;
+}
+.viewer-slide-canvas .pv-line[data-tail]::after,
+.viewer-slide-canvas .pv-line[data-head]::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  border: 0.9em solid transparent;
+}
+.viewer-slide-canvas .pv-line[data-tail]::after {
+  left: 100%;
+  border-left: 2.2em solid currentColor;
+}
+.viewer-slide-canvas .pv-line[data-head]::before {
+  left: -2.2em;
+  border-right: 2.2em solid currentColor;
+}
+/* PowerPoint 的文本框平铺成一段段字：略收段距，不缩字号、也不动正文或 ODP 的读法。 */
+.file-viewer-slides[data-slide-format="pptx"] .viewer-slide > p:not(:last-child) {
+  margin-bottom: 0.4em;
+}
+/* 页码：不设盒子——纸下不另垫一条，只有两边的翻页、一排朱点与右端的「2 / 12」（设计稿/168 乙、丙二）。
+   点本身只七八像素，按钮留一圈透明的可点处；离当前越远越淡、越小，--d 由 13-files/19-doc-paging.js 换页时重记 */
+.viewer-slide-nav {
+  justify-self: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+.viewer-slide-strip {
+  min-width: 0;
+  gap: 2px;
+  padding: 4px 0;
+}
+.viewer-slide-nav button {
+  flex: none;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 4px;
+  color: var(--ink-2);
+  font: var(--fs-note) var(--title);
+  font-variant-numeric: tabular-nums;
+}
+.viewer-slide-nav button:hover:not([aria-disabled="true"]) {
+  color: var(--ink);
+}
+.viewer-slide-strip button {
+  position: relative;
+  width: 14px;
+  min-width: 14px;
+  padding: 0;
+}
+.viewer-slide-strip button::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(8px - var(--d, 0) * 1px);
+  height: calc(8px - var(--d, 0) * 1px);
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: calc(1 - var(--d, 0) * 0.17);
+  transform: translate(-50%, -50%);
+}
+.viewer-slide-strip button:hover::before {
+  opacity: 1;
+}
+.viewer-slide-nav button[data-viewer-slide-step] {
+  font-size: 20px;
+  line-height: 1;
+}
+.viewer-slide-nav button[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.45;
+}
+.viewer-slide-count {
+  flex: none;
+  padding: 0 4px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  font: var(--fs-note) var(--title);
+  font-variant-numeric: tabular-nums;
 }
 .file-viewer-empty {
   margin: auto;
