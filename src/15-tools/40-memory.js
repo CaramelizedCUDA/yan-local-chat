@@ -280,7 +280,9 @@ defineTool({
         display: text ? "已记下" : "已清空"
       };
     } catch (error) {
-      // 409：别处刚写过。把最新真本取回来交给它，让它在这份上重改——不硬盖
+      // 只有 409 是「别处刚写过」：网络错、用户按停都不是冲突，原样抛出——按停尤其不能吞
+      if (error?.status !== 409) throw error;
+      // 把最新真本取回来交给它，让它在这份上重改——不硬盖
       const latest = await syncBotMemory(bot.id, ctx.signal).catch(() => null);
       return {
         ok: false,

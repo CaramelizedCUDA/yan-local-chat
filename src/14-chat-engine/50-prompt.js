@@ -10,8 +10,11 @@ const PROMPT_VARS = {
   "assistant.bot": ctx => {
     const bot = botOf(ctx.conversation);
     if (!bot) return null;
-    // 记事跟着 Bot 走不跟会话：换段后新会话照读同一份——「带长期职责的 Bot」的经验不断档
-    const notepad = botMemoryOf(bot.id).trim();
+    // 记事跟着 Bot 走不跟会话：换段后新会话照读同一份——「带长期职责的 Bot」的经验不断档。
+    // 镜像还没刷到时不能说「空着」（磁盘上可能已有，误导它覆盖）：给个不称空不称有的说法，顺手触发刷新，下一答即准
+    const notepad = botMemoryOf(bot.id).trim(),
+      known = botMemoryCache.has(bot.id);
+    if (!known) void syncBotMemory(bot.id).catch(() => {});
     return {
       id: bot.id,
       name: bot.name || bot.id,
@@ -19,7 +22,9 @@ const PROMPT_VARS = {
       instructions: String(bot.instructions || "").trim() || "立册时没定差事规程——照来信办，办完照信封回话。",
       memory: notepad
         ? `\n\n你的记事（换段也跟着你；recollect 翻与写）：\n${notepad}`
-        : "\n\n你的记事簿还空着——值得跨段留着的经验用 recollect 记下，换段也跟着你。"
+        : known
+          ? "\n\n你的记事簿还空着——值得跨段留着的经验用 recollect 记下，换段也跟着你。"
+          : "\n\n你的记事跟着你，换段也不断——recollect 翻与写。"
     };
   },
   "work.hint": ctx => workVars(ctx.conversation),

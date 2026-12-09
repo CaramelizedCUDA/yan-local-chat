@@ -56,12 +56,17 @@ test("名册位的身份与规程进系统提示；普通对谈与帮手、旁�
   assert.ok(mine.includes("你是名册上的 Bot「文书」（w-1，worker）。"), "身份行要在");
   assert.ok(mine.includes("专司誊写与归档"), "长期规程要在");
   assert.ok(mine.includes("［信 · 寄件"), "信封的读法要在");
-  // 记事进系统提示：换段也跟着这只 Bot 的经验就带在身份段里；空簿给一句 recollect 的引路
-  assert.ok(system(work, "main").includes("你的记事簿还空着"), "空簿要有引路句");
-  f.botMemoryCache.set("w-1", { content: "【要领】先查后写", updatedAt: 1 });
+  // 记事进系统提示：镜像没刷到时不称空不称有（磁盘上可能已有，不能说空诱导覆盖）；
+  // 确认了是空簿才给引路句；有记事就带全文——换段也跟着这只 Bot 的经验就带在身份段里
+  assert.ok(system(work, "main").includes("你的记事跟着你，换段也不断"), "镜像未至要不称空");
+  assert.ok(!system(work, "main").includes("你的记事簿还空着"), "镜像未至不能称空");
+  f.botMemoryCache.set("w-1", { content: "", updatedAt: 1 });
+  assert.ok(system(work, "main").includes("你的记事簿还空着"), "确认空簿才有引路句");
+  f.botMemoryCache.set("w-1", { content: "【要领】先查后写", updatedAt: 2 });
   const withMemo = system(work, "main");
   assert.ok(withMemo.includes("你的记事（换段也跟着你；recollect 翻与写）："), "记事引题要在");
   assert.ok(withMemo.includes("【要领】先查后写"), "记事正文要在");
+  f.botMemoryCache.delete("w-1");
   // 规程没写的补一句照办的，不留半截话
   f.botsCache.bots[0].instructions = "";
   assert.ok(system(work, "main").includes("立册时没定差事规程"), "空规程要有兜底句");

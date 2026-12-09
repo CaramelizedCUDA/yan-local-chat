@@ -41,11 +41,13 @@ function parseList(v) {
     .map(item => item.trim())
     .filter(Boolean);
 }
-/** 这只在不在 caller 的圈里：主簿的圈是整份名册；房长的圈是 scope.botIds 点名的、或组牌（groups）与 scope.groups 有交的 @param {object} caller @param {object} bot */
+/** 这只在不在 caller 的圈里：主簿的圈是整份名册；房长的圈是 scope.botIds 点名的、或组牌（groups）与 scope.groups 有交的。
+ *  房长的差遣手只落在 worker/helper 身上：就算主簿误把房长或主簿划进它的圈，圈验也不认——认了扁平两级就破了 @param {object} caller @param {object} bot */
 function fleetInScope(caller, bot) {
   if (!caller || !bot) return false;
   if (caller.role === "chief") return true;
   if (caller.role !== "lead") return false;
+  if (bot.role === "chief" || bot.role === "lead") return false;
   const scope = caller.scope || {};
   return (scope.botIds || []).includes(bot.id) || (bot.groups || []).some(group => (scope.groups || []).includes(group));
 }

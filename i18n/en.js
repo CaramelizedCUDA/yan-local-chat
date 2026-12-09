@@ -418,6 +418,7 @@ var YAN_EN = {
   "名册是空的——先立一只主簿，再让它 spawn_bot 立册遣使":
     "The roster is empty — appoint a chief first, then it enrolls bots with spawn_bot",
   立主簿: "Appoint chief",
+  "主簿没立成：{0}": "Chief not appointed: {0}",
   "差事「{0}」重派 {1} 回未成，已转人工": 'Task "{0}" reassigned {1} times without success — handed to you',
   在跑: "running",
   候批: "waiting",

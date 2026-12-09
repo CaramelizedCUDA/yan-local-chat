@@ -71,7 +71,13 @@ async function enrollChief() {
     capabilities: [],
     status: "active"
   };
-  await saveBots([...allBots(), entry]);
+  // 名册没落成就如实说（磁盘上别处已写过、桥接不在线）：会话留着无害，但别让用户以为主簿立成了
+  try {
+    await saveBots([...allBots(), entry]);
+  } catch (error) {
+    toast(t`主簿没立成：${error?.message || error}`);
+    return;
+  }
   closeFleetPanel();
   openConversation(c.id);
 }

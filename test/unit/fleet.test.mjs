@@ -938,6 +938,15 @@ test("房长两级·圈内差遣：点名的与组牌挂上的都寄得，圈外
   assert.match(out.content, /不在圈内/);
   const peer = await send.run({}, { bot: "lead-2", message: "联手", taskId: "差-3" }, ctx);
   assert.equal(peer.ok, false, "房长寄房长不通——平级相交会踢皮球");
+  // 就算主簿误把房长划进房长的圈，圈验也不认——认了扁平两级就破了
+  const rig2conv = convOf({ id: "c-lead" }),
+    f2 = rig(rig2conv, [
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: ["lead-2"], groups: [] } },
+      { id: "lead-2", role: "lead", activeConversationId: "c-l2" }
+    ]),
+    scoped = await f2.TOOLS.get("fleet_send").run({}, { bot: "lead-2", message: "去办", taskId: "差-9" }, { conversation: rig2conv, signal: new AbortController().signal });
+  assert.equal(scoped.ok, false, "划进圈的房长也差遣不得");
+  assert.equal((await f2.TOOLS.get("fleet_read").run({}, { bot: "lead-2", tail: 1 }, { conversation: rig2conv, signal: new AbortController().signal })).display, "越圈");
   assert.equal((await send.run({}, { bot: "chief-1", message: "成了", taskId: "差-4" }, ctx)).ok, true, "向上寄主簿照放");
   // 翻阅与叫停同尺：圈外越圈
   assert.equal((await f.TOOLS.get("fleet_read").run({}, { bot: "w-3", tail: 1 }, ctx)).display, "越圈");
