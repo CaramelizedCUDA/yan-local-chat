@@ -403,8 +403,11 @@ defineTool({
         groupId: old?.groupId || "",
         commandPolicy: old?.commandPolicy || normalizeCommandPolicy(store.settings.commandPolicyDefault),
         reasoning: old?.reasoning ?? normalizeReasoning(profile?.reasoning),
-        // 用户亲手叫停的锁跟着名册位走：换段不是放行——用户在新段开口才算（10-send.js 开口即解）
-        ...(old?.userHalted ? { userHalted: true } : {})
+        // 用户亲手叫停的锁跟着名册位走：换段不是放行——用户在新段开口才算（10-send.js 开口即解）。
+        // 接管记名与重派账同理：它们约束的是这只 Bot 的差事，不是哪一段会话——换段不是清零
+        ...(old?.userHalted ? { userHalted: true } : {}),
+        ...(old?.adoptedBy ? { adoptedBy: old.adoptedBy } : {}),
+        ...(old?.taskReassigns ? { taskReassigns: { ...old.taskReassigns } } : {})
       };
     store.conversations.unshift(c);
     markDirty(c.id);

@@ -1093,7 +1093,7 @@ test("到点回报：名册位的约无锚步也送到（换段后新段本无�
   f.mailReport(conv, {
     report: "到点了，巡检",
     step: undefined,
-    relay: { kind: "timer", bot: "w-1", ok: true, title: "巡检", delivery: "f-bot-1" },
+    relay: { kind: "timer", bot: "w-1", rerouted: true, ok: true, title: "巡检", delivery: "f-bot-1" },
     profile: { id: "p1" }
   });
   await new Promise(resolve => setTimeout(resolve, 20));
@@ -1142,7 +1142,7 @@ test("断答续写：名册位的无锚步到点回报出得了暂存——换�
   f.mailReport(conv, {
     report: "到点了",
     step: undefined,
-    relay: { kind: "timer", bot: "w-1", ok: true, title: "巡检", delivery: "f-held-1" },
+    relay: { kind: "timer", bot: "w-1", rerouted: true, ok: true, title: "巡检", delivery: "f-held-1" },
     profile: { id: "p1" }
   });
   await new Promise(r => setTimeout(r, 20));
@@ -1208,4 +1208,44 @@ test("名册历史认归属：换段后旧段凭 priorConversationIds 仍是这�
   // 除名后历史失效：回到普通对谈
   f.botsCache.bots.splice(0, f.botsCache.bots.length, ...f.botsCache.bots.filter(b => b.id !== "w-1"));
   assert.equal(f.botOf(workerOld), null, "除名即回到普通对谈");
+});
+
+test("换段继承接管记名与重派账：它们约束的是这只 Bot 的差事，不是哪一段会话——换段不是清零", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    workerOld = convOf({ id: "c-w-adopted", adoptedBy: "chief-1", taskReassigns: { "差-9": 2 } }),
+    f = rig(
+      chiefConv,
+      [
+        { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+        { id: "w-1", role: "worker", activeConversationId: "c-w-adopted" }
+      ],
+      [workerOld]
+    ),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("fleet_rotate").run({}, { bot: "w-1" }, ctx);
+  assert.equal(out.ok, true, `换段要成：${out.content}`);
+  const freshId = f.calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1").activeConversationId,
+    fresh = f.calls.storeRef.conversations.find(c => c.id === freshId);
+  assert.equal(fresh.adoptedBy, "chief-1", "接管记名跟到新段——放还之前来信只登记不开工");
+  assert.deepEqual(fresh.taskReassigns, { "差-9": 2 }, "重派账跟到新段——额度不因换段重置");
+  assert.notEqual(fresh.taskReassigns, workerOld.taskReassigns, "账是抄件不是同一份引用");
+  // 新段接管中收到差事：只登记不开工
+  const before = f.calls.starts;
+  await f.deliverLetter({ id: "m-ad-1", to: freshId, from: "chief-1", taskId: "差-9", payload: "催", postedAt: Date.now() });
+  assert.equal(f.calls.starts, before, "接管中来信只登记");
+});
+
+test("无锚步例外只认真换路：同段的名册位约没换路，换版后无锚步照样不送——口子不开", async () => {
+  // 同段的 bot 约（relay.bot 在、rerouted 不在）：用户切了版本，挂约那一步不在眼前这条路上——
+  // 这一回的结果是另一版的，不往这一版里送。换段的约（rerouted）才免锚步
+  const conv = convOf({ id: "c-same" }),
+    f = rig(conv, [{ id: "w-1", role: "worker", activeConversationId: "c-same" }]);
+  f.mailReport(conv, {
+    report: "到点了",
+    step: undefined,
+    relay: { kind: "timer", bot: "w-1", ok: true, title: "巡检", delivery: "f-noroute-1" },
+    profile: { id: "p1" }
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.calls.starts, 0, "同段未换路的无锚步约不叫——免锚步只认 rerouted");
 });

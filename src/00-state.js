@@ -131,6 +131,7 @@
  * @property {number} [late] 时刻到时迟了多久（桥接那时没开）
  * @property {string} [delivery] 候的本次投递号，周期的每一次不同，用于落盘确认与重投去重
  * @property {string} [bot] 名册位的约：跟着 Bot 走不跟会话——换段后无锚步也照寄（75-timers.js、70-mail.js 三道闸同尺）
+ * @property {boolean} [rerouted] 这一回投递真换了路（桥接发射时比对投递目标与发约段）：三道闸只对这样的免锚步
  */
 /**
  * @typedef {Object} Message

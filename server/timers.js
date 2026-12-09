@@ -102,6 +102,8 @@ module.exports = function createTimers({ home, known, resolveBot = () => "", rou
         id,
         at: now,
         to,
+        // 真换路的才标：投递目标与发约时的那段不一——页面只对这样的到点约免锚步检查（同段换版滥用的口子不开）
+        ...(to !== timer.to ? { rerouted: true } : {}),
         timer: { id: timer.id, step, created, note, due, late: now - due, ...(every ? { every, next } : {}), ...(timer.bot ? { bot: timer.bot } : {}) }
       })
     );

@@ -27,8 +27,9 @@ function mailReport(conversation, item) {
   if (item.step?.scope) return void mailHelper(conversation, item.step.scope, item);
   // 挂它的那一步已不在眼前这一条路上（切了版本、重答把那一答换下）：结果是另一版的，不往这一版里送。
   // 这一段已不在 store 里（删了、目录正重读）时不比——没有「眼前这一条路」可比，照旧寄给手里这份。
-  // 名册位的到点约（relay.bot）换段后新段本就没有锚步：步不在不挡——约跟着 Bot 走；步在照查
-  if (live && (item.step?.id || !item.relay?.bot) && !stepInPath(live, item.step?.id, item.relay?.kind === "timer")) return;
+  // 名册位的到点约真换路（relay.rerouted）才免锚步：换段后新段本就没有那一步，步不在不挡——
+  // 约跟着 Bot 走；同段未换路的约（relay.bot 在但 rerouted 不在）换版被利用的口子不开，步在照查
+  if (live && (item.step?.id || !item.relay?.bot || !item.relay?.rerouted) && !stepInPath(live, item.step?.id, item.relay?.kind === "timer")) return;
   const job = requestJob(conversation.id);
   const bag = mailbags.get(conversation.id);
   const delivery = item.relay?.delivery;
@@ -161,8 +162,9 @@ async function wakeWithReports(conversation, items) {
   const seenDeliveries = new Set();
   items = items.filter(item => {
     const delivery = item.relay?.delivery;
-    // 名册位的到点约（relay.bot）无锚步不挡——与 mailReport 入口同尺：约跟着 Bot 走，步在才照查
-    if ((item.step?.id || !item.relay?.bot) && !stepInPath(conversation, item.step?.id, item.relay?.kind === "timer")) return false;
+    // 名册位的到点约真换路（relay.rerouted，桥接发射时比对投递目标与发约段）才免锚步——
+    // 同段的约换版被利用的口子不开；约跟着 Bot 走，步在才照查
+    if ((item.step?.id || !item.relay?.bot || !item.relay?.rerouted) && !stepInPath(conversation, item.step?.id, item.relay?.kind === "timer")) return false;
     if (!delivery) return true;
     if (
       seenDeliveries.has(delivery) ||
@@ -233,8 +235,8 @@ function takeHeldReports(conversation, job) {
   return held
     .filter(item => {
       if (item.relay.kind !== "timer") return onPath.has(item.relay.step);
-      // 名册位的到点约（relay.bot）无锚步照递——与 mailReport、wakeWithReports 同尺：约跟着 Bot 走，步在才照查
-      if (!item.relay.step && item.relay.bot) return true;
+      // 名册位的到点约真换路（relay.rerouted）才免锚步照递——与 mailReport、wakeWithReports 同尺
+      if (!item.relay.step && item.relay.bot && item.relay.rerouted) return true;
       return stepInPath(conversation, item.relay.step, true);
     })
     .map(item => {

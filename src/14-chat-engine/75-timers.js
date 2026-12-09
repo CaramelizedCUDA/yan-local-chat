@@ -163,8 +163,8 @@ async function listenTimers() {
   }
 }
 
-/** @param {{ id?: string, to: string, timer: { id: string, step?: string, bot?: string, created?: number, note: string, due: number, late: number, every?: number, next?: number } }} fired */
-function deliverTimer({ id, to, timer }) {
+/** @param {{ id?: string, to: string, rerouted?: boolean, timer: { id: string, step?: string, bot?: string, created?: number, note: string, due: number, late: number, every?: number, next?: number } }} fired */
+function deliverTimer({ id, to, rerouted, timer }) {
   const conversation = store.conversations.find(c => c.id === to);
   if (!conversation) return;
   const step = timerStepOf(conversation, timer);
@@ -196,6 +196,7 @@ function deliverTimer({ id, to, timer }) {
     relay: {
       ...(step ? { step: step.id } : {}),
       ...(timer.bot ? { bot: timer.bot } : {}),
+      ...(rerouted ? { rerouted: true } : {}),
       title: timer.note,
       ok: true,
       kind: "timer",
