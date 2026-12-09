@@ -1,7 +1,7 @@
 // 言 · 桥接的名册：存储根里的 bots.json 记着每只 Bot 的定稿字段（规范 §4.1）——
 //   id、name、role（chief/lead/worker/helper）、driver（目前只有 native）、instructions、
 //   profileId（旧档的 profileHint 并进来）、activeConversationId、memoryRef、scope、identity、
-//   writePolicy（readonly/serialized/worktree）、browserPolicy（none/foreground_exclusive）、
+//   writePolicy（readonly/serialized/worktree）、browserPolicy（none/foreground_exclusive）、groups（组牌，房长按组划圈）、
 //   workRoot、capabilities、status（active/paused/retired）。
 //   一只 Bot 的独立记忆在 memoryRef 指的文件里（默认 bots/<id>/memory.md），不能越出存储根。
 // 由 server.js 装配：require("./server/bots.js")({ home: () => STORE.paths().root, route: STORE.scopedRoute })
@@ -56,6 +56,7 @@ function normalizeBot(raw) {
     browserPolicy,
     workRoot: String(raw.workRoot || ""),
     capabilities: (Array.isArray(raw.capabilities) ? raw.capabilities : []).map(String).filter(Boolean),
+    groups: (Array.isArray(raw.groups) ? raw.groups : []).map(String).filter(Boolean),
     status
   };
 }

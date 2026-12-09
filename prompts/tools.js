@@ -456,9 +456,9 @@
     }
   },
 
-  // ---- 点卯：主簿（chief）专属，名册护栏只在名册位上给 ----
+  // ---- 点卯：管事的位（chief/lead）的差遣家什，名册护栏只在名册位上给；fleet_scope 只认主簿 ----
   fleet_list: {
-    description: "点卯：列名册上全部 Bot——编号、名字、职司（role）、写档（writePolicy）、此刻状态（在忙 / 待你定夺 / 持写锁）。",
+    description: "点卯：列名册——编号、名字、职司（role）、写档（writePolicy）、此刻状态（在忙 / 待你定夺 / 持写锁）；房长还见各房的圈。主簿见全册，房长只见自己与圈内的。",
     parameters: { type: "object", properties: {} }
   },
 
@@ -477,11 +477,11 @@
 
   fleet_send: {
     description:
-      "寄信：把一句话寄给名册上的一只 Bot（磁盘信箱，投递即返）。主簿可寄任何名册位；其余名册位只能寄给主簿（chief）或房长（lead）——回差照来信信封上的寄件与差事编号写。taskId 记差事归属：同一件差的来回挂同一个号，会叫醒对方的信同号至多三回、到限转人工不再递；无关的新差另起新号。不挂 kind 的信会把对方叫醒接着干；kind 为 progress 的是进展回报——只登记留影、不叫醒收信方，也不占那三回的额度，中途报进展用它。",
+      "寄信：把一句话寄给名册上的一只 Bot（磁盘信箱，投递即返）。主簿可寄任何名册位；房长可寄自己圈内的名册位或向上寄主簿；worker/helper 只能向上寄主簿（chief）或房长（lead）——回差照来信信封上的寄件与差事编号写。taskId 记差事归属：同一件差的来回挂同一个号，会叫醒对方的信同号至多三回、到限转人工不再递；无关的新差另起新号。不挂 kind 的信会把对方叫醒接着干；kind 为 progress 的是进展回报——只登记留影、不叫醒收信方，也不占那三回的额度，中途报进展用它。",
     parameters: {
       type: "object",
       properties: {
-        bot: { type: "string", description: "名册编号或名字；非主簿只能寄主簿或房长" },
+        bot: { type: "string", description: "名册编号或名字；房长只能寄圈内或主簿，worker/helper 只能寄主簿或房长" },
         message: { type: "string", description: "要传的话" },
         taskId: { type: "string", description: "差事编号（必填）：同一批事挂同一个，重派到第三回即转人工；无关的新差另起新号" },
         kind: { type: "string", description: "progress 是进展回报：只登记不叫醒收信方、不占重派额度；办完事的终报、要对方接手办的不带——会把对方叫醒" },
@@ -504,7 +504,7 @@
   },
 
   fleet_adopt: {
-    description: "接管：把一只 Bot 或一段普通会话（报会话编号或标题）收归主簿名下——此后来信只登记不开工，直到 fleet_release 放还。",
+    description: "接管：把一只 Bot 或一段普通会话（报会话编号或标题）收归名下——此后来信只登记不开工，直到 fleet_release 放还。房长只能接管圈内名册位，接管普通会话只认主簿。",
     parameters: { type: "object", properties: { bot: { type: "string", description: "名册编号或名字" } }, required: ["bot"] }
   },
 
@@ -514,17 +514,36 @@
   },
 
   spawn_bot: {
-    description: "立册：名册上立一只新 Bot，并给它一段会话；此后即可 fleet_send 传令。",
+    description:
+      "立册：名册上立一只新 Bot，并给它一段会话；此后即可 fleet_send 传令。扁平两级：主簿可立 worker/helper/lead；房长手里只能出 worker，且新册自动记进它圈内。主簿（chief）立不出来——由用户在点卯面板亲手立。",
     parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "名册编号；空着自动生成" },
         name: { type: "string", description: "名字" },
+        role: { type: "string", description: "worker（默认）/ helper / lead；房长立册强压 worker" },
         instructions: { type: "string", description: "给它的差事规程" },
         workRoot: { type: "string", description: "它自己的目录（写域）" },
         writePolicy: { type: "string", description: "serialized（默认，串行写）/ readonly / worktree" },
+        groups: { type: "string", description: "组牌，逗号分——房长按组划圈时认它" },
+        scopeBotIds: { type: "string", description: "立 lead 时划定它的圈：点名的名册编号，逗号分" },
+        scopeGroups: { type: "string", description: "立 lead 时划定它的圈：组牌，逗号分" },
         profileId: { type: "string", description: "用哪个模型档；空着用当前默认" }
       }
+    }
+  },
+
+  fleet_scope: {
+    description:
+      "划转：划定一只房长的圈（scope）——它能差遣哪些名册位。整圈替换，原来的一并不留。授权只能主簿动手：房长碰不到这把刀。",
+    parameters: {
+      type: "object",
+      properties: {
+        bot: { type: "string", description: "名册编号或名字" },
+        botIds: { type: "string", description: "点名的名册编号，逗号分；空着不点名" },
+        groups: { type: "string", description: "组牌，逗号分；挂这些组牌的名册位都入圈" }
+      },
+      required: ["bot"]
     }
   }
 };

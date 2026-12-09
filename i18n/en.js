@@ -445,6 +445,27 @@ var YAN_EN = {
   名册护栏拦下: "Blocked by roster guard",
   缺差事编号: "Missing task ID",
   非名册位: "Not on roster",
+  越圈: "Out of ring",
+  越权: "Beyond authority",
+  立不了主簿: "Cannot appoint chief",
+  "role 不识别": "Unknown role",
+  越级立册: "Enrollment beyond authority",
+  已划转: "Ring reassigned",
+  划转: "Reassign ring",
+  "「{0}」不在你的圈内——房长只能差遣 scope 内的名册位，要扩圈请主簿 fleet_scope 划转":
+    '"{0}" is not in your ring — a lead may only direct bots in scope; ask the chief to reassign with fleet_scope',
+  "接管普通会话只认主簿——房长只能接管圈内名册位挂着的会话":
+    "Adopting a plain conversation is chief-only — a lead may only adopt conversations of bots in its ring",
+  "放还普通会话只认主簿——房长只能放还圈内名册位挂着的会话":
+    "Releasing a plain conversation is chief-only — a lead may only release conversations of bots in its ring",
+  "名册里的 {0}（lead）只能向主簿（chief）或自己圈内的名册位寄信——「{1}」不在圈内":
+    '{0} (lead) may only mail the chief or bots in its own ring — "{1}" is out of ring',
+  "spawn_bot 立不了主簿——主簿由用户在点卯面板亲手立":
+    "spawn_bot cannot appoint a chief — the chief is appointed by the user in the fleet panel",
+  "role 只认 worker / helper / lead——「{0}」不识别": 'role must be worker / helper / lead — "{0}" is unknown',
+  "房长立不了 {0}——扁平两级，房长手里只能出 worker": "A lead cannot enroll {0} — flat two tiers: only workers from a lead's hand",
+  "已立册 {0}（会话 {1}）：{2} / 写 {3} / 浏览器 none{4}{5}": "Enrolled {0} (conversation {1}): {2} / write {3} / browser none{4}{5}",
+  "已把 {0} 的圈划定为：{1}{2}（整圈替换，原来的一并不留）": "Ring of {0} reassigned to: {1}{2} (full replacement; the old ring is gone)",
   越级寄信: "Hierarchy violation",
 
   // ---- 附件 ----

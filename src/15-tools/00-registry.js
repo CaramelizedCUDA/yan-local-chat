@@ -40,6 +40,7 @@ const TOOL_RESULT_CHARS = 60000;
  * @property {false | ((ctx: OfferContext) => boolean)} [offer] 此处给不给；不写即处处都给，false 是只登记画法、从不交给模型的步骤（补言）
  * @property {boolean} [mainOnly] 只给主模型，帮手拿不到
  * @property {boolean} [chiefOnly] 只给名册里的主簿（role === "chief"），其余名册位与普通对谈都拿不到
+ * @property {boolean} [managerOnly] 只给名册里管事的位（chief/lead）；房长拿着也只能差遣圈内的，圈内在工具里再验
  * @property {boolean} [botOnly] 只给名册位（不论职司）：普通对谈拿不到；职司间的细限由工具自己按参数核（如 fleet_send 非主簿只能寄主簿/房长）
  * @property {boolean} [usesBrowser] 会动浏览器：browserPolicy 为 none 的名册位拿不到（目前无此类工具，护栏先立）
  * @property {boolean} [lookup] 旁注（只查不改）也给
@@ -126,6 +127,7 @@ function toolDefinitions(conversation, { sub = false, lookup = false, profile = 
       // 名册写护栏：主簿专属只给主簿，名册位专属只给名册位；只读档不给写文件的工具；browserPolicy 为 none 不给浏览器工具。
       // run_command 除外：写不写看参数，只读档照给（执行层按 isReadOnlyCommand 逐条拦，见 04-bots.js）
       (tool.chiefOnly && ctx.bot?.role !== "chief") ||
+      (tool.managerOnly && ctx.bot?.role !== "chief" && ctx.bot?.role !== "lead") ||
       (tool.botOnly && !ctx.bot) ||
       (ctx.bot?.browserPolicy === "none" && tool.usesBrowser) ||
       (String(ctx.bot?.writePolicy) === "readonly" && tool.writes && tool.name !== "run_command") ||

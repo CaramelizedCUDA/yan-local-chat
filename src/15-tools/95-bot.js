@@ -1,4 +1,6 @@
-// 言 · 点卯 · 主簿的差遣工具：fleet_* 只给名册里 role === "chief" 的位（00-registry.js 的 offer 与 runTool 双闸），
+// 言 · 点卯 · 主簿与房长的差遣工具：fleet_* 给名册里管事的位（chief/lead，00-registry.js 的 managerOnly 双闸），
+// fleet_scope 扩圈是授权本身，只认主簿（chiefOnly）。房长的圈是扁平两级：scope.botIds 点名、scope.groups 挂组牌，
+// 房长立不了房长（spawn_bot 在房长手里强压 worker），也碰不到圈外——圈在每只工具里再验，不靠模型自觉。
 // 普通对谈、其它名册位与帮手都拿不到。名册真本在桥接（server/bots.js），页面按 04-bots.js 的镜像认人；
 // 会话统一走 SessionDriver 四动词（94-driver.js）：native 走磁盘信箱与叫停。
 // taskId + maxReassigns 防环：同一件差反复重派，记在主簿会话的 taskReassigns 账上，到第三回即转人工，不再递——
@@ -32,19 +34,47 @@ function adoptTarget(args) {
   return { bot: null, c: store.conversations.find(item => item.id === key || item.title === key) || null, key };
 }
 
+/** 逗号分的名单（中英文逗号都认） @param {any} v */
+function parseList(v) {
+  return String(v || "")
+    .split(/[,，]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+/** 这只在不在 caller 的圈里：主簿的圈是整份名册；房长的圈是 scope.botIds 点名的、或组牌（groups）与 scope.groups 有交的 @param {object} caller @param {object} bot */
+function fleetInScope(caller, bot) {
+  if (!caller || !bot) return false;
+  if (caller.role === "chief") return true;
+  if (caller.role !== "lead") return false;
+  const scope = caller.scope || {};
+  return (scope.botIds || []).includes(bot.id) || (bot.groups || []).some(group => (scope.groups || []).includes(group));
+}
+/** 越圈的一律回绝：房长差遣圈外，跟它说不通——扩圈得请主簿 fleet_scope 划转 @param {object} caller @param {object} bot */
+function fleetScopeBlock(caller, bot) {
+  if (fleetInScope(caller, bot)) return null;
+  return {
+    ok: false,
+    content: t`「${bot.id}」不在你的圈内——房长只能差遣 scope 内的名册位，要扩圈请主簿 fleet_scope 划转`,
+    display: "越圈"
+  };
+}
+
 defineTool({
   name: "fleet_list",
   group: "delegate",
   label: t("点卯"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
-  run: () => {
-    const rows = allBots().map(bot => {
+  run: (step, args, ctx) => {
+    const caller = botOf(ctx.conversation),
+      seen = caller?.role === "chief" ? allBots() : allBots().filter(bot => bot.id === caller?.id || fleetInScope(caller, bot)),
+      rows = seen.map(bot => {
       const st = sessionDriver(bot).status(bot.activeConversationId),
         flags = [st.waitingApproval ? t("待你定夺") : "", st.holdingWriteLock ? t("持写锁") : "", st.state]
           .filter(Boolean)
           .join(" / ");
-      return `${bot.id}｜${bot.name}｜${bot.role}｜写 ${bot.writePolicy}｜${flags}`;
+      const ring = bot.role === "lead" ? `｜圈 ${(bot.scope?.botIds || []).length} 名 / ${(bot.scope?.groups || []).length} 组` : "";
+      return `${bot.id}｜${bot.name}｜${bot.role}｜写 ${bot.writePolicy}｜${flags}${ring}`;
     });
     return {
       ok: true,
@@ -57,11 +87,13 @@ defineTool({
   name: "fleet_read",
   group: "delegate",
   label: t("翻阅"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
-  run: async (step, args) => {
+  run: async (step, args, ctx) => {
     const bot = fleetBot(args);
     if (!bot) return fleetGone(args.bot);
+    const outOfRing = fleetScopeBlock(botOf(ctx.conversation), bot);
+    if (outOfRing) return outOfRing;
     const { id } = fleetConversation(bot);
     if (!id) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话`, display: "无会话" };
     const trace = await sessionDriver(bot).readTrace(id, {
@@ -81,16 +113,23 @@ defineTool({
   run: async (step, args, ctx) => {
     const bot = fleetBot(args);
     if (!bot) return fleetGone(args.bot);
-    // 编制是枢纽不是 mesh：主簿可寄任何名册位，其余名册位只能向上寄给主簿或房长——
-    // 平级相交、向下寄信都会踢成来回的皮球；回信照来信信封上的寄件与差事编号写便是
+    // 编制是枢纽不是 mesh：主簿可寄任何名册位；房长寄自己圈内的或向上寄主簿；worker/helper 向上寄主簿或房长——
+    // 平级相交、越圈向下都会踢成来回的皮球；回信照来信信封上的寄件与差事编号写便是
     const caller = botOf(ctx.conversation);
     if (!caller) return { ok: false, content: t`这段对话不在名册上，寄不了信`, display: "非名册位" };
-    if (caller.role !== "chief" && bot.role !== "chief" && bot.role !== "lead")
-      return {
-        ok: false,
-        content: t`名册里的 ${caller.id}（${caller.role}）只能向主簿（chief）或房长（lead）寄信——「${bot.id}」是 ${bot.role}。回差照来信信封上的寄件写`,
-        display: "越级寄信"
-      };
+    if (caller.role !== "chief") {
+      const upward = bot.role === "chief" || ((caller.role === "worker" || caller.role === "helper") && bot.role === "lead"),
+        dispatch = caller.role === "lead" && fleetInScope(caller, bot);
+      if (!upward && !dispatch)
+        return {
+          ok: false,
+          content:
+            caller.role === "lead"
+              ? t`名册里的 ${caller.id}（lead）只能向主簿（chief）或自己圈内的名册位寄信——「${bot.id}」不在圈内`
+              : t`名册里的 ${caller.id}（${caller.role}）只能向主簿（chief）或房长（lead）寄信——「${bot.id}」是 ${bot.role}。回差照来信信封上的寄件写`,
+          display: "越级寄信"
+        };
+    }
     const { id } = fleetConversation(bot);
     if (!id) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话`, display: "无会话" };
     const message = String(args.message || "").trim();
@@ -141,12 +180,14 @@ defineTool({
   name: "fleet_stop",
   group: "delegate",
   label: t("叫停"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
   sideEffect: true,
-  run: async (step, args) => {
+  run: async (step, args, ctx) => {
     const bot = fleetBot(args);
     if (!bot) return fleetGone(args.bot);
+    const outOfRing = fleetScopeBlock(botOf(ctx.conversation), bot);
+    if (outOfRing) return outOfRing;
     const { id } = fleetConversation(bot);
     if (!id) return { ok: false, content: t`名册里的 ${bot.id} 还没挂会话`, display: "无会话" };
     const byUser = args.byUser === true;
@@ -163,7 +204,7 @@ defineTool({
   name: "fleet_adopt",
   group: "delegate",
   label: t("接管"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
   sideEffect: true,
   run: (step, args, ctx) => {
@@ -174,7 +215,14 @@ defineTool({
         content: t`「${key}」既不是名册位，也认不出是哪段会话——fleet_list 点卯核对名字，或报会话编号`,
         display: "认不得"
       };
-    const caller = botOf(ctx.conversation)?.id || "",
+    // 接管普通会话是把圈外的资产收归名下，这手只有主簿有；房长只能接管圈内名册位挂着的会话
+    const callerBot = botOf(ctx.conversation);
+    if (callerBot?.role !== "chief") {
+      if (!bot) return { ok: false, content: t`接管普通会话只认主簿——房长只能接管圈内名册位挂着的会话`, display: "越权" };
+      const outOfRing = fleetScopeBlock(callerBot, bot);
+      if (outOfRing) return outOfRing;
+    }
+    const caller = callerBot?.id || "",
       name = bot ? bot.name || bot.id : c.title || c.id;
     c.adoptedBy = caller;
     markDirty(c.id);
@@ -191,10 +239,10 @@ defineTool({
   name: "fleet_release",
   group: "delegate",
   label: t("放还"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
   sideEffect: true,
-  run: (step, args) => {
+  run: (step, args, ctx) => {
     const { bot, c, key } = adoptTarget(args);
     if (!c)
       return {
@@ -202,6 +250,12 @@ defineTool({
         content: t`「${key}」既不是名册位，也认不出是哪段会话——fleet_list 点卯核对名字，或报会话编号`,
         display: "认不得"
       };
+    const callerBot = botOf(ctx.conversation);
+    if (callerBot?.role !== "chief") {
+      if (!bot) return { ok: false, content: t`放还普通会话只认主簿——房长只能放还圈内名册位挂着的会话`, display: "越权" };
+      const outOfRing = fleetScopeBlock(callerBot, bot);
+      if (outOfRing) return outOfRing;
+    }
     const had = c.adoptedBy,
       name = bot ? bot.name || bot.id : c.title || c.id;
     delete c.adoptedBy;
@@ -219,12 +273,28 @@ defineTool({
   name: "spawn_bot",
   group: "delegate",
   label: t("立册"),
-  chiefOnly: true,
+  managerOnly: true,
   mainOnly: true,
   sideEffect: true,
   run: async (step, args, ctx) => {
     const id = String(args.id || "").trim() || `bot-${uid().slice(0, 8)}`;
     if (allBots().some(bot => bot.id === id)) return { ok: false, content: t`名册里已有「${id}」`, display: "重号" };
+    // 扁平两级：主簿可立 worker/helper/lead；房长立册强压 worker，且新册自动记进自己圈里（不然立完就管不着）。
+    // 主簿（chief）永远立不出来——头一只由用户在点卯面板亲手立，其后也没有「立主簿」这条工具路
+    const caller = botOf(ctx.conversation),
+      wantRole = String(args.role || "worker").trim();
+    if (wantRole === "chief") return { ok: false, content: t`spawn_bot 立不了主簿——主簿由用户在点卯面板亲手立`, display: "立不了主簿" };
+    if (!["worker", "helper", "lead"].includes(wantRole))
+      return { ok: false, content: t`role 只认 worker / helper / lead——「${wantRole}」不识别`, display: "role 不识别" };
+    if (caller?.role === "lead" && wantRole !== "worker")
+      return { ok: false, content: t`房长立不了 ${wantRole}——扁平两级，房长手里只能出 worker`, display: "越级立册" };
+    const role = wantRole,
+      groups = parseList(args.groups),
+      // 立房长才带圈：scopeBotIds/scopeGroups 由主簿在立册时划定，事后划转走 fleet_scope
+      scope =
+        role === "lead" && caller?.role === "chief"
+          ? { groups: parseList(args.scopeGroups), botIds: parseList(args.scopeBotIds) }
+          : { groups: [], botIds: [] };
     // 给它一段会话：名册位与会话同落，spawn 完即可 fleet_send 传令
     const profile = profiles().find(item => item.id === String(args.profileId || "")) || profiles()[0],
       c = {
@@ -248,22 +318,54 @@ defineTool({
     const entry = {
       id,
       name: String(args.name || id),
-      role: "worker",
       driver: "native",
       instructions: String(args.instructions || ""),
       profileId: c.profileId,
       activeConversationId: c.id,
       memoryRef: `bots/${id}/memory.md`,
-      scope: { groups: [], botIds: [] },
       identity: { gitName: "", gitEmail: "" },
       writePolicy: String(args.writePolicy || "serialized"),
       browserPolicy: "none",
       workRoot: c.workdir,
       capabilities: [],
-      status: "active"
+      status: "active",
+      role,
+      groups,
+      scope
     };
-    await saveBots([...allBots(), entry], ctx.signal);
+    // 房长立的册入房长的圈：连同 caller 自己那一项一起写回（saveBots 整份校验落盘）
+    const roster = allBots().map(bot =>
+      caller?.role === "lead" && bot.id === caller.id
+        ? { ...bot, scope: { groups: bot.scope?.groups || [], botIds: [...new Set([...(bot.scope?.botIds || []), id])] } }
+        : bot
+    );
+    await saveBots([...roster, entry], ctx.signal);
     step.title = entry.name;
-    return { ok: true, content: t`已立册 ${id}（会话 ${c.id}）：worker / 写 ${entry.writePolicy} / 浏览器 none`, display: "已立册" };
+    return {
+      ok: true,
+      content: t`已立册 ${id}（会话 ${c.id}）：${role} / 写 ${entry.writePolicy} / 浏览器 none${groups.length ? ` / 组牌 ${groups.join("、")}` : ""}${role === "lead" ? ` / 圈 ${scope.botIds.length} 名 ${scope.groups.length} 组` : ""}`,
+      display: "已立册"
+    };
+  }
+});
+defineTool({
+  name: "fleet_scope",
+  group: "delegate",
+  label: t("划转"),
+  chiefOnly: true,
+  mainOnly: true,
+  sideEffect: true,
+  run: async (step, args, ctx) => {
+    // 扩圈是授权本身：只认主簿。房长碰不到这把刀——能给自己扩圈，扁平两级就破了
+    const bot = fleetBot(args);
+    if (!bot) return fleetGone(args.bot);
+    const scope = { botIds: parseList(args.botIds), groups: parseList(args.groups) };
+    await saveBots(allBots().map(item => (item.id === bot.id ? { ...item, scope } : item)), ctx.signal);
+    step.title = bot.name || bot.id;
+    return {
+      ok: true,
+      content: t`已把 ${bot.id} 的圈划定为：${scope.botIds.length ? `名册 ${scope.botIds.join("、")}` : "无点名"}${scope.groups.length ? `，组牌 ${scope.groups.join("、")}` : ""}（整圈替换，原来的一并不留）`,
+      display: "已划转"
+    };
   }
 });

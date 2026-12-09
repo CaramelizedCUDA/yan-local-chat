@@ -32,6 +32,7 @@ function botToolBlock(tool, args, conversation) {
   // 名册位专属：普通对谈不在名册，offer 闸之外这里再拦一道（镜像空窗、跨页陈旧都绕不过）
   if (!bot) return tool?.botOnly ? t`${tool.name} 只有名册上的 Bot 能用——这段对话不在名册上` : null;
   if (tool.chiefOnly && bot.role !== "chief") return t`名册里的 ${bot.id} 不是主簿（chief），用不了 ${tool.name}`;
+  if (tool.managerOnly && bot.role !== "chief" && bot.role !== "lead") return t`名册里的 ${bot.id} 不是管事的位（chief/lead），用不了 ${tool.name}`;
   if (bot.browserPolicy === "none" && tool.usesBrowser) return t`名册里的 ${bot.id} 的 browserPolicy 是 none，不许动浏览器`;
   // run_command 的 writes 恒真（能不能写看参数）：只读档只拦非只读的那类指令，只读的照样放行
   const writes = tool.name === "run_command" ? !isReadOnlyCommand(args.command) : tool.writes;

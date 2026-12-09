@@ -53,6 +53,7 @@ test("名册：空目录读出空册；写回补齐定稿字段，再读回来�
         browserPolicy: "none",
         workRoot: "",
         capabilities: [],
+        groups: [],
         status: "active"
       }
     ]);

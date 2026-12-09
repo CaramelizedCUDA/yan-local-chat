@@ -896,3 +896,108 @@ test("点卯行：待定夺的亮徽标带挂起时长；持写锁/在跑的给�
   assert.equal(idle.includes("data-fleet-stop"), false);
   assert.match(idle, /fleet-state-text">闲着/);
 });
+
+test("房长两级·工具面：房长拿管理件拿不到划转；划转只认主簿；worker 照旧一件管理件不拿", () => {
+  const leadConv = convOf({ id: "c-lead" }),
+    rigLead = rig(leadConv, [{ id: "lead-1", role: "lead", activeConversationId: "c-lead" }]),
+    names = rigLead.toolDefinitions(leadConv).map(def => def.function.name);
+  for (const managed of ["fleet_list", "fleet_read", "fleet_send", "fleet_stop", "fleet_adopt", "fleet_release", "spawn_bot"])
+    assert.equal(names.includes(managed), true, `房长要拿 ${managed}`);
+  assert.equal(names.includes("fleet_scope"), false, "扩圈是授权，房长拿不到");
+  const chiefConv = convOf({ id: "c-chief" }),
+    rigChief = rig(chiefConv, [{ id: "chief-1", role: "chief", activeConversationId: "c-chief" }]),
+    chiefNames = rigChief.toolDefinitions(chiefConv).map(def => def.function.name);
+  assert.equal(chiefNames.includes("fleet_scope"), true, "主簿拿得到划转");
+  const workerConv = convOf({ id: "c-w" }),
+    rigWorker = rig(workerConv, [{ id: "w-1", role: "worker", activeConversationId: "c-w" }]),
+    workerNames = rigWorker.toolDefinitions(workerConv).map(def => def.function.name);
+  for (const managed of ["fleet_list", "fleet_read", "fleet_stop", "fleet_adopt", "fleet_release", "spawn_bot", "fleet_scope"])
+    assert.equal(workerNames.includes(managed), false, `worker 拿不到 ${managed}`);
+  // 兜底闸：房长照名字硬调 fleet_scope 也拦
+  assert.match(String(rigLead.botToolBlock(rigLead.TOOLS.get("fleet_scope"), {}, leadConv) || ""), /不是主簿/);
+});
+
+test("房长两级·圈内差遣：点名的与组牌挂上的都寄得，圈外越圈拒；向上寄主簿照放", async () => {
+  const leadConv = convOf({ id: "c-lead" }),
+    f = rig(leadConv, [
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: ["w-1"], groups: ["文案"] } },
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "w-1", role: "worker", activeConversationId: "c-w1" },
+      { id: "w-2", role: "worker", activeConversationId: "c-w2", groups: ["文案"] },
+      { id: "w-3", role: "worker", activeConversationId: "c-w3" },
+      { id: "lead-2", role: "lead", activeConversationId: "c-l2" }
+    ]),
+    ctx = { conversation: leadConv, signal: new AbortController().signal },
+    send = f.TOOLS.get("fleet_send");
+  assert.equal((await send.run({}, { bot: "w-1", message: "去办", taskId: "差-1" }, ctx)).ok, true, "点名的入圈");
+  assert.equal((await send.run({}, { bot: "w-2", message: "去办", taskId: "差-1" }, ctx)).ok, true, "组牌挂上的也入圈");
+  const out = await send.run({}, { bot: "w-3", message: "去办", taskId: "差-2" }, ctx);
+  assert.equal(out.ok, false, "圈外拒发");
+  assert.match(out.content, /不在圈内/);
+  const peer = await send.run({}, { bot: "lead-2", message: "联手", taskId: "差-3" }, ctx);
+  assert.equal(peer.ok, false, "房长寄房长不通——平级相交会踢皮球");
+  assert.equal((await send.run({}, { bot: "chief-1", message: "成了", taskId: "差-4" }, ctx)).ok, true, "向上寄主簿照放");
+  // 翻阅与叫停同尺：圈外越圈
+  assert.equal((await f.TOOLS.get("fleet_read").run({}, { bot: "w-3", tail: 1 }, ctx)).display, "越圈");
+  assert.equal((await f.TOOLS.get("fleet_stop").run({}, { bot: "w-3" }, ctx)).display, "越圈");
+  // 圈内照旧放得行（stop 走真驱动，会话不在册也无妨——这里只验不被越圈拦下）
+  assert.notEqual((await f.TOOLS.get("fleet_read").run({}, { bot: "w-1", tail: 1 }, ctx)).display, "越圈");
+});
+
+test("房长两级·接管：房长接管普通会话越权拒——收归圈外资产只认主簿", () => {
+  const leadConv = convOf({ id: "c-lead" }),
+    f = rig(leadConv, [{ id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: [], groups: [] } }]),
+    adopt = f.TOOLS.get("fleet_adopt"),
+    out = adopt.run({}, { bot: "c-lead" }, { conversation: leadConv, signal: new AbortController().signal });
+  assert.equal(out.ok, false);
+  assert.equal(out.display, "越权");
+  assert.match(out.content, /只认主簿/);
+});
+
+test("房长两级·立册：主簿立房长带圈；chief 立不出；房长立不出房长，立 worker 自动入圈", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    f = rig(chiefConv, [
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "w-x", role: "worker", activeConversationId: "c-wx" }
+    ]),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal },
+    spawn = f.TOOLS.get("spawn_bot"),
+    out = await spawn.run({}, { id: "lead-1", name: "房长甲", role: "lead", scopeBotIds: "w-x", scopeGroups: "文案" }, ctx);
+  assert.equal(out.ok, true, `主簿立房长：${out.content}`);
+  const saved = f.calls.posts.find(item => item.path.endsWith("/api/bots/save")),
+    entry = saved.body.bots.find(bot => bot.id === "lead-1");
+  assert.equal(entry.role, "lead");
+  assert.deepEqual(entry.scope, { groups: ["文案"], botIds: ["w-x"] });
+  const noChief = await spawn.run({}, { id: "c-2", role: "chief" }, ctx);
+  assert.equal(noChief.ok, false, "主簿立不出主簿");
+  assert.match(noChief.content, /点卯面板/);
+  // 房长手里：lead 立不出，worker 立得且自动入圈
+  const leadConv = convOf({ id: "c-lead" }),
+    f2 = rig(leadConv, [{ id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: [], groups: [] } }]),
+    ctx2 = { conversation: leadConv, signal: new AbortController().signal },
+    spawn2 = f2.TOOLS.get("spawn_bot"),
+    noLead = await spawn2.run({}, { id: "l-2", role: "lead" }, ctx2);
+  assert.equal(noLead.ok, false, "房长立不出房长");
+  assert.match(noLead.content, /扁平两级/);
+  const won = await spawn2.run({}, { id: "w-9", name: "小九" }, ctx2);
+  assert.equal(won.ok, true, `房长立 worker：${won.content}`);
+  const saved2 = f2.calls.posts.find(item => item.path.endsWith("/api/bots/save")),
+    leadEntry = saved2.body.bots.find(bot => bot.id === "lead-1"),
+    wEntry = saved2.body.bots.find(bot => bot.id === "w-9");
+  assert.equal(wEntry.role, "worker");
+  assert.equal(leadEntry.scope.botIds.includes("w-9"), true, "新册自动记进房长的圈，不然立完管不着");
+});
+
+test("房长两级·划转：fleet_scope 整圈替换——点名与组牌照写，原来的一并不留", async () => {
+  const chiefConv = convOf({ id: "c-chief" }),
+    f = rig(chiefConv, [
+      { id: "chief-1", role: "chief", activeConversationId: "c-chief" },
+      { id: "lead-1", role: "lead", activeConversationId: "c-lead", scope: { botIds: ["w-1"], groups: [] } }
+    ]),
+    out = await f.TOOLS.get("fleet_scope").run({}, { bot: "lead-1", botIds: "w-2, w-3", groups: "文案" }, { conversation: chiefConv, signal: new AbortController().signal });
+  assert.equal(out.ok, true);
+  const saved = f.calls.posts.find(item => item.path.endsWith("/api/bots/save")),
+    entry = saved.body.bots.find(bot => bot.id === "lead-1");
+  assert.deepEqual(entry.scope.botIds, ["w-2", "w-3"]);
+  assert.deepEqual(entry.scope.groups, ["文案"]);
+});
