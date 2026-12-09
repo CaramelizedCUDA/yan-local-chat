@@ -343,10 +343,19 @@ defineTool({
         : bot
     );
     await saveBots([...roster, entry], ctx.signal);
+    // 立册就把工作目录备好：指定的 workRoot（或往后 Rotation 沿用的）不会在首次工具时自动出现——
+    // 书吏的第一件工具常常是 fleet_send 投邮，不经文件工具的 prepare 路；目录不在，守把每件读写都拦死
+    let prepareWarning = "";
+    if (c.workdir) {
+      const prepared = await bridge("/api/work/prepare", { workdir: c.workdir }, ctx.signal).catch(error => ({ error }));
+      if (prepared?.error) prepareWarning = t`
+
+注意：工作目录没备起来（${String(prepared.error.message || prepared.error)}），它读写文件前需要先有人把目录建出。`;
+    }
     step.title = entry.name;
     return {
       ok: true,
-      content: t`已立册 ${id}（会话 ${c.id}）：${role} / 写 ${entry.writePolicy} / 浏览器 none${groups.length ? ` / 组牌 ${groups.join("、")}` : ""}${role === "lead" ? ` / 圈 ${scope.botIds.length} 名 ${scope.groups.length} 组` : ""}`,
+      content: t`已立册 ${id}（会话 ${c.id}）：${role} / 写 ${entry.writePolicy} / 浏览器 none${groups.length ? ` / 组牌 ${groups.join("、")}` : ""}${role === "lead" ? ` / 圈 ${scope.botIds.length} 名 ${scope.groups.length} 组` : ""}${prepareWarning}`,
       display: "已立册"
     };
   }

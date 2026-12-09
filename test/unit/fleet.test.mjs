@@ -457,6 +457,7 @@ function rig(conversation, bots = [], extraConvs = []) {
             return { updatedAt: 2 };
           }
           if (path.endsWith("/api/bots/load")) return { bots: calls.roster || [], updatedAt: 2 };
+          if (path.endsWith("/api/work/prepare")) return { workdir: body.workdir, created: true };
           if (path.endsWith("/api/bots/memory")) return { content: "", updatedAt: 0 };
           if (path.endsWith("/api/chats/load")) {
             if (calls.loadGate) await calls.loadGate;
@@ -1324,4 +1325,28 @@ test("换段先落新段再发名册：名册指针不到达早于会话落盘�
   assert.equal(out.ok, true, `换段要成：${out.content}`);
   const freshId = f.calls.posts.find(p => p.path.endsWith("/api/bots/save")).body.bots.find(b => b.id === "w-1").activeConversationId;
   assert.ok((f.calls.flushes || []).includes(freshId), "新段要先经强制落盘队列，名册才发出去");
+});
+
+test("spawn_bot 立册即备工作目录：workRoot 非空时照真调 prepare，书吏首件工具不必是文件工具", async () => {
+  const chiefConv = convOf({ id: "c-chief-prep" }),
+    f = rig(chiefConv, [{ id: "chief-1", role: "chief", activeConversationId: "c-chief-prep" }]),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("spawn_bot").run(
+    { title: "" },
+    { name: "青笺", instructions: "办差", workRoot: "D:/x/scratch/c-chief/qingjian" },
+    ctx
+  );
+  assert.equal(out.ok, true, `立册要成：${out.content}`);
+  const prep = f.calls.posts.find(p => p.path.endsWith("/api/work/prepare"));
+  assert.ok(prep, "立册要调 prepare 备目录");
+  assert.equal(prep.body.workdir, "D:/x/scratch/c-chief/qingjian", "备的就是 workRoot 指的那层");
+});
+
+test("spawn_bot 未指 workRoot 不备目录：空 workdir 走普通会话的懒备路", async () => {
+  const chiefConv = convOf({ id: "c-chief-noprep" }),
+    f = rig(chiefConv, [{ id: "chief-1", role: "chief", activeConversationId: "c-chief-noprep" }]),
+    ctx = { conversation: chiefConv, signal: new AbortController().signal };
+  const out = await f.TOOLS.get("spawn_bot").run({ title: "" }, { name: "无根", instructions: "办差" }, ctx);
+  assert.equal(out.ok, true, `立册要成：${out.content}`);
+  assert.ok(!f.calls.posts.some(p => p.path.endsWith("/api/work/prepare")), "空 workdir 不空备");
 });
