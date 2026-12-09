@@ -23,7 +23,7 @@ const SessionDrivers = {
     driver: "native",
     // 寄一封指令：走桥接的磁盘信箱（server/mail.js），投递即返回；目标所在页认领、写成用户消息、落盘回执、顺带叫醒。
     // kind 为 "progress" 的是普通进展回报：只登记、不叫醒收信那页（规范 §5，免得下级汇报一句就惊动一次主簿）
-    async send(conversationId, payload, { from = "", taskId = "", correlationId = "", msgId = "", kind = "", reassignCount = 0 } = {}) {
+    async send(conversationId, payload, { from = "", taskId = "", correlationId = "", msgId = "", kind = "", reassignCount = 0, bot = "" } = {}) {
       return storeBridge("/api/mail/post", {
         to: String(conversationId),
         payload: String(payload ?? ""),
@@ -32,7 +32,9 @@ const SessionDrivers = {
         correlationId,
         msgId,
         kind,
-        reassignCount: Number(reassignCount) || 0
+        reassignCount: Number(reassignCount) || 0,
+        // 桥接投递这一刻照它现查名册定收件会话——本页镜像陈旧也不怕，信落不到归档的旧段
+        ...(bot ? { bot: String(bot) } : {})
       });
     },
     // 停一段会话：byUser 为真（用户亲手按停）才记 userHalted——记下叫停，信箱来信只登记、不再自动开工，直到用户再发话；

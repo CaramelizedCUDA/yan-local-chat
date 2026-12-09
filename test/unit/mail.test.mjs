@@ -180,3 +180,27 @@ test("信箱：重启桥接（同目录另起一份）未回执的信原样可�
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("投邮按 botId 现解析：寄件方镜像陈旧写旧段，桥接照名册当前指的段落信；名册没了落回原写向", async () => {
+  const home = tmpHome();
+  // 名册此刻指 c-new：寄件页还以为在 c-old（刚换段、镜像没刷过来）——桥接要改投 c-new
+  let active = "c-new";
+  const { post, close } = await serve(home, { waitMs: 200, resolveBot: () => active });
+  try {
+    const posted = await post("/api/mail/post", { to: "c-old", bot: "w-1", msgId: "m-r1", taskId: "差-r", from: "chief-1", payload: "新段接差" });
+    assert.equal(posted.body.posted, true);
+    const { letters } = (await post("/api/mail/wait", {})).body;
+    assert.equal(letters[0].to, "c-new", "投邮落点要照名册当前指的段，不是寄件方陈旧镜像里的旧段");
+    // 名册上没了（resolveBot 空）：落回寄件方写的去向
+    active = "";
+    await post("/api/mail/post", { to: "c-old", bot: "w-gone", msgId: "m-r2", taskId: "差-r", from: "chief-1", payload: "备份路" });
+    const second = (await post("/api/mail/wait", {})).body.letters.find(l => l.id === "m-r2");
+    assert.equal(second.to, "c-old", "名册没了落回寄件方写的去向");
+    // 不带 bot 的信照旧不动——普通投递行为不变
+    await post("/api/mail/post", { to: "conv-plain", msgId: "m-r3", taskId: "差-r", payload: "平常信" });
+    const third = (await post("/api/mail/wait", {})).body.letters.find(l => l.id === "m-r3");
+    assert.equal(third.to, "conv-plain");
+  } finally {
+    close();
+  }
+});

@@ -168,7 +168,8 @@ defineTool({
       taskId,
       correlationId: String(args.correlationId || ""),
       kind: String(args.kind || ""),
-      reassignCount
+      reassignCount,
+      bot: bot.id
     });
     step.title = `${bot.name || bot.id} · ${message.split("\n").find(Boolean)?.slice(0, 60) || ""}`;
     return {

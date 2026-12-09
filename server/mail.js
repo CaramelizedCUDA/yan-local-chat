@@ -14,8 +14,8 @@ const WAIT_MS = 30000, // 页面长等的上限：空手回就再等，顺带重
   MAX_CLAIMS = 8, // 一封至多被领几回：总在落盘前断的就是死信
   ACK_KEEP = 500; // 回执簿留最近这么多号判重
 
-/** @param {{ home: () => string, route?: typeof jsonRoute, waitMs?: number, claimMinMs?: number }} options */
-module.exports = function createMail({ home, route = jsonRoute, waitMs = WAIT_MS, claimMinMs = 1000 }) {
+/** @param {{ home: () => string, route?: typeof jsonRoute, waitMs?: number, claimMinMs?: number, resolveBot?: (botId: string) => string }} options */
+module.exports = function createMail({ home, route = jsonRoute, waitMs = WAIT_MS, claimMinMs = 1000, resolveBot = () => "" }) {
   /** @type {Set<() => void>} 正等着的页面 */
   const waiters = new Set();
   const validId = id => /^[\w-]{1,64}$/.test(id),
@@ -60,7 +60,10 @@ module.exports = function createMail({ home, route = jsonRoute, waitMs = WAIT_MS
   };
 
   const handlePost = route(body => {
-    const to = String(body.to || "");
+    // 投递这一刻现按名册解析收件会话：寄件的页面名册镜像可能陈旧（别页刚换段、刷新失败），
+    // 信不能因此落进归档的旧段。名册上没了（除名、名册损坏）落回寄件方写的去向——与候的约同尺
+    const bot = validId(body.bot) ? String(body.bot) : "";
+    const to = (bot && resolveBot(bot)) || String(body.to || "");
     if (!to) throw Error("缺少去向");
     const payload = String(body.payload ?? "");
     if (!payload.trim()) throw Error("缺少内容");
