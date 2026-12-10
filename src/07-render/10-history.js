@@ -314,14 +314,17 @@ function fleetSidebarParts(itemPart, sorted) {
     parts.push({ key: "fleet-empty", sig: "0", html: () => `<div class="history-empty">${t("名册是空的")}</div>` });
     return parts;
   }
-  // —— 名册行：一行一只角色 ——
-  for (const bot of bots) {
+  // —— 名册行：chief 占 featured 位置顶，其余角色行其下 ——
+  const chief = bots.find(bot => bot.role === "chief"),
+    ordered = chief ? [chief, ...bots.filter(bot => bot !== chief)] : bots;
+  for (const bot of ordered) {
     const sealChar = escapeHtml((bot.name || "").trim().slice(-1) || FLEET_ROLE_SEAL[bot.role] || "卯"),
       tag = FLEET_ROLE_TAG[bot.role] || "",
       brief = fleetBriefOf(bot),
       vitals = fleetVitalLine(bot),
-      on = selected && bot.id === selected.id;
-    const html = `<div class="fleet-bot-row${on ? " selected" : ""}" data-bot="${escapeHtml(bot.id)}" role="button" tabindex="0" title="${escapeHtml(bot.id)}"><span class="fleet-bot-seal" aria-hidden="true">${sealChar}</span><span class="fleet-bot-main"><span class="fleet-bot-namerow"><span class="fleet-bot-name">${escapeHtml(bot.name || bot.id)}</span>${tag ? `<span class="fleet-bot-role">${t(tag)}</span>` : ""}</span>${brief ? `<span class="fleet-bot-brief">${escapeHtml(brief)}</span>` : ""}<span class="fleet-bot-vitals">${escapeHtml(vitals)}</span></span></div>`;
+      on = selected && bot.id === selected.id,
+      featured = bot === chief;
+    const html = `<div class="fleet-bot-row${featured ? " featured" : ""}${on ? " selected" : ""}" data-bot="${escapeHtml(bot.id)}" role="button" tabindex="0" title="${escapeHtml(bot.id)}"><span class="fleet-bot-seal" aria-hidden="true">${sealChar}</span><span class="fleet-bot-main"><span class="fleet-bot-namerow"><span class="fleet-bot-name">${escapeHtml(bot.name || bot.id)}</span>${tag ? `<span class="fleet-bot-role">${t(tag)}</span>` : ""}</span>${brief ? `<span class="fleet-bot-brief">${escapeHtml(brief)}</span>` : ""}<span class="fleet-bot-vitals">${escapeHtml(vitals)}</span></span></div>`;
     parts.push({ key: `fleet-bot:${bot.id}`, sig: html, html: () => html, paint: el => { const fresh = elementFrom(html); el.className = fresh.className; if (el.innerHTML !== fresh.innerHTML) el.innerHTML = fresh.innerHTML; } });
   }
   if (!selected) return parts;

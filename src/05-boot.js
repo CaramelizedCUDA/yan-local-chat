@@ -171,6 +171,7 @@ function bindEvents() {
   bindApprovalEvents();
   bindHelperEvents();
   bindFleetEvents();
+  bindBotDeskEvents();
   bindBubbleEvents();
   bindClepsydraEvents();
   setupChips();

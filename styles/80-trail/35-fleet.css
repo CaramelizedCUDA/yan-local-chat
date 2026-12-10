@@ -218,6 +218,57 @@
   background: var(--paper-hover, rgba(255, 255, 255, 0.05));
   border-color: var(--line, rgba(255, 255, 255, 0.1));
 }
+/* chief 是名册的题签：侧栏 featured 位——仍是那一行角色，不是另立一块仪表；
+   大半号印、两行须知、一点朱晕，worker 一眼退到其下 */
+.fleet-bot-row.featured {
+  padding: 12px 11px 11px;
+  margin: 4px 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--seal, var(--accent)) 30%, transparent);
+  border-radius: var(--radius-l);
+  background:
+    radial-gradient(circle at 16% 0%, color-mix(in srgb, var(--seal, var(--accent)) 11%, transparent), transparent 58%),
+    color-mix(in srgb, var(--paper-3) 36%, transparent);
+}
+.fleet-bot-row.featured:hover {
+  background:
+    radial-gradient(circle at 16% 0%, color-mix(in srgb, var(--seal, var(--accent)) 13%, transparent), transparent 58%),
+    color-mix(in srgb, var(--paper-3) 46%, transparent);
+}
+.fleet-bot-row.featured.selected {
+  border-color: color-mix(in srgb, var(--seal, var(--accent)) 48%, transparent);
+  background:
+    radial-gradient(circle at 16% 0%, color-mix(in srgb, var(--seal, var(--accent)) 14%, transparent), transparent 58%),
+    color-mix(in srgb, var(--paper-3) 52%, transparent);
+}
+.fleet-bot-row.featured .fleet-bot-seal {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  font-size: 18px;
+  margin-top: 2px;
+  transform: rotate(-3deg);
+}
+.fleet-bot-row.featured .fleet-bot-main {
+  gap: 3px;
+}
+.fleet-bot-row.featured .fleet-bot-name {
+  font: 600 15px var(--title);
+  letter-spacing: 0.05em;
+}
+.fleet-bot-row.featured .fleet-bot-role {
+  font-size: var(--fs-mark);
+  padding: 1px 4px;
+}
+.fleet-bot-row.featured .fleet-bot-brief {
+  display: -webkit-box;
+  white-space: normal;
+  line-height: 1.45;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.fleet-bot-row.featured .fleet-bot-vitals {
+  line-height: 1.45;
+}
 .fleet-bot-seal {
   flex: none;
   width: 26px;
@@ -266,6 +317,7 @@
   font-size: 10.5px;
   color: var(--ink-faint, #7d7768);
   margin-top: 1px;
+  word-break: keep-all;
 }
 .fleet-side-label {
   font-size: 11px;
@@ -309,4 +361,242 @@
 }
 .fleet-crew-row.live .fleet-crew-status {
   color: var(--seal, #c1533d);
+}
+
+/* ---------- bot 会话头卡与信息台 ----------
+   头卡是这段会话归属的一枚题签：一行名分，点到为止；信息台沿用设置弹层的纸面与栅格，不另起视觉体系 */
+.bot-head {
+  margin: 2px 0 16px;
+}
+.bot-head-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  border-radius: var(--radius-l);
+  background: color-mix(in srgb, var(--ink) 3.5%, transparent);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.bot-head-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+}
+.bot-head-card .fleet-bot-seal {
+  width: 28px;
+  height: 28px;
+  font-size: 15px;
+}
+.bot-head-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.bot-head-namerow {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.bot-head-namerow strong {
+  font: 600 14px var(--title);
+  letter-spacing: 0.04em;
+}
+.bot-head-brief {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bot-head-side {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.bot-desk-panel {
+  width: min(920px, 100%);
+  height: min(680px, 100%);
+  display: block;
+}
+.bot-desk-body {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.bot-desk-loading {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: var(--ink-3);
+  font-size: var(--fs-small);
+}
+.bot-desk-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 25px 28px 14px;
+}
+.bot-desk-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding-right: 34px;
+}
+.bot-desk-head .fleet-bot-seal {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  font-size: 18px;
+  transform: rotate(-3deg);
+}
+.bot-desk-title {
+  flex: 1;
+  min-width: 0;
+}
+.bot-desk-title h2 {
+  margin: 0;
+  font: 500 21px var(--title);
+  letter-spacing: 0.04em;
+}
+.bot-desk-title div,
+.bot-desk-vitals,
+.bot-memory-meta {
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.bot-desk-vitals {
+  flex: none;
+  max-width: 250px;
+  text-align: right;
+}
+.bot-desk-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 235px;
+  gap: 24px;
+  margin-top: 20px;
+}
+.bot-desk-section {
+  margin-bottom: 20px;
+}
+.bot-desk-section h3 {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font: 600 var(--fs-mid) var(--title);
+  letter-spacing: 0.06em;
+}
+.bot-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 12px;
+}
+.bot-form-grid label {
+  display: block;
+  color: var(--ink-3);
+  font-size: var(--fs-mark);
+}
+.bot-form-grid .field,
+.bot-desk-section textarea {
+  width: 100%;
+  margin-top: 4px;
+}
+.bot-form-full {
+  grid-column: 1 / -1;
+}
+.bot-instructions {
+  min-height: 128px;
+  line-height: 1.65;
+}
+.bot-memory {
+  min-height: 142px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.6;
+}
+.bot-memory-meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bot-facts {
+  margin: 0;
+}
+.bot-facts div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+.bot-facts div:first-child {
+  border-top: 0;
+}
+.bot-facts dt {
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.bot-facts dd {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  text-align: right;
+}
+.bot-timer-row {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.bot-timer-row:first-child {
+  border-top: 0;
+}
+.bot-timer-note {
+  display: block;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bot-timer-row small,
+.bot-desk-empty {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+}
+.bot-desk-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+.bot-desk-status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: var(--fs-note);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bot-desk-status button {
+  margin-left: 8px;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+@media (max-width: 760px) {
+  .bot-desk-columns {
+    grid-template-columns: 1fr;
+  }
+  .bot-desk-vitals {
+    display: none;
+  }
 }

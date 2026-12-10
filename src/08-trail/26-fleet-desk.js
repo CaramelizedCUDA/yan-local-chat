@@ -1,0 +1,207 @@
+// 言 · 行迹 · 名册位信息台：bot 会话头部一张小卡，点开查它的名分、配置、记事、用量与候约。
+// 名册写回与记事写回都拿打开时读到的 base 时间戳：别处先落了笔，这里明说冲突，不悄悄盖掉。
+let botDeskState = { id: "", rosterBase: 0, memoryBase: 0 };
+function fleetTimerList(bot) {
+  const convIds = new Set([bot.activeConversationId, ...(bot.priorConversationIds || [])].filter(Boolean));
+  return fleetTimerCache.filter(tm => tm && (tm.botId === bot.id || tm.bot === bot.id || convIds.has(String(tm.to || ""))));
+}
+function renderBotHead(c) {
+  const host = $("#botHead");
+  if (!host) return;
+  const bot = c ? botOf(c) : null;
+  if (!bot) {
+    host.classList.add("hidden");
+    host.innerHTML = "";
+    return;
+  }
+  const st = sessionDriver(bot).status(bot.activeConversationId),
+    state = t(FLEET_STATE_TEXT[st.state] || st.state),
+    seal = escapeHtml((bot.name || "").trim().slice(-1) || FLEET_ROLE_SEAL[bot.role] || "卯"),
+    brief = fleetBriefOf(bot),
+    html = `<button type="button" class="bot-head-card" data-bot-head="${escapeHtml(bot.id)}" title="${t("打开名册位信息台")}"><span class="fleet-bot-seal" aria-hidden="true">${seal}</span><span class="bot-head-main"><span class="bot-head-namerow"><strong>${escapeHtml(bot.name || bot.id)}</strong><span class="fleet-bot-role">${t(FLEET_ROLE_TAG[bot.role] || bot.role)}</span></span><span class="bot-head-brief">${escapeHtml(brief)}</span></span><span class="bot-head-side"><span>${escapeHtml(state)}</span><span aria-hidden="true">›</span></span></button>`;
+  host.classList.remove("hidden");
+  setHtmlIfChanged(host, html);
+}
+function botDeskProfileOptions(selected) {
+  return profiles()
+    .map(profile => `<option value="${escapeHtml(profile.id)}"${profile.id === selected ? " selected" : ""}>${escapeHtml(profile.name)}</option>`)
+    .join("");
+}
+function botDeskReasoningOptions(profile, selected) {
+  return reasoningChoices(profile)
+    .map(value => `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(reasoningLabel(value))}</option>`)
+    .join("");
+}
+function botUsageOf(bot) {
+  const ids = new Set([bot.activeConversationId, ...(bot.priorConversationIds || [])].filter(Boolean));
+  let ink = 0,
+    conversations = 0;
+  for (const c of store.conversations) {
+    if (!ids.has(c.id)) continue;
+    conversations++;
+    ink += (c.messages || []).reduce((sum, message) => sum + (Number(message.tokenCount) || 0), 0);
+  }
+  return { ink, conversations };
+}
+function botContextOf(bot) {
+  const active = store.conversations.find(item => item.id === bot.activeConversationId);
+  if (!active || !(active.messages || []).length || typeof contextEstimate !== "function") return "";
+  const profile = activeProfile(active),
+    n = contextEstimate(active, "", null, profile),
+    win = Number(profile?.contextWindow) || 0;
+  return n ? (win ? `${Math.round((n / win) * 100)}%` : formatTokens(n)) : "";
+}
+function botDeskTimerRows(bot) {
+  const timers = fleetTimerList(bot);
+  if (!timers.length) return `<div class="bot-desk-empty">${t("没有长期任务")}</div>`;
+  return timers
+    .map(tm => {
+      const every = tm.every ? t` · 每 ${spanText(tm.every)}` : "";
+      return `<div class="bot-timer-row"><span class="bot-timer-note" title="${escapeHtml(tm.note || tm.id)}">${escapeHtml(tm.note || tm.id)}</span><small>${escapeHtml(formatDay(tm.due))} ${escapeHtml(formatTime(tm.due))}${escapeHtml(every)}</small></div>`;
+    })
+    .join("");
+}
+function botDeskHtml(bot) {
+  const conv = store.conversations.find(item => item.id === bot.activeConversationId) || null,
+    rosterProfile = profiles().find(item => item.id === bot.profileId) || null,
+    activeProfileId = bot.profileId || conv?.profileId || "",
+    profile = profiles().find(item => item.id === activeProfileId) || rosterProfile,
+    reasoning = normalizeReasoning(conv?.reasoning || profile?.reasoning),
+    usage = botUsageOf(bot),
+    context = botContextOf(bot),
+    memory = botMemoryOf(bot.id),
+    writePolicy = bot.writePolicy || "serialized",
+    browserPolicy = bot.browserPolicy || "none",
+    seal = escapeHtml((bot.name || "").trim().slice(-1) || FLEET_ROLE_SEAL[bot.role] || "卯"),
+    cap = profile ? parseTokenLimit(profile.quota) : null,
+    profileUse = profile ? quotaAmount(Number(profile.usedTokens) || 0) : "",
+    profileCap = cap ? ` / ${quotaAmount(cap)}` : "",
+    unknownProfile = activeProfileId && !profiles().some(item => item.id === activeProfileId);
+  return `<div class="bot-desk-scroll"><header class="bot-desk-head"><span class="fleet-bot-seal" aria-hidden="true">${seal}</span><div class="bot-desk-title"><h2>${escapeHtml(bot.name || bot.id)}</h2><div>${escapeHtml(bot.id)} · ${escapeHtml(bot.role)} · ${escapeHtml(bot.status || "active")}</div></div><span class="bot-desk-vitals">${escapeHtml(fleetVitalLine(bot))}</span></header>
+  <div class="bot-desk-columns"><main class="bot-desk-maincol">
+    <section class="bot-desk-section"><h3>${t("差使配置")}</h3><div class="bot-form-grid">
+      <label>${t("模型")}<select class="field select" data-bot-field="profileId"${profiles().length ? "" : " disabled"}>${unknownProfile ? `<option value="${escapeHtml(activeProfileId)}" selected>${escapeHtml(activeProfileId)}</option>` : ""}${botDeskProfileOptions(activeProfileId)}</select></label>
+      <label>${t("思考档位")}<select class="field select" data-bot-field="reasoning">${botDeskReasoningOptions(profile, reasoning)}</select></label>
+      <label>${t("写盘")}<select class="field select" data-bot-field="writePolicy">${[["readonly", t("只读")], ["serialized", t("串行写")], ["worktree", t("工作树")]].map(([value, label]) => `<option value="${value}"${writePolicy === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+      <label>${t("游目")}<select class="field select" data-bot-field="browserPolicy">${[["none", t("不许游目")], ["foreground_exclusive", t("前台独占")]].map(([value, label]) => `<option value="${value}"${browserPolicy === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+      <label class="bot-form-full">${t("工作文件夹")}<input class="field" data-bot-field="workRoot" value="${escapeHtml(bot.workRoot || "")}" spellcheck="false"></label>
+    </div></section>
+    <section class="bot-desk-section"><h3>${t("当差须知")}</h3><textarea class="field field-area bot-instructions" data-bot-field="instructions" spellcheck="false">${escapeHtml(bot.instructions || "")}</textarea></section>
+    <section class="bot-desk-section"><h3>${t("记事")}</h3><div class="bot-memory-meta">${escapeHtml(bot.memoryRef || "")}${bot.memoryCount ? t` · ${bot.memoryCount} 条` : ""}</div><textarea class="field field-area bot-memory" data-bot-memory spellcheck="false">${escapeHtml(memory)}</textarea></section>
+  </main><aside class="bot-desk-sidecol">
+    <section class="bot-desk-section"><h3>${t("用量")}</h3><dl class="bot-facts"><div><dt>${t("名册位耗墨")}</dt><dd>${escapeHtml(formatTokens(usage.ink))}</dd></div><div><dt>${t("会话数")}</dt><dd>${usage.conversations}</dd></div>${context ? `<div><dt>${t("当前上下文")}</dt><dd>${escapeHtml(context)}</dd></div>` : ""}${profile ? `<div><dt>${t("这份模型已耗")}</dt><dd>${escapeHtml(profileUse + profileCap)}</dd></div>` : ""}</dl></section>
+    <section class="bot-desk-section"><h3>${t("长期任务")}</h3><div class="bot-timer-list">${botDeskTimerRows(bot)}</div></section>
+  </aside></div></div>
+  <footer class="bot-desk-foot"><span id="botDeskStatus" class="bot-desk-status" role="status"></span><button type="button" class="outline-btn" data-bot-memory-save>${t("写回记事")}</button><button type="button" class="outline-btn" data-bot-save>${t("写回名册")}</button></footer>`;
+}
+function closeBotDesk() {
+  hideWithFade($("#botDesk"));
+  botDeskState.id = "";
+}
+async function openBotDesk(botId) {
+  const modal = $("#botDesk"),
+    body = $("#botDeskBody");
+  if (!modal || !body) return;
+  botDeskState = { id: botId, rosterBase: botsCache.updatedAt, memoryBase: botMemoryCache.get(botId)?.updatedAt || 0 };
+  body.innerHTML = `<div class="bot-desk-loading">${t("正在读名册与记事…")}</div>`;
+  showNow(modal);
+  await Promise.all([syncRoster(), syncBotMemory(botId), refreshFleetTimers()]);
+  if (botDeskState.id !== botId) return;
+  botDeskState.rosterBase = botsCache.updatedAt;
+  botDeskState.memoryBase = botMemoryCache.get(botId)?.updatedAt || 0;
+  const bot = allBots().find(item => item.id === botId);
+  if (!bot) {
+    closeBotDesk();
+    toast(t("名册里已经没有这只"));
+    return;
+  }
+  body.innerHTML = botDeskHtml(bot);
+  $("#closeBotDesk")?.focus();
+}
+function botDeskBot() {
+  return allBots().find(item => item.id === botDeskState.id) || null;
+}
+function botDeskStatus(html) {
+  const el = $("#botDeskStatus");
+  if (el) el.innerHTML = html;
+}
+function botDeskConflict(kind) {
+  botDeskStatus(`${escapeHtml(kind)}${t("已在别处更新，未写回。")}<button type="button" data-bot-reload>${t("读回最新")}</button>`);
+}
+async function saveBotDesk() {
+  const bot = botDeskBot();
+  if (!bot) return;
+  const value = name => $(`#botDesk [data-bot-field="${name}"]`)?.value ?? "",
+    profileId = value("profileId"),
+    reasoning = normalizeReasoning(value("reasoning")),
+    writePolicy = value("writePolicy"),
+    browserPolicy = value("browserPolicy"),
+    workRoot = value("workRoot").trim(),
+    instructions = value("instructions"),
+    base = botDeskState.rosterBase,
+    roster = allBots().map(item => (item.id === bot.id ? { ...item, instructions, profileId, writePolicy, browserPolicy, workRoot } : item));
+  botDeskStatus(t("正在写回名册…"));
+  try {
+    await storeBridge("/api/bots/save", { bots: roster, base });
+    const conv = store.conversations.find(item => item.id === bot.activeConversationId);
+    if (conv) {
+      conv.profileId = profileId;
+      conv.reasoning = reasoning;
+      conv.workdir = workRoot;
+      markDirty(conv.id);
+      saveStore();
+    }
+    await syncBots();
+    botDeskState.rosterBase = botsCache.updatedAt;
+    render();
+    botDeskStatus(t("名册已写回"));
+  } catch (error) {
+    if (error?.status === 409) botDeskConflict(t("名册"));
+    else botDeskStatus(escapeHtml(error?.message || error));
+  }
+}
+async function saveBotDeskMemory() {
+  const bot = botDeskBot(),
+    area = $("#botDesk [data-bot-memory]");
+  if (!bot || !area) return;
+  botDeskStatus(t("正在写回记事…"));
+  try {
+    const data = await storeBridge("/api/bots/memory/write", { id: bot.id, content: area.value, base: botDeskState.memoryBase });
+    botDeskState.memoryBase = Number(data?.updatedAt) || 0;
+    botMemoryCache.set(bot.id, { content: area.value, updatedAt: botDeskState.memoryBase });
+    bot.memoryCount = (area.value.match(/^【/gm) || []).length;
+    renderHistory();
+    botDeskStatus(t("记事已写回"));
+  } catch (error) {
+    if (error?.status === 409) botDeskConflict(t("记事"));
+    else botDeskStatus(escapeHtml(error?.message || error));
+  }
+}
+function bindBotDeskEvents() {
+  $("#botHead").addEventListener("click", event => {
+    const card = event.target.closest("[data-bot-head]");
+    if (card) void openBotDesk(card.dataset.botHead);
+  });
+  $("#closeBotDesk").onclick = closeBotDesk;
+  $("#botDesk").addEventListener("click", event => {
+    if (event.target === $("#botDesk")) return closeBotDesk();
+    if (event.target.closest("[data-bot-save]")) return void saveBotDesk();
+    if (event.target.closest("[data-bot-memory-save]")) return void saveBotDeskMemory();
+    if (event.target.closest("[data-bot-reload]")) return void openBotDesk(botDeskState.id);
+  });
+  $("#botDesk").addEventListener("change", event => {
+    const select = event.target.closest('[data-bot-field="profileId"]');
+    if (!select) return;
+    const profile = profiles().find(item => item.id === select.value),
+      reasoning = $('#botDesk [data-bot-field="reasoning"]');
+    if (reasoning) {
+      const level = normalizeReasoning(profile?.reasoning);
+      reasoning.innerHTML = botDeskReasoningOptions(profile, level);
+      reasoning.value = level;
+    }
+  });
+  $("#botDesk").addEventListener("keydown", event => {
+    if (event.key === "Tab") trapModalFocus(event, $("#botDesk"));
+  });
+}
+defineLayer({ name: "bot-desk", rank: 61, open: () => isShown("#botDesk"), close: closeBotDesk });

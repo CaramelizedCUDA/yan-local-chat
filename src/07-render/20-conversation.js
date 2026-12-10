@@ -94,6 +94,7 @@ function renderConversation(shouldScroll = false) {
   const snapshot = c.id === lastRenderedConvId ? scrollSnapshot() : scrollPositions.get(c.id);
   // 同一段对话原地重画（换主题、压缩收尾）时，正改着的标题不动
   if (c.id !== lastRenderedConvId || document.activeElement !== $("#chatTitle")) $("#chatTitle").textContent = c.title;
+  if (typeof renderBotHead === "function") renderBotHead(c);
   renderChatMeta(c);
   renderWorkAuto();
   renderModelTriggers();
