@@ -83,9 +83,9 @@ function botDeskHtml(bot) {
     <section class="bot-desk-section"><h3>${t("差使配置")}</h3><div class="bot-form-grid">
       <label>${t("模型")}<select class="field select" data-bot-field="profileId"${profiles().length ? "" : " disabled"}>${unknownProfile ? `<option value="${escapeHtml(activeProfileId)}" selected>${escapeHtml(activeProfileId)}</option>` : ""}${botDeskProfileOptions(activeProfileId)}</select></label>
       <label>${t("思考档位")}<select class="field select" data-bot-field="reasoning">${botDeskReasoningOptions(profile, reasoning)}</select></label>
-      <label>${t("写盘")}<select class="field select" data-bot-field="writePolicy">${[["readonly", t("只读")], ["serialized", t("串行写")], ["worktree", t("工作树")]].map(([value, label]) => `<option value="${value}"${writePolicy === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
-      <label>${t("游目")}<select class="field select" data-bot-field="browserPolicy">${[["none", t("不许游目")], ["foreground_exclusive", t("前台独占")]].map(([value, label]) => `<option value="${value}"${browserPolicy === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
-      <label class="bot-form-full">${t("工作文件夹")}<input class="field" data-bot-field="workRoot" value="${escapeHtml(workRootValue)}" spellcheck="false"></label>
+      <label>${t("写盘")}<select class="field select" data-bot-field="writePolicy">${[["readonly", t("不能改文件")], ["serialized", t("可以改文件")], ["worktree", t("隔离着改")]].map(([value, label]) => `<option value="${value}"${writePolicy === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+      <label class="check bot-check"><input type="checkbox" data-bot-field="browserPolicy"${browserPolicy === "foreground_exclusive" ? " checked" : ""}>${t("许它游目")}</label>
+      <label class="bot-form-full">${t("工作文件夹")}<span class="bot-workdir-row"><input class="field" data-bot-field="workRoot" value="${escapeHtml(workRootValue)}" readonly spellcheck="false" title="${t("目录由系统的选夹子窗择取，不手填")}"><button type="button" class="outline-btn" data-bot-pick>${t("择目录…")}</button><button type="button" class="outline-btn" data-bot-clear>${t("清空")}</button></span></label>
     </div></section>
     <section class="bot-desk-section"><h3>${t("当差须知")}</h3><textarea class="field field-area bot-instructions" data-bot-field="instructions" spellcheck="false">${escapeHtml(bot.instructions || "")}</textarea></section>
     <section class="bot-desk-section"><h3>${t("记事")}</h3><div class="bot-memory-meta">${escapeHtml(bot.memoryRef || "")}${bot.memoryCount ? ` · ${t`${bot.memoryCount} 条`}` : ""}</div><textarea class="field field-area bot-memory" data-bot-memory spellcheck="false">${escapeHtml(memory)}</textarea></section>
@@ -119,14 +119,36 @@ async function openBotDesk(botId) {
   body.innerHTML = botDeskHtml(bot);
   const field = name => $(`#botDesk [data-bot-field="${name}"]`);
   botDeskState.initial = {
-    profileId: field("profileId")?.value || "",
-    reasoning: field("reasoning")?.value || "",
-    writePolicy: field("writePolicy")?.value || "",
-    browserPolicy: field("browserPolicy")?.value || "",
-    workRoot: field("workRoot")?.value || "",
-    instructions: field("instructions")?.value || ""
+    profileId: botDeskFieldValue(field("profileId")),
+    reasoning: botDeskFieldValue(field("reasoning")),
+    writePolicy: botDeskFieldValue(field("writePolicy")),
+    browserPolicy: botDeskFieldValue(field("browserPolicy")),
+    workRoot: botDeskFieldValue(field("workRoot")),
+    instructions: botDeskFieldValue(field("instructions"))
   };
   $("#closeBotDesk")?.focus();
+}
+// 游目收成一枚开关：勾选即前台独占、不勾即不许。读控件值时照两档的原名吐，初值快照与写回脏查同一把尺
+function botDeskFieldValue(el) {
+  if (!el) return "";
+  return el.type === "checkbox" ? (el.checked ? "foreground_exclusive" : "none") : el.value || "";
+}
+// 工作文件夹不许手填：由桥接弹出本机的选夹子窗（与目录签同一个口），选好回填；取消就原样
+async function botDeskPickWorkdir() {
+  const input = $('#botDesk [data-bot-field="workRoot"]'),
+    button = $("#botDesk [data-bot-pick]");
+  if (!input || !button) return;
+  button.disabled = true;
+  button.textContent = t("择取中…");
+  try {
+    const data = await bridge("/api/work/pick", { current: input.value.trim() });
+    if (data?.paths?.[0]) input.value = data.paths[0];
+  } catch (error) {
+    botDeskStatus(escapeHtml(String(error?.message || error).slice(0, 80)));
+  } finally {
+    button.disabled = false;
+    button.textContent = t("择目录…");
+  }
 }
 function botDeskBot() {
   return allBots().find(item => item.id === botDeskState.id) || null;
@@ -145,7 +167,7 @@ async function saveBotDesk() {
     epoch = botDeskState.epoch,
     initial = botDeskState.initial || {},
     sameDesk = () => botDeskState.id === deskId && botDeskState.epoch === epoch,
-    value = name => $(`#botDesk [data-bot-field="${name}"]`)?.value ?? "",
+    value = name => botDeskFieldValue($(`#botDesk [data-bot-field="${name}"]`)),
     form = {
       profileId: value("profileId"),
       reasoning: normalizeReasoning(value("reasoning")),
@@ -260,6 +282,12 @@ function bindBotDeskEvents() {
     if (event.target.closest("[data-bot-save]")) return void saveBotDesk();
     if (event.target.closest("[data-bot-memory-save]")) return void saveBotDeskMemory();
     if (event.target.closest("[data-bot-reload]")) return void openBotDesk(botDeskState.id);
+    if (event.target.closest("[data-bot-pick]")) return void botDeskPickWorkdir();
+    if (event.target.closest("[data-bot-clear]")) {
+      const input = $('#botDesk [data-bot-field="workRoot"]');
+      if (input) input.value = "";
+      return;
+    }
   });
   $("#botDesk").addEventListener("change", event => {
     const select = event.target.closest('[data-bot-field="profileId"]');
