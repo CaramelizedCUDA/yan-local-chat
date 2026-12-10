@@ -25,10 +25,14 @@ const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮
 // bot 模式侧栏的选中册：点哪只，下面就列哪只的对话与差遣。不存盘——刷新后回默认（主簿优先）
 let fleetPick = "",
   fleetTimerCache = [];
-/** 当前选中的那只：默认主簿，其次名册头一只；选中的被除名了就回落 */
+/** 当前选中的那只：主区正开着哪只的会话（含换段退下的旧段）就是哪只——名册与主区是同一个世界，
+ *  总览页里点行、刷新恢复这类不经过侧栏点选的进路也不容各说各话；
+ *  没开着名册位的会话才照 fleetPick，再回落默认（主簿优先，其次名册头一只） */
 function fleetSelected() {
-  const bots = allBots();
-  return bots.find(bot => bot.id === fleetPick) || bots.find(bot => bot.role === "chief") || bots[0] || null;
+  const bots = allBots(),
+    c = typeof currentConversation === "function" ? currentConversation() : null,
+    owner = c && typeof botOf === "function" ? botOf(c) : null;
+  return owner || bots.find(bot => bot.id === fleetPick) || bots.find(bot => bot.role === "chief") || bots[0] || null;
 }
 /** 候约计数用的名册位归属：约载了 botId 照它认，没载的看收件段在不在这只名下（含旧段） */
 function fleetTimersOf(bot) {
