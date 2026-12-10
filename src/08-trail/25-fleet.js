@@ -6,6 +6,20 @@
 function fleetPageOpen() {
   return view === "fleet";
 }
+// 卯是一层滤镜而不只是一页：滤镜内侧栏始终是名册，主区可以是总览页、也可以是某只 bot 的会话——
+// 本体即对话：点中哪只，主区就是它那一段，说话不跳出 bot 世界。滤镜存盘，刷新回来还在
+function fleetMode() {
+  return !!store.settings.fleetMode;
+}
+function enterFleetMode() {
+  store.settings.fleetMode = true;
+  saveStoreSoon();
+}
+function exitFleetMode() {
+  if (!store.settings.fleetMode) return;
+  delete store.settings.fleetMode;
+  saveStoreSoon();
+}
 const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" },
   FLEET_STATE_TEXT = { running: "在跑", waiting: "候批", stopped: "已叫停", idle: "闲着", unknown: "认不得" };
 // bot 模式侧栏的选中册：点哪只，下面就列哪只的对话与差遣。不存盘——刷新后回默认（主簿优先）
@@ -127,6 +141,7 @@ function renderFleetBadge() {
   el.classList.toggle("awaiting", waiting > 0);
 }
 function openFleetPage() {
+  enterFleetMode();
   view = "fleet";
   render();
   // 写锁灯认桥接真锁：翻到这页先补一拍再画
@@ -137,10 +152,19 @@ function closeFleetPage() {
   render();
 }
 function bindFleetEvents() {
-  $("#openFleet").onclick = () => (fleetPageOpen() ? closeFleetPage() : openFleetPage());
-  // 言标：bot 模式里的回程门（对谈模式下它不是按钮，点什么都没有）
+  // 卯的三态：滤镜外点它进滤镜看总览；滤镜内看着会话点它回总览；总览上再点脱出滤镜回对谈
+  $("#openFleet").onclick = () => {
+    if (!fleetMode()) return openFleetPage();
+    if (!fleetPageOpen()) return openFleetPage();
+    exitFleetMode();
+    closeFleetPage();
+  };
+  // 言标：bot 模式里的回程门——不管正看着总览还是哪只的会话，一律脱出滤镜回对谈
   $("#brandMark").addEventListener("click", () => {
+    if (!fleetMode()) return;
+    exitFleetMode();
     if (fleetPageOpen()) closeFleetPage();
+    else render();
   });
   $("#fleetPageBody").addEventListener("click", event => {
     if (event.target.closest("[data-fleet-enroll]")) {

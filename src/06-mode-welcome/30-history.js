@@ -237,7 +237,10 @@ function bindHistoryEvents() {
     const botRow = e.target.closest(".fleet-bot-row");
     if (botRow) {
       fleetPick = botRow.dataset.bot || "";
-      renderHistory();
+      // 本体即对话：点中哪只，主区就是它那一段持久会话，说话不跳出 bot 世界
+      const bot = allBots().find(item => item.id === fleetPick);
+      if (bot && bot.activeConversationId && store.conversations.some(c => c.id === bot.activeConversationId)) openConversation(bot.activeConversationId);
+      else renderHistory();
       return;
     }
     const item = e.target.closest("[data-conversation]");

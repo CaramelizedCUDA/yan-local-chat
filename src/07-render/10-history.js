@@ -7,7 +7,7 @@ function renderHistory() {
     String(c.title).toLowerCase().includes(query) ||
     (c.messages || []).some(m => typeof m.content === "string" && m.content.toLowerCase().includes(query));
   // 点卯模式下侧栏就是名册本身：只列名册位拥有的会话（组印随职司），普通对谈不在这里掺着
-  const fleetOnly = view === "fleet";
+  const fleetOnly = typeof fleetMode === "function" && fleetMode();
   const sorted = [...store.conversations].filter(c => matches(c) && (!fleetOnly || botOf(c))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   // 一条时间线：绑了目录的对话归在各自的「工」组里，组按组内最近动过的那条排（一条有动静，整组靠前），组内置顶优先，其余按时间；
   // 自立的分组（「集」）同样按组内最近动过的那条排，空组按立组的时间，与「工」组同一排法；没绑目录的对话按自己的时间散在其间；散列对话置顶另列。
