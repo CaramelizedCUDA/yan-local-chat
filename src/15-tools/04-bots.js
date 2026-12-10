@@ -36,6 +36,8 @@ async function syncBots(signal) {
   for (const bot of bots) void syncBotMemory(bot.id, signal);
   // 侧栏的「卯」组照名册归属成形：名册到位、写回、除名后都重画一遍（轻量 syncRoster 不动它——那是验权用的）
   if (typeof renderHistory === "function" && $("#history")) renderHistory();
+  // 开页恢复的正是一段名册位会话时，首画常赶在名册回来前：到位后把头卡补上，别让信息台入口凭空缺席
+  if (typeof renderBotHead === "function" && typeof currentConversation === "function" && view === "chat") renderBotHead(currentConversation());
   return bots;
 }
 function allBots() {
