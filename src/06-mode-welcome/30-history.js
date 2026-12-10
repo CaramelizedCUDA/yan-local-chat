@@ -109,10 +109,11 @@ function detachConversation(c) {
   }
   return [c.id, files, () => cleanScratch(c)];
 }
-// 先认有效的「集」、再认「工」；只有散列对话单独置顶。侧栏已有组表，可直接传入查找结果。
+// 先认有效的「集」、再认名册位、再认「工」；只有散列对话单独置顶。侧栏已有组表，可直接传入查找结果。
+// 名册位排在「工」前：它的会话绑的多半是自己的草稿目录，按目录归组是噪声，按主人归组才是归属
 /** @param {Conversation} c */
 function historyPlacement(c, grouped = !!groupOf(c)) {
-  return grouped ? "set" : isWork(c) ? "repo" : c.pinned ? "pinned" : "chat";
+  return grouped ? "set" : botOf(c) ? "bot" : isWork(c) ? "repo" : c.pinned ? "pinned" : "chat";
 }
 // 组内置顶只改变成员的次序，不改变组在时间线上的位置。
 /** @param {Conversation} a @param {Conversation} b */
@@ -123,7 +124,7 @@ function compareHistoryMembers(a, b) {
 /** @param {Conversation} c */
 function historyKey(c) {
   const kind = historyPlacement(c);
-  return kind === "set" ? `group:${c.groupId}` : kind === "repo" ? c.workdir : "";
+  return kind === "set" ? `group:${c.groupId}` : kind === "bot" ? `bot:${botOf(c).id}` : kind === "repo" ? c.workdir : "";
 }
 function togglePin(id) {
   const c = store.conversations.find(item => item.id === id);
@@ -187,7 +188,7 @@ function syncChatScrollGrabber() {
 }
 function syncDocumentTitle() {
   const c = currentConversation();
-  document.title = view === "library" ? t("卷宗 · 言") : view === "groups" ? t("分组 · 言") : c ? t`${c.title} · 言` : t("言");
+  document.title = view === "library" ? t("卷宗 · 言") : view === "groups" ? t("分组 · 言") : view === "fleet" ? t("点卯 · 言") : c ? t`${c.title} · 言` : t("言");
   renderRunningHead(); // 标题改了（手改、拟题），书眉跟着换
 }
 

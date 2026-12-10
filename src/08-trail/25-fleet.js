@@ -1,8 +1,10 @@
-// 言 · 行迹 · 点卯：名册上每只 Bot 此刻的样子——职司、状态、待你定夺的徽标与挂起时长、写锁与一键中止释放、各自耗的工食银。
-// 与差遣面板同扇全屏的窗（web/index.html 的 #fleetModal）：名册真本在桥接（server/bots.js），开窗即重读镜像（04-bots.js）。
-// 点一只进它的会话；侧栏「卯」钮上的徽标只数待你定夺的几只——那是要人看的，其余安安静静。
-function fleetPanelOpen() {
-  return isShown("#fleetModal");
+// 言 · 行迹 · 点卯：名册自己的一页（与卷宗、分组同位的主视图，不借差遣窗的壳）——
+// 每只 Bot 一张卡：职司、状态、待你定夺的徽标与挂起时长、写锁与一键中止释放、各自耗的工食银，
+// 卡下领着它名下的会话（现行段与历任旧段），点开即达那一段。
+// 名册真本在桥接（server/bots.js），翻到这页即重读镜像（04-bots.js）；
+// 侧栏「卯」钮上的徽标只数待你定夺的几只——那是要人看的，其余安安静静。
+function fleetPageOpen() {
+  return view === "fleet";
 }
 const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" },
   FLEET_STATE_TEXT = { running: "在跑", waiting: "候批", stopped: "已叫停", idle: "闲着", unknown: "认不得" };
@@ -21,15 +23,33 @@ function fleetRow(bot) {
     ${st.holdingWriteLock || st.state === "running" ? `<span class="fleet-stop" data-fleet-stop="${escapeHtml(bot.id)}" role="button" tabindex="-1" title="${t(`中止：刹住它的会话，写锁随停释放`)}">${t("止")}</span>` : ""}
   </button>`;
 }
+/** 这只 Bot 名下的会话子行：现行段打头（标「现行」），历任旧段按新到旧跟在后面——
+ *  换段退下的、归档留存的都在册上明明白白，点开即达那一段 */
+function fleetSessionsHtml(bot) {
+  const ids = [bot.activeConversationId, ...(bot.priorConversationIds || [])].filter(Boolean),
+    rows = [];
+  for (const id of ids) {
+    const c = store.conversations.find(item => item.id === id);
+    if (!c) continue;
+    const active = id === bot.activeConversationId,
+      running = !!requestJob(id) || crewRunning(id),
+      waiting = [...pendingApprovals.values()].some(entry => entry.conversationId === id);
+    rows.push(`<button type="button" class="fleet-session${active ? " is-active" : ""}${running ? " is-running" : ""}" data-fleet-session="${escapeHtml(id)}" title="${escapeHtml(c.title)}">
+      <span class="fleet-session-dot${waiting ? " waiting" : running ? " running" : ""}" aria-hidden="true"></span><span class="fleet-session-title">${escapeHtml(c.title)}</span>${active ? `<span class="fleet-session-now">${t("现行")}</span>` : ""}
+    </button>`);
+  }
+  return rows.length ? `<div class="fleet-sessions">${rows.join("")}</div>` : "";
+}
 function renderFleetPanel() {
-  const body = $("#fleetBody");
-  if (!body || !fleetPanelOpen()) return;
+  const body = $("#fleetPageBody");
+  if (!body || !fleetPageOpen()) return;
   const bots = allBots();
   body.innerHTML = bots.length
-    ? bots.map(fleetRow).join("")
+    ? bots.map(bot => `<div class="fleet-card">${fleetRow(bot)}${fleetSessionsHtml(bot)}</div>`).join("")
     : `<div class="fleet-empty">${t("名册是空的——先立一只主簿，再让它 spawn_bot 立册遣使")}<button type="button" class="outline-btn fleet-enroll" data-fleet-enroll>${t("立主簿")}</button></div>`;
-  const waiting = bots.filter(bot => sessionDriver(bot).status(bot.activeConversationId).waitingApproval).length;
-  $("#fleetPanelSub").textContent = waiting ? t`${bots.length} 只 · ${waiting} 只待你定夺` : t`${bots.length} 只`;
+  const waiting = bots.filter(bot => sessionDriver(bot).status(bot.activeConversationId).waitingApproval).length,
+    facts = $("#fleetFacts");
+  if (facts) facts.textContent = waiting ? t`${bots.length} 只 · ${waiting} 只待你定夺` : t`${bots.length} 只`;
   renderFleetBadge();
 }
 // 空名册时的出口：立头一只主簿——新起一段会话记它名下（与 spawn_bot 同款会话，唯 workdir 空着：
@@ -78,7 +98,6 @@ async function enrollChief() {
     toast(t`主簿没立成：${error?.message || error}`);
     return;
   }
-  closeFleetPanel();
   openConversation(c.id);
 }
 // 侧栏钮上的数：有待定夺的只数它（要人看的才亮），否则记名册总数
@@ -90,33 +109,19 @@ function renderFleetBadge() {
   el.textContent = waiting ? String(waiting) : bots.length ? String(bots.length) : "";
   el.classList.toggle("awaiting", waiting > 0);
 }
-function openFleetPanel() {
-  const modal = $("#fleetModal");
-  if (!modal) return;
-  showNow(modal);
-  if (!modal.contains(document.activeElement)) modal.focus({ preventScroll: true });
-  // 写锁灯认桥接真锁：开窗与常刷都先补一拍再画
+function openFleetPage() {
+  view = "fleet";
+  render();
+  // 写锁灯认桥接真锁：翻到这页先补一拍再画
   void Promise.all([syncBots(), refreshFleetWriteLocks()]).then(renderFleetPanel);
 }
-function closeFleetPanel() {
-  const modal = $("#fleetModal");
-  if (modal && !modal.classList.contains("hidden")) hideWithFade(modal);
+function closeFleetPage() {
+  view = "chat";
+  render();
 }
 function bindFleetEvents() {
-  $("#openFleet").onclick = () => (fleetPanelOpen() ? closeFleetPanel() : openFleetPanel());
-  $("#fleetClose").onclick = closeFleetPanel;
-  // 点遮罩、按 Esc 都关得掉，与差遣窗一个脾气（按下与松开都落在空白才算）
-  const backdrop = target => target === $("#fleetModal") || target === $("#fleetScroll");
-  let pressedBackdrop = false;
-  $("#fleetModal").addEventListener("pointerdown", event => (pressedBackdrop = backdrop(event.target)));
-  $("#fleetModal").addEventListener("click", event => {
-    if (pressedBackdrop && backdrop(event.target)) closeFleetPanel();
-    pressedBackdrop = false;
-  });
-  $("#fleetModal").addEventListener("keydown", event => {
-    if (event.key === "Tab") trapModalFocus(event, $("#fleetModal"));
-  });
-  $("#fleetBody").addEventListener("click", event => {
+  $("#openFleet").onclick = () => (fleetPageOpen() ? closeFleetPage() : openFleetPage());
+  $("#fleetPageBody").addEventListener("click", event => {
     if (event.target.closest("[data-fleet-enroll]")) {
       void enrollChief();
       event.stopPropagation();
@@ -131,19 +136,20 @@ function bindFleetEvents() {
       event.stopPropagation();
       return;
     }
+    const sess = event.target.closest("[data-fleet-session]");
+    if (sess) {
+      if (store.conversations.some(c => c.id === sess.dataset.fleetSession)) openConversation(sess.dataset.fleetSession);
+      event.stopPropagation();
+      return;
+    }
     const row = event.target.closest("[data-fleet-bot]");
     if (!row) return;
     const bot = allBots().find(item => item.id === row.dataset.fleetBot);
-    if (bot?.activeConversationId && store.conversations.some(c => c.id === bot.activeConversationId)) {
-      closeFleetPanel();
-      openConversation(bot.activeConversationId);
-    }
+    if (bot?.activeConversationId && store.conversations.some(c => c.id === bot.activeConversationId)) openConversation(bot.activeConversationId);
   });
-  // 徽标常刷（待定夺的要人看）；开窗期间一并重画名册——状态与挂起时长在变。写锁灯跟着真锁走，先补一拍再画
+  // 徽标常刷（待定夺的要人看）；翻在这页时一并重画名册——状态与挂起时长在变。写锁灯跟着真锁走，先补一拍再画
   setInterval(() => {
     renderFleetBadge();
-    if (fleetPanelOpen()) void refreshFleetWriteLocks().then(renderFleetPanel);
+    if (fleetPageOpen()) void refreshFleetWriteLocks().then(renderFleetPanel);
   }, 2000);
 }
-// 点卯的窗与差遣的窗同层：Esc 收最上面那一层
-defineLayer({ name: "fleet", rank: 100, open: fleetPanelOpen, close: closeFleetPanel });

@@ -33,6 +33,19 @@ function renderHistory() {
       nodes.push({ kind: "chat", at: c.updatedAt, c });
       continue;
     }
+    if (kind === "bot") {
+      const owner = botOf(c),
+        key = `bot:${owner.id}`;
+      let node = repos.get(key);
+      if (!node) {
+        node = { kind: "bot", bot: owner, key, at: c.updatedAt, items: [] };
+        repos.set(key, node);
+        nodes.push(node);
+      }
+      if (c.updatedAt > node.at) node.at = c.updatedAt;
+      node.items.push(c);
+      continue;
+    }
     let node = repos.get(c.workdir);
     if (!node) {
       node = { kind: "repo", dir: c.workdir, at: c.updatedAt, items: [] };
@@ -45,7 +58,7 @@ function renderHistory() {
   // 删过组里最新的一段，组仍按删前的时刻排，不往下掉（见 deleteConversation）
   const held = store.settings.groupAt || {};
   for (const node of nodes) {
-    const at = held[node.kind === "repo" ? node.dir : node.kind === "set" ? `group:${node.group.id}` : ""];
+    const at = held[node.kind === "repo" ? node.dir : node.kind === "set" ? `group:${node.group.id}` : node.kind === "bot" ? node.key : ""];
     if (at > node.at) node.at = at;
   }
   nodes.sort((a, b) => b.at.localeCompare(a.at));
@@ -120,7 +133,7 @@ function renderHistory() {
       sig: `${fold ? 1 : 0}|${here ? 1 : 0}|${headSig}`,
       always: true,
       html: () =>
-        `<div class="history-repo-group${node.kind === "set" ? " is-set" : ""}${fold ? " collapsed" : ""}${here ? " holds-current" : ""}" ${node.kind === "set" ? `data-group="${escapeHtml(node.group.id)}"` : `data-repo="${escapeHtml(node.dir)}"`}>${headerHtml}${shown.length ? `<div class="history-repo-items">${shown.map(c => item(c)).join("")}</div>` : ""}</div>`,
+        `<div class="history-repo-group${node.kind === "set" ? " is-set" : ""}${node.kind === "bot" ? " is-bot" : ""}${fold ? " collapsed" : ""}${here ? " holds-current" : ""}" ${node.kind === "set" ? `data-group="${escapeHtml(node.group.id)}"` : `data-repo="${escapeHtml(node.kind === "bot" ? node.key : node.dir)}"`}>${headerHtml}${shown.length ? `<div class="history-repo-items">${shown.map(c => item(c)).join("")}</div>` : ""}</div>`,
       paint: (el, created) => {
         if (created) return;
         el.classList.toggle("collapsed", fold);
@@ -176,7 +189,19 @@ function renderHistory() {
     const headerHtml = `<div class="history-repo-head"><div role="button" tabindex="0" class="history-repo" data-group-toggle="${escapeHtml(group.id)}" aria-expanded="${fold ? "false" : "true"}"><span class="repo-seal" aria-hidden="true">${t(`集`)}</span>${name}<small>${node.items.length}</small><span class="repo-caret" aria-hidden="true">›</span></div><button type="button" class="history-tool repo-new" data-group-new="${escapeHtml(group.id)}" title="${t(`在此组新建`)}">＋</button><button type="button" class="history-tool repo-new repo-more" data-group-menu="${escapeHtml(group.id)}" title="${t(`更多`)}" aria-label="${t(`更多`)}" aria-haspopup="menu">⋯</button></div>`;
     return groupNodePart(node, key, headerHtml, fold, here, shown);
   };
-  const nodePart = node => (node.kind === "repo" ? repoPart(node) : node.kind === "set" ? setPart(node) : itemPart(node.c));
+  // 「卯」组：名册位的会话归主人——印文随职司（主/房/工），组名即它的名字，悬停见名册编号与职司；
+  // 没有 ＋ 与 ⋯：它的会话由立册、派差、换段生出来，不在这里手起；收起折叠与「工」「集」同一套键
+  const botPart = node => {
+    const { bot } = node,
+      fold = collapsed.has(node.key) && !query,
+      shown = fold ? [] : [...node.items].sort(compareHistoryMembers),
+      here = fold && node.items.some(c => c.id === currentId),
+      running = node.items.filter(c => requestJob(c.id)).length;
+    const headerHtml = `<div class="history-repo-head"><div role="button" tabindex="0" class="history-repo" data-repo-toggle="${escapeHtml(node.key)}" title="${escapeHtml(bot.id)} · ${escapeHtml(bot.role || "bot")}
+${fold ? t("展开") : t("收起")}" aria-expanded="${fold ? "false" : "true"}"><span class="repo-seal" aria-hidden="true">${t(FLEET_ROLE_SEAL[bot.role] || "卯")}</span><span class="history-repo-name">${escapeHtml(bot.name || bot.id)}</span><small>${node.items.length}${fold && running ? t` · ${running} 生成中` : ""}</small><span class="repo-caret" aria-hidden="true">›</span></div></div>`;
+    return groupNodePart(node, node.key, headerHtml, fold, here, shown);
+  };
+  const nodePart = node => (node.kind === "repo" ? repoPart(node) : node.kind === "set" ? setPart(node) : node.kind === "bot" ? botPart(node) : itemPart(node.c));
   const nonEmpty = [...buckets].filter(([, items]) => items.length);
   renderingHistory = true;
   try {

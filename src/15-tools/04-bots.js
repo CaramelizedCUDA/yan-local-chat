@@ -34,6 +34,8 @@ async function syncBots(signal) {
   const ids = new Set(bots.map(bot => bot.id));
   for (const key of [...botMemoryCache.keys()]) if (!ids.has(key)) botMemoryCache.delete(key);
   for (const bot of bots) void syncBotMemory(bot.id, signal);
+  // 侧栏的「卯」组照名册归属成形：名册到位、写回、除名后都重画一遍（轻量 syncRoster 不动它——那是验权用的）
+  if (typeof renderHistory === "function" && $("#history")) renderHistory();
   return bots;
 }
 function allBots() {

@@ -1,10 +1,15 @@
 /* ---------- 点卯：名册各行 ----------
    与差遣同扇全屏的窗（.helper-viewer / .helper-sheet 沿用），行是名单不是时间线——
    一行一只：职司印、名号、状态、待定夺徽标、写锁与放锁、工食银 */
-.fleet-body {
+.fleet-body,
+.fleet-page-body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
+}
+/* 页面宿主：卡片比 modal 时代松一格；页首的印比行内的大一号 */
+.fleet-page-seal {
+  font-size: 22px;
 }
 .fleet-row {
   display: flex;
@@ -104,4 +109,82 @@
 #fleetCount.awaiting {
   color: var(--rouge);
   font-weight: 700;
+}
+
+/* ---------- 名册位名下的会话：点卯即见它领着的几段 ----------
+   卡片=主行+会话子行；子行缩进一格、字小一号，现行段印「现行」，跑着的有点 */
+.fleet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.fleet-card .fleet-row {
+  border-radius: var(--radius, 10px) var(--radius, 10px) 0 0;
+}
+.fleet-card .fleet-row:last-child {
+  border-radius: var(--radius, 10px);
+}
+.fleet-sessions {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 var(--radius, 10px) var(--radius, 10px);
+  background: color-mix(in srgb, var(--paper) 88%, var(--ink) 2%);
+  overflow: hidden;
+}
+.fleet-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 14px 7px 22px;
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.fleet-session:first-child {
+  border-top: none;
+}
+.fleet-session:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.fleet-session-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--line);
+}
+.fleet-session-dot.running {
+  background: var(--ink-3, var(--faint));
+  animation: fleetDotBreath 1.6s ease-in-out infinite;
+}
+.fleet-session-dot.waiting {
+  background: var(--rouge);
+}
+@keyframes fleetDotBreath {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.fleet-session-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fleet-session-now {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--rouge) 12%, transparent);
+  color: var(--rouge);
+  font-size: 11px;
+  font-weight: 600;
 }

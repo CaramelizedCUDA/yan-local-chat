@@ -433,6 +433,8 @@ $("#history").addEventListener("dblclick", event => {
     repo = set ? null : target.closest("[data-repo-toggle]");
   if (!set && !repo) return;
   if (renamingKey) return;
+  // 名册位组首不改名：它的名字跟着名册走（点卯里认名册编号），不在这里落进目录别名账
+  if (!set && String(repo.dataset.repoToggle || "").startsWith("bot:")) return;
   startSideRename(set ? `group:${set.dataset.groupToggle}` : repo.dataset.repoToggle);
 });
 $("#history").addEventListener("keydown", event => {

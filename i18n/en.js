@@ -205,6 +205,7 @@ var YAN_EN = {
   对话已删除: "Chat deleted",
   "卷宗 · 言": "Files · Yan",
   "分组 · 言": "Groups · Yan",
+  "点卯 · 言": "Roll Call · Yan",
   "{0} · 言": "{0} · Yan",
 
   // ---- 消息 ----
@@ -421,6 +422,7 @@ var YAN_EN = {
   "主簿没立成：{0}": "Chief not appointed: {0}",
   "差事「{0}」重派 {1} 回未成，已转人工": 'Task "{0}" reassigned {1} times without success — handed to you',
   在跑: "running",
+  现行: "current",
   候批: "waiting",
   闲着: "idle",
   认不得: "unknown",

@@ -142,8 +142,8 @@ function renderConversation(shouldScroll = false) {
 // 停在哪一页记在设置里：刷新后回到原处——正看着的那段对话、或卷宗；开机时由 boot 读回
 function rememberPlace() {
   const s = store.settings,
-    /** @type {{ view: "chat"|"library"|"groups", id: string }} */
-    next = { view: view === "library" || view === "groups" ? view : "chat", id: view === "chat" ? currentId || "" : "" };
+    /** @type {{ view: "chat"|"library"|"groups"|"fleet", id: string }} */
+    next = { view: /** @type {"chat"|"library"|"groups"|"fleet"} */ (["library", "groups", "fleet"].includes(view) ? view : "chat"), id: view === "chat" ? currentId || "" : "" };
   if (s.lastView === next.view && (s.lastConversationId || "") === next.id) return;
   s.lastView = next.view;
   s.lastConversationId = next.id;
@@ -151,7 +151,7 @@ function rememberPlace() {
 }
 function restorePlace() {
   const { lastView, lastConversationId } = store.settings;
-  if (lastView === "library" || lastView === "groups") view = lastView;
+  if (["library", "groups", "fleet"].includes(lastView)) view = lastView;
   else if (lastConversationId && store.conversations.some(c => c.id === lastConversationId)) {
     currentId = lastConversationId;
     const c = currentConversation();

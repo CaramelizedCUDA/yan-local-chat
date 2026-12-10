@@ -5,7 +5,8 @@ function render(shouldScroll = false) {
   const c = currentConversation(),
     library = view === "library",
     groups = view === "groups",
-    page = library || groups;
+    fleet = view === "fleet",
+    page = library || groups || fleet;
   // 人在卷宗页时这段对话的一答写完了，记了「有新回复」；回到它眼前就算看过了，不必再点一次侧栏
   if (c && !page && c.unread) {
     c.unread = false;
@@ -17,15 +18,18 @@ function render(shouldScroll = false) {
   requestAnimationFrame(() => syncJumpBottom());
   $("#library").classList.toggle("hidden", !library);
   $("#groups").classList.toggle("hidden", !groups);
+  $("#fleet").classList.toggle("hidden", !fleet);
   $("#welcome").classList.toggle("hidden", page || !!c);
   $("#chat").classList.toggle("hidden", page || !c);
   $("#chatScrollGrabber").classList.toggle("hidden", page || !c);
   $("#composerArea").classList.toggle("hidden", page || !c);
   $("#openLibrary").classList.toggle("active", library);
   $("#openGroups").classList.toggle("active", groups);
+  $("#openFleet").classList.toggle("active", fleet);
   renderGroupsCount();
   if (library) renderLibrary();
   else if (groups) renderGroupsPage();
+  else if (fleet) renderFleetPanel();
   else if (c) renderConversation(shouldScroll);
   else renderOutline();
   restoreDraft();
