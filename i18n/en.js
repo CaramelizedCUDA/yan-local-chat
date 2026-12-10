@@ -206,6 +206,9 @@ var YAN_EN = {
   "卷宗 · 言": "Files · Yan",
   "分组 · 言": "Groups · Yan",
   "点卯 · 言": "Roll Call · Yan",
+  "名册": "Fleet",
+  "回到对谈": "Back to chats",
+  "名册上还没有会话": "No sessions on the roster yet",
   "{0} · 言": "{0} · Yan",
 
   // ---- 消息 ----

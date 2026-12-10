@@ -26,6 +26,14 @@ function render(shouldScroll = false) {
   $("#openLibrary").classList.toggle("active", library);
   $("#openGroups").classList.toggle("active", groups);
   $("#openFleet").classList.toggle("active", fleet);
+  // 点卯模式是一个有来有回的世界：侧栏头换成「名册」，言标成为回到对谈的门
+  const headLabel = $(".history-head > span");
+  if (headLabel) headLabel.textContent = fleet ? t("名册") : t("对话历史");
+  const brand = $("#brandMark");
+  if (brand) {
+    brand.classList.toggle("brand-exit", fleet);
+    brand.title = fleet ? t("回到对谈") : "";
+  }
   renderGroupsCount();
   if (library) renderLibrary();
   else if (groups) renderGroupsPage();

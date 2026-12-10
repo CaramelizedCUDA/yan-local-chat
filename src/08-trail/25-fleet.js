@@ -121,6 +121,10 @@ function closeFleetPage() {
 }
 function bindFleetEvents() {
   $("#openFleet").onclick = () => (fleetPageOpen() ? closeFleetPage() : openFleetPage());
+  // 言标：bot 模式里的回程门（对谈模式下它不是按钮，点什么都没有）
+  $("#brandMark").addEventListener("click", () => {
+    if (fleetPageOpen()) closeFleetPage();
+  });
   $("#fleetPageBody").addEventListener("click", event => {
     if (event.target.closest("[data-fleet-enroll]")) {
       void enrollChief();
