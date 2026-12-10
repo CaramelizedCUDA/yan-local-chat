@@ -8,6 +8,23 @@ function fleetPageOpen() {
 }
 const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" },
   FLEET_STATE_TEXT = { running: "在跑", waiting: "候批", stopped: "已叫停", idle: "闲着", unknown: "认不得" };
+// bot 模式侧栏的选中册：点哪只，下面就列哪只的对话与差遣。不存盘——刷新后回默认（主簿优先）
+let fleetPick = "",
+  fleetTimerCache = [];
+/** 当前选中的那只：默认主簿，其次名册头一只；选中的被除名了就回落 */
+function fleetSelected() {
+  const bots = allBots();
+  return bots.find(bot => bot.id === fleetPick) || bots.find(bot => bot.role === "chief") || bots[0] || null;
+}
+/** 候约计数用的名册位归属：约载了 botId 照它认，没载的看收件段在不在这只名下（含旧段） */
+function fleetTimersOf(bot) {
+  const convIds = new Set([bot.activeConversationId, ...(bot.priorConversationIds || [])].filter(Boolean));
+  return fleetTimerCache.filter(tm => tm && (tm.botId === bot.id || convIds.has(String(tm.to || "")))).length;
+}
+async function refreshFleetTimers() {
+  const data = await storeBridge("/api/timer/list", {}).catch(() => null);
+  fleetTimerCache = Array.isArray(data?.timers) ? data.timers : [];
+}
 /** 一只 Bot 此刻的一行：名册字段 + 驱动报上来的状态 + 工食银合计 */
 function fleetRow(bot) {
   const st = sessionDriver(bot).status(bot.activeConversationId),
@@ -113,7 +130,7 @@ function openFleetPage() {
   view = "fleet";
   render();
   // 写锁灯认桥接真锁：翻到这页先补一拍再画
-  void Promise.all([syncBots(), refreshFleetWriteLocks()]).then(renderFleetPanel);
+  void Promise.all([syncBots(), refreshFleetWriteLocks(), refreshFleetTimers()]).then(renderFleetPanel);
 }
 function closeFleetPage() {
   view = "chat";

@@ -71,7 +71,19 @@ module.exports = function createBots({ home, route = jsonRoute }) {
     const saved = readJsonFile(file());
     return { bots: (Array.isArray(saved?.bots) ? saved.bots : []).filter(item => item && typeof item === "object"), updatedAt: Number(saved?.updatedAt) || 0 };
   }
-  const handleLoad = route(() => load(), error => `名册读不出来：${errorText(error, 200)}`);
+  const handleLoad = route(() => {
+    const data = load();
+    // 名册行上的「记 N」：各只记事里的条目数，读出时现数（条目以【起头）。写回时 normalizeBot 不帯它，不落盘——每回现数才是真的
+    for (const bot of data.bots) {
+      try {
+        const target = path.resolve(home(), expandHome(String(bot.memoryRef || `bots/${bot.id}/memory.md`)));
+        bot.memoryCount = fs.existsSync(target) ? (fs.readFileSync(target, "utf8").match(/^【/gm) || []).length : 0;
+      } catch {
+        bot.memoryCount = 0;
+      }
+    }
+    return data;
+  }, error => `名册读不出来：${errorText(error, 200)}`);
   const handleSave = route(async (body, req, res) => {
     if (!Array.isArray(body.bots)) throw Error("缺少名册内容");
     const current = load();

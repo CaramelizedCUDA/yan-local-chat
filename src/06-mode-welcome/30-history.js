@@ -233,6 +233,13 @@ function bindHistoryEvents() {
       newChat();
       return;
     }
+    // bot 模式的名册行：点哪只选哪只，下面跟着换它的对话与差遣
+    const botRow = e.target.closest(".fleet-bot-row");
+    if (botRow) {
+      fleetPick = botRow.dataset.bot || "";
+      renderHistory();
+      return;
+    }
     const item = e.target.closest("[data-conversation]");
     if (!item) return;
     const id = item.dataset.conversation,
