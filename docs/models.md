@@ -10,7 +10,7 @@
 
 接硅基流动（接口第一项「硅基流动」，图文步骤见[在言中使用硅基流动](siliconflow.md)）即 OpenAI 兼容接口，单列一档只为填好地址（`https://api.siliconflow.cn/v1`，国际站可改成 `.com`）；换走时地址一并清掉。获取列表只取对话模型（带 `sub_type=chat`，画图、向量、语音模型不列）。思考档位：DeepSeek-V4、GLM-5.2 认 `reasoning_effort`，只有 high、max 两档；别的模型（Qwen3 之类）换成 `enable_thinking` 与 `thinking_budget`（上限 32768）。先前选「OpenAI 兼容」、地址填硅基流动的，桥接按地址一样认得。
 
-接 OpenCode Go 套餐（接口选「OpenAI 兼容」）：Base URL 填 `https://opencode.ai/inference/go/openai/v1`。Go 套餐额度只认这一路，Console 按量付费的 `https://opencode.ai/inference/openai/v1` 走账号余额、不动用 Go（余额为空回 402）。同一段对话的请求固定带 `x-opencode-session` 请求头，Go 的端点才肯路由（缺了回 400 MissingSessionID）。获取列表取的是 Go 的模型目录，里头也有决策、向量等非对话模型，选对话模型即可。
+接 OpenCode Go 套餐（接口选「OpenAI 兼容」）：Base URL 填 `https://opencode.ai/inference/go/openai/v1`。Go 套餐额度只认这一路，Console 按量付费的 `https://opencode.ai/inference/openai/v1` 走账号余额、不动用 Go（余额为空回 402）。同一段对话的请求固定带 `x-opencode-session` 请求头，Go 的端点才肯路由（缺了回 400 MissingSessionID）。也可选择 Anthropic 接口、地址填 `https://opencode.ai/inference/go/anthropic/v1`；这两条 HTTPS 对话端点共用会话标识与客户端身份。列模型不带会话标识；对话端点发生重定向时会提示核对 Base URL，不把会话标识转交其他地址。获取列表取的是 Go 的模型目录，里头也有决策、向量等非对话模型，选对话模型即可。
 
 - temperature 留空即不传、由接口定（有的接口只认默认值，传了反倒报错），填了才传；模型高级配置只为 Anthropic 提供 `max_tokens`（留空按 32000，桥接还会依型号与思考预算调整）；OpenAI 兼容接口的正常作答由服务端决定输出上限，拟题、压缩等专用请求可另设上限。用量上限可选，支持 `k`（千）、`m`（百万）、`e`（亿）：留空不限，右上角改报已耗；设了则「余墨」随用量递减，耗尽后该对话暂停，更换模型或调高上限即可在原处续写。用量在每一答收尾时结算，停止、断网、工具链中途出错也照记（接口没给 usage 的那一轮按估算）；一答开工时，本页先按前文和预计输出预留用量，供同页其他对话判断是否还有余墨；这不是接口的硬上限。修改用量上限会重置该模型的余墨计数，不影响用量簿。
 - 点右上角那一笔墨进模型一栏，顶上是用量卡：一年一卷，一日一点墨，五档浓淡（点也随之大小）按这一年有用量的日子分；今天圈朱，指上一点浮出那天主答、帮手、旁注、审查、生图各多少（拟题、整理前文算进主答，生图记张数）；下面一排既是这一年各类的合计，也是开关——点一类只看那一类。有往年的记录才列出年份可翻。数记在存储根下的 `用量.json`，页面每花一笔按本地日期、按类报给桥接，由桥接往上加（几页同开也不必合并）；余墨照旧记在模型上，两者互不相干。旧版没有这本账，从升级那天记起

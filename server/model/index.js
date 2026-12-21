@@ -13,6 +13,7 @@ const { finished } = require("node:stream/promises");
 const { sendJson, readJson, jsonRoute, requestSignal, stamp, LARGE_REQUEST_LIMIT } = require("../http.js");
 const { readLimitedBytes, ERROR_BODY_LIMIT } = require("../web.js");
 const fetchUpstream = require("./upstream.js");
+const { chatTransport } = require("./chat-transport.js");
 const openai = require("./openai.js");
 const anthropic = require("./anthropic.js");
 const { hinted } = require("./chatgpt.js");
@@ -168,10 +169,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
       api: String(input?.api || "")
         .trim()
         .toLowerCase(),
-      // 来自页面的会话标识（OpenCode Go 等要按对话路由的上游用）；只收安全字符并限长，探档位、拟题这些没传的由适配给兜底
+      // 来自页面的会话标识；出站端点能力负责规范化并选择是否发送
       sessionId: String(input?.sessionId || "")
-        .replace(/[^\w.-]/g, "")
-        .slice(0, 128)
     };
     const provider = providerOf(config);
     if ((provider.needsBaseUrl !== false && !config.baseUrl) || (requireModel && !config.model))
@@ -243,9 +242,11 @@ module.exports = function createModel({ home, route = jsonRoute }) {
       console.log(`${stamp()} → ${config.model}：${messages.length} 条消息${payload.tools ? `，工具 ${payload.tools.length} 个` : ""}`);
       // 上游的状态码原样带回页面（连不上记作 502）：429、5xx、过载这些页面会等一等再试，参数错之类的 4xx 不试
       const upstream = provider.request(payload, config);
-      const response = await fetchUpstream(provider.url(config), {
+      const endpoint = provider.url(config);
+      const transport = chatTransport(endpoint, config, await provider.headers(config, upstream));
+      const response = await fetchUpstream(endpoint, {
         method: "POST",
-        headers: await provider.headers(config, upstream),
+        ...transport,
         body: JSON.stringify(upstream),
         signal: requestSignal(res)
       }).catch(error => {
@@ -254,6 +255,10 @@ module.exports = function createModel({ home, route = jsonRoute }) {
           name: error.name
         });
       });
+      if (transport.redirect === "manual" && response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        throw Object.assign(Error("此端点的会话请求发生重定向，请核对 Base URL 后再试"), { status: 400 });
+      }
       if (!response.ok)
         throw Object.assign(Error(await upstreamError(response)), {
           status: response.status,

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable, Writable } from "node:stream";
 import { createRequire } from "node:module";
+import http from "node:http";
 import { load } from "./harness.mjs";
 
 const require = createRequire(import.meta.url);
@@ -12,8 +13,15 @@ const model = createModel({ home: () => "test/.tmp/opencode-session" });
 const chat = model.routes["POST /api/chat"];
 
 let sent = null;
+let nextRedirect = false;
+const nativeFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
-  sent = { url: String(url), headers: /** @type {any} */ (init?.headers) || {} };
+  sent = { url: String(url), headers: /** @type {any} */ (init?.headers) || {}, redirect: init?.redirect };
+  if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+  if (nextRedirect) {
+    nextRedirect = false;
+    return new Response(null, { status: 307, headers: { Location: "https://relay.test/v1" } });
+  }
   return new Response('data: {"choices":[{"delta":{"content":"好"}}]}\n\ndata: [DONE]\n\n', {
     headers: { "content-type": "text/event-stream" }
   });
@@ -103,4 +111,79 @@ test("桥接只收安全的会话字符并限长", async () => {
   const got = String(sent.headers["x-opencode-session"] || "");
   assert.ok(got.length <= 128);
   assert.match(got, /^[\w.-]+$/);
+});
+
+test("同一端点能力与协议正交：OpenAI 和 Anthropic 对话皆带会话头、自报身份，不跟随重定向", async () => {
+  for (const api of ["openai", "anthropic"]) {
+    const baseUrl = "https://opencode.ai/inference/go/" + api + "/v1";
+    await ask(goProfile({ api, baseUrl }), { sessionId: "ses_yan_abc123" });
+    assert.equal(sent.headers["x-opencode-session"], "ses_yan_abc123");
+    assert.match(sent.headers["User-Agent"], /^Yan\//);
+    assert.equal(sent.redirect, "manual");
+    assert.equal(sent.url, baseUrl + "/" + (api === "openai" ? "chat/completions" : "messages"));
+  }
+});
+
+test("会话能力只匹配受信 HTTPS Go 端点，不猜子域、相似路径、明文协议或其他中转", async () => {
+  for (const baseUrl of [
+    "https://opencode.ai/inference/openai/v1",
+    "https://relay.test/v1",
+    "http://opencode.ai/inference/go/openai/v1",
+    "https://mock.opencode.ai/inference/go/openai/v1",
+    "https://opencode.ai.evil.test/inference/go/openai/v1",
+    "https://opencode.ai/inference/good/v1"
+  ]) {
+    await ask(goProfile({ baseUrl }), { sessionId: "ses_yan_abc123" });
+    assert.equal(sent.headers["x-opencode-session"], undefined, baseUrl);
+    assert.equal(sent.redirect, undefined);
+  }
+});
+
+test("列模型不带对话会话头；非规范值不会清洗碰撞成另一会话", async () => {
+  const modelRoute = model.routes["POST /api/models"];
+  const res = new Res();
+  await modelRoute(Readable.from([Buffer.from(JSON.stringify({ profile: goProfile() }))]), res);
+  assert.equal(res.status, 200);
+  assert.match(sent.url, /\/models$/);
+  assert.equal(sent.headers["x-opencode-session"], undefined);
+  await ask(goProfile(), { sessionId: "abc:def" });
+  const id = sent.headers["x-opencode-session"];
+  await ask(goProfile(), { sessionId: "abc:def" });
+  assert.equal(sent.headers["x-opencode-session"], id);
+  await ask(goProfile(), { sessionId: "abcdef" });
+  assert.notEqual(sent.headers["x-opencode-session"], id);
+});
+
+test("实际 HTTP 307 不会把会话标识转交另一源", async () => {
+  const { chatTransport } = require("../../server/model/chat-transport.js");
+  const fetchUpstream = require("../../server/model/upstream.js");
+  const mockFetch = globalThis.fetch;
+  let received = 0;
+  const dest = http.createServer((_req, res) => {
+    received++;
+    res.end("unexpected");
+  });
+  const source = http.createServer((_req, res) => {
+    res.writeHead(307, { location: "http://127.0.0.1:" + dest.address().port + "/next" });
+    res.end();
+  });
+  await new Promise(resolve => dest.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => source.listen(0, "127.0.0.1", resolve));
+  try {
+    globalThis.fetch = nativeFetch;
+    const options = chatTransport(GO_BASE + "/chat/completions", { sessionId: "synthetic-session" }, {});
+    const blocked = await fetchUpstream("http://127.0.0.1:" + source.address().port + "/first", { method: "POST", ...options, body: "{}" });
+    assert.equal(blocked.status, 307);
+    assert.equal(received, 0);
+  } finally {
+    globalThis.fetch = mockFetch;
+    await Promise.all([new Promise(resolve => source.close(resolve)), new Promise(resolve => dest.close(resolve))]);
+  }
+});
+
+test("端点发生重定向时桥接回明确终止错误而非502重试", async () => {
+  nextRedirect = true;
+  const res = await ask(goProfile());
+  assert.equal(res.status, 400);
+  assert.match(res.text, /重定向/);
 });
