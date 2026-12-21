@@ -644,7 +644,8 @@ async function streamSideReply(conversation, thread, assistant, profile) {
       systemPrompt: systemPrompt(conversation, tools, { role: "side", anchor: !!thread.anchor.text }),
       tools,
       reasoning: conversation.reasoning || "",
-      head: history.length
+      head: history.length,
+      conversationId: conversation.id
     };
     const onFrame = () => {
       if (sideThreadId !== thread.id || !sideFollow) return;

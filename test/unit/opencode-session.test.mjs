@@ -1,0 +1,106 @@
+// OpenCode Go 套餐：模型只走 /inference/go 这一路（Console 的 /inference/openai 走余额），且要求每个对话带稳定的 x-opencode-session。
+// 这里验证页面把会话标识按对话带出来，桥接只对 Go 端点加这个头，别家不受影响。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Readable, Writable } from "node:stream";
+import { createRequire } from "node:module";
+import { load } from "./harness.mjs";
+
+const require = createRequire(import.meta.url);
+const createModel = require("../../server/model/index.js");
+const model = createModel({ home: () => "test/.tmp/opencode-session" });
+const chat = model.routes["POST /api/chat"];
+
+let sent = null;
+globalThis.fetch = async (url, init) => {
+  sent = { url: String(url), headers: /** @type {any} */ (init?.headers) || {} };
+  return new Response('data: {"choices":[{"delta":{"content":"好"}}]}\n\ndata: [DONE]\n\n', {
+    headers: { "content-type": "text/event-stream" }
+  });
+};
+
+class Res extends Writable {
+  constructor() {
+    super();
+    this.headersSent = false;
+    this.status = 0;
+    this.headers = {};
+    this.chunks = [];
+  }
+  setHeader(name, value) {
+    this.headers[String(name).toLowerCase()] = value;
+  }
+  writeHead(status, headers = {}) {
+    this.status = status;
+    for (const [name, value] of Object.entries(headers)) this.setHeader(name, value);
+    this.headersSent = true;
+    return this;
+  }
+  _write(chunk, encoding, done) {
+    this.chunks.push(Buffer.from(chunk));
+    done();
+  }
+  get text() {
+    return Buffer.concat(this.chunks).toString("utf8");
+  }
+}
+
+async function ask(profile, extra = {}) {
+  const res = new Res();
+  const body = { profile, messages: [{ role: "user", content: "你好" }], ...extra };
+  await chat(Readable.from([Buffer.from(JSON.stringify(body))]), res);
+  return res;
+}
+
+const GO_BASE = "https://opencode.ai/inference/go/openai/v1";
+const goProfile = (extra = {}) => ({ baseUrl: GO_BASE, model: "deepseek-v4.1-flash", apiKey: "oc_sk_test", ...extra });
+
+test("Go 端点：带着页面给的会话标识发出，同一对话两次相同", async () => {
+  const first = await ask(goProfile(), { sessionId: "ses_yan_abc123" });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(sent.url, `${GO_BASE}/chat/completions`);
+  assert.equal(sent.headers["x-opencode-session"], "ses_yan_abc123");
+  assert.equal(sent.headers.Authorization, "Bearer oc_sk_test");
+  await ask(goProfile(), { sessionId: "ses_yan_abc123" });
+  assert.equal(sent.headers["x-opencode-session"], "ses_yan_abc123", "同一对话重发仍是同一个会话");
+  await ask(goProfile(), { sessionId: "ses_yan_def456" });
+  assert.equal(sent.headers["x-opencode-session"], "ses_yan_def456", "换了对话换会话");
+});
+
+test("Go 端点：页面没给会话标识时兜底一个非空值，不能让上游回 MissingSessionID", async () => {
+  const res = await ask(goProfile());
+  assert.equal(res.status, 200, res.text);
+  assert.match(String(sent.headers["x-opencode-session"] || ""), /^ses_yan_[0-9a-f-]{8,}$/i);
+});
+
+test("Console 余额端点与普通中转不加 Go 的会话头", async () => {
+  await ask(
+    { baseUrl: "https://opencode.ai/inference/openai/v1", model: "deepseek-v4.1-flash", apiKey: "oc_sk_test" },
+    { sessionId: "ses_yan_abc123" }
+  );
+  assert.equal("x-opencode-session" in sent.headers, false);
+  await ask({ baseUrl: "https://relay.test/v1", model: "gpt-x", apiKey: "sk-test" }, { sessionId: "ses_yan_abc123" });
+  assert.equal("x-opencode-session" in sent.headers, false);
+});
+
+test("页面请求体：同一对话的主答与辅助请求共用一个会话标识，不把不可见字符带给上游", async () => {
+  const calls = [];
+  const f = load(["requestChat", `setBridge: fn => { bridgeFetch = async (path, body) => { fn(path, body); return { ok: true }; }; }`]);
+  f.setBridge((path, body) => calls.push({ path, body: JSON.parse(body) }));
+  const profile = { id: "p1", name: "opencode go", model: "deepseek-v4.1-flash", baseUrl: GO_BASE, apiKey: "k", api: "openai" };
+  await f.requestChat(profile, [{ role: "user", content: "问" }], undefined, { conversationId: "c1deadbeef" });
+  await f.requestChat(profile, [{ role: "user", content: "拟题" }], undefined, { conversationId: "c1deadbeef", maxTokens: 100 });
+  await f.requestChat(profile, [{ role: "user", content: "审查" }], undefined, { systemPrompt: "" });
+  assert.equal(calls[0].path, "/api/chat");
+  assert.equal(calls[0].body.sessionId, "ses_yan_c1deadbeef");
+  assert.equal(calls[1].body.sessionId, calls[0].body.sessionId, "同对话的拟题与压缩沿用同一会话");
+  assert.equal(calls[2].body.sessionId, "ses_yan_profile_p1", "不属于对话的请求按模型配置给稳定标识");
+  assert.equal(calls[0].body.profile.sessionId, undefined, "会话标识是单次请求的参数，不混进模型身份");
+});
+
+test("桥接只收安全的会话字符并限长", async () => {
+  await ask(goProfile(), { sessionId: "ses_yan_abc\r\nX-Evil: 1" + "x".repeat(300) });
+  const got = String(sent.headers["x-opencode-session"] || "");
+  assert.ok(got.length <= 128);
+  assert.match(got, /^[\w.-]+$/);
+});

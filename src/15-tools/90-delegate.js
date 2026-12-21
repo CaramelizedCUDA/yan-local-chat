@@ -487,6 +487,7 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
     reasoning: effort,
     // 跑得久了上下文会满：任务说明（续派时连同先前的几趟）之后的往来由 readReply 按需压成工作笔记（见 keepInWindow），帮手接着做
     head: 0,
+    conversationId: conversation.id,
     onFold: busy => {
       const job = requestJob(conversation.id);
       if (job) setJobLabel(conversation, job, busy ? t("帮手正删繁就简") : "");

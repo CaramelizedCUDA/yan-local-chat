@@ -167,7 +167,11 @@ module.exports = function createModel({ home, route = jsonRoute }) {
       apiKey: String(input?.apiKey || "").trim(),
       api: String(input?.api || "")
         .trim()
-        .toLowerCase()
+        .toLowerCase(),
+      // 来自页面的会话标识（OpenCode Go 等要按对话路由的上游用）；只收安全字符并限长，探档位、拟题这些没传的由适配给兜底
+      sessionId: String(input?.sessionId || "")
+        .replace(/[^\w.-]/g, "")
+        .slice(0, 128)
     };
     const provider = providerOf(config);
     if ((provider.needsBaseUrl !== false && !config.baseUrl) || (requireModel && !config.model))
@@ -206,7 +210,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
     try {
       // 大模型请求会绕开总线直连：保留 32 MB 预算，其余接口仍用默认上限。
       const body = await readJson(req, LARGE_REQUEST_LIMIT),
-        { config, provider } = resolveProfile(body.profile, true);
+        // 会话标识随对话请求放在顶层（不混进模型身份，免得影响设置里的身份比较）；连同模型配置一起交给登记
+        { config, provider } = resolveProfile({ ...body.profile, sessionId: body.sessionId }, true);
       meter.model = config.model;
       if (!Array.isArray(body.messages) || !body.messages.length) throw Error("消息不能为空");
       const messages = body.systemPrompt ? [{ role: "system", content: String(body.systemPrompt) }, ...body.messages] : body.messages;

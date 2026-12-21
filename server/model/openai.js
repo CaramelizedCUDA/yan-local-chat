@@ -1,6 +1,7 @@
 "use strict";
 // 言 · OpenAI 兼容接口：沿用 chat.completions 格式，按接口与型号整理思考块、缓存标记、附件、输出上限和思考档位。
 // 硅基流动在设置里单列一档，仍走这一份适配（登记见 index.js）。
+const crypto = require("node:crypto");
 const { claudeModel, markOpenAiCache, stripCacheMarks } = require("./anthropic.js");
 
 // DashScope（通义）兼容模式不认 reasoning_effort，认 enable_thinking + thinking_budget；档位没有可探的枚举，按通用四档列
@@ -12,6 +13,16 @@ const OPENAI_REASONING = /(^|\/)(o\d|gpt-5)/i;
 const SILICONFLOW = config => config.api === "siliconflow" || /siliconflow/i.test(config.baseUrl);
 const SILICONFLOW_EFFORT = /deepseek-v4|glm-5\.2/i;
 const SILICONFLOW_BUDGETS = { minimal: 1024, low: 4096, medium: 8192, high: 16384, xhigh: 32768, max: 32768 };
+// OpenCode Go 套餐的模型只走 /inference/go 这一路（Console 按量付费的 /inference/openai 不动用 Go 额度，余额为空直接 402）；
+// Go 端点还要求每个对话带稳定的 x-opencode-session 才肯路由：缺了回 400 MissingSessionID。会话标识由页面按对话给，没给时兜底随机一个
+const OPENCODE_GO = config => {
+  try {
+    const url = new URL(String(config.baseUrl || "").trim());
+    return /(^|\.)opencode\.ai$/i.test(url.hostname) && /^\/inference\/go(\/|$)/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+};
 
 function endpoint(baseUrl) {
   const url = new URL(String(baseUrl || "").trim());
@@ -43,7 +54,8 @@ module.exports = {
   },
   headers: config => ({
     "Content-Type": "application/json; charset=utf-8",
-    ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {})
+    ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+    ...(OPENCODE_GO(config) ? { "x-opencode-session": String(config.sessionId || `ses_yan_${crypto.randomUUID()}`) } : {})
   }),
   levels(config) {
     if (SILICONFLOW(config)) return SILICONFLOW_EFFORT.test(config.model) ? ["high", "max"] : ["low", "medium", "high", "max"];

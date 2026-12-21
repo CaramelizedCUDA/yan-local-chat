@@ -111,6 +111,7 @@ async function runStreamReply(conversation, assistant, profile, { resume = false
       tools,
       reasoning: conversation.reasoning || "",
       head: headLength,
+      conversationId: conversation.id,
       // 撮要那一步由 keepInWindow 记进行迹（见 60-context.js 的 foldMark），这里只管重画与作业条上的一句
       onFold: busy => {
         setJobLabel(conversation, job, busy ? t("正删繁就简") : "");
