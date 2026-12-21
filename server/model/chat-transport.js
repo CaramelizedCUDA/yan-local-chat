@@ -8,7 +8,14 @@ try {
   version = String(JSON.parse(readFileSync(path.join(__dirname, "../../package.json"), "utf8")).version || "unknown");
 } catch {}
 const CHAT_TRANSPORT_PRESETS = [
-  { origin: "https://opencode.ai", pathPrefix: "/inference/go/", sessionHeader: "x-opencode-session", identifyClient: true }
+  {
+    origin: "https://opencode.ai",
+    pathPrefix: "/inference/go/",
+    sessionHeader: "x-opencode-session",
+    identifyClient: true,
+    modelCatalog: "https://opencode.ai/inference/go/v1/models",
+    modelKindField: "type"
+  }
 ];
 function endpointCapabilities(endpoint) {
   const u = new URL(endpoint);
@@ -34,4 +41,17 @@ function chatTransport(endpoint, config, headers) {
     redirect: "manual"
   };
 }
-module.exports = { chatTransport, endpointCapabilities, sessionValue };
+// Model-list catalogs can likewise be protocol-independent. Only filter when a catalog explicitly describes model kind.
+function catalogModelIds(entries, cap, kind) {
+  if (!entries) return null;
+  const field = cap?.modelKindField;
+  const selected = field
+    ? entries.filter(item => {
+        const type = typeof item === "object" && item ? item[field] : null;
+        // Unknown metadata is not evidence that a chat model is unsupported. Do not guess that it is an image model.
+        return kind === "image" ? type === "image" : !type || type === "chat";
+      })
+    : entries;
+  return selected.map(item => (typeof item === "string" ? item : item?.id || item?.name)).filter(Boolean);
+}
+module.exports = { chatTransport, endpointCapabilities, sessionValue, catalogModelIds };

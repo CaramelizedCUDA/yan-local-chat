@@ -17,7 +17,16 @@ let nextRedirect = false;
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   sent = { url: String(url), headers: /** @type {any} */ (init?.headers) || {}, redirect: init?.redirect };
-  if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+  if (String(url).endsWith("/models"))
+    return Response.json({
+      data: [
+        { id: "m", type: "chat" },
+        { id: "decision", type: "decision" },
+        { id: "embedding", type: "embedding" },
+        { id: "unknown" },
+        { id: "image", type: "image" }
+      ]
+    });
   if (nextRedirect) {
     nextRedirect = false;
     return new Response(null, { status: 307, headers: { Location: "https://relay.test/v1" } });
@@ -186,4 +195,22 @@ test("端点发生重定向时桥接回明确终止错误而非502重试", async
   const res = await ask(goProfile());
   assert.equal(res.status, 400);
   assert.match(res.text, /重定向/);
+});
+
+test("Go 两种协议统一列官方目录，依据明确类型过滤，不用模型名猜用途", async () => {
+  const modelRoute = model.routes["POST /api/models"];
+  for (const api of ["openai", "anthropic"]) {
+    const profile = goProfile({ api, baseUrl: "https://opencode.ai/inference/go/" + api + "/v1" });
+    const res = new Res();
+    await modelRoute(Readable.from([Buffer.from(JSON.stringify({ profile }))]), res);
+    assert.equal(res.status, 200);
+    assert.equal(sent.url, "https://opencode.ai/inference/go/v1/models");
+    assert.deepEqual(JSON.parse(res.text).models, ["m", "unknown"]);
+    const image = new Res();
+    await modelRoute(Readable.from([Buffer.from(JSON.stringify({ profile, kind: "image" }))]), image);
+    assert.deepEqual(JSON.parse(image.text).models, ["image"]);
+  }
+  const res = new Res();
+  await modelRoute(Readable.from([Buffer.from(JSON.stringify({ profile: goProfile({ baseUrl: "https://relay.test/v1" }) }))]), res);
+  assert.deepEqual(JSON.parse(res.text).models, ["m", "decision", "embedding", "unknown", "image"]);
 });

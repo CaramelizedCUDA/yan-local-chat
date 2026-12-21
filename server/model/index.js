@@ -13,7 +13,7 @@ const { finished } = require("node:stream/promises");
 const { sendJson, readJson, jsonRoute, requestSignal, stamp, LARGE_REQUEST_LIMIT } = require("../http.js");
 const { readLimitedBytes, ERROR_BODY_LIMIT } = require("../web.js");
 const fetchUpstream = require("./upstream.js");
-const { chatTransport } = require("./chat-transport.js");
+const { chatTransport, endpointCapabilities, catalogModelIds } = require("./chat-transport.js");
 const openai = require("./openai.js");
 const anthropic = require("./anthropic.js");
 const { hinted } = require("./chatgpt.js");
@@ -180,7 +180,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
   // 列模型；接口没给出列表（不是 { data } 或 { models } 的样子）回 null。kind 为 image 时列画图的（专司里的生图）
   async function listModels(provider, config, kind = "", signal = null) {
     if (provider.models) return provider.models(config, signal);
-    const response = await fetchUpstream(provider.modelsUrl(config, kind), {
+    const cap = endpointCapabilities(config.baseUrl);
+    const response = await fetchUpstream(cap?.modelCatalog || provider.modelsUrl(config, kind), {
       headers: await provider.headers(config),
       // 页面关了或点了别处，这一趟不该再占到超时；与生图、对话同一口径
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
@@ -191,7 +192,7 @@ module.exports = function createModel({ home, route = jsonRoute }) {
     if (truncated) throw Error(`模型列表过大（超过 ${LIST_LIMIT / 1024 / 1024} MB），不再往下读`);
     const data = /** @type {any} */ (JSON.parse(new TextDecoder().decode(buffer)));
     const list = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : null;
-    return list && list.map(item => (typeof item === "string" ? item : item?.id || item?.name)).filter(Boolean);
+    return catalogModelIds(list, cap, kind);
   }
 
   const handleTest = jsonRoute(async (body, req, res) => {
