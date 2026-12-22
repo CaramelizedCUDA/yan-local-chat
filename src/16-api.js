@@ -765,7 +765,7 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
           }
           if (json.usage) assistant.usage = withCached(json.usage);
         }
-        if (failure) throw Error(failure);
+        if (failure) throw streamFailure(failure, json.error);
       }
       if (done) break;
       // 即使连续不断有字节（read 从不阻塞），同样在宽限到时退出并收掉流。
@@ -783,6 +783,16 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
   }
   inkReveal.delete(assistant.id);
   closed = true; // 之后迟到的帧一律作废：后台标签页里 rAF 会攒到切回来才跑，那时收尾已把图表画好，再用 suppressViz 重绘会把它们打回占位
+}
+function streamFailure(message, error) {
+  const status = modelErrorStatus(error),
+    code = modelErrorCode(error);
+  return Object.assign(
+    Error(message),
+    status === null
+      ? {}
+      : { streamRetry: retryableStatus(status), ...(code === "context_length_exceeded" ? { finish: "context_length" } : {}) }
+  );
 }
 function normalizeContent(content) {
   if (typeof content === "string") return content;
