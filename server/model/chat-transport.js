@@ -3,6 +3,7 @@
 const { randomUUID, createHash } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
+const { scopedChatTransport } = require("../../src/00-chat-transport.js");
 let version = "unknown";
 try {
   version = String(JSON.parse(readFileSync(path.join(__dirname, "../../package.json"), "utf8")).version || "unknown");
@@ -28,8 +29,15 @@ function sessionValue(raw) {
   return s ? "ses_yan_" + createHash("sha256").update(s).digest("hex") : "ses_yan_" + randomUUID();
 }
 function chatTransport(endpoint, config, headers) {
-  const cap = endpointCapabilities(endpoint);
-  if (!cap) return { headers };
+  const known = endpointCapabilities(endpoint),
+    declared = scopedChatTransport(config.chatTransport, config.baseUrl, config.api);
+  if (!known && !declared) return { headers };
+  // 即使有声明也只发往实际配置的源；内置预设照旧（ChatGPT 的订阅客户端不属于可配端点）。
+  if (declared && new URL(declared.baseUrl).origin !== new URL(endpoint).origin) throw Error("会话能力只能发往当前配置端点");
+  const cap = {
+    sessionHeader: declared?.sessionHeader || known?.sessionHeader,
+    identifyClient: declared?.identifyClient || known?.identifyClient
+  };
   return {
     headers: {
       ...headers,

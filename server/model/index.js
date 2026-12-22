@@ -170,7 +170,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
         .trim()
         .toLowerCase(),
       // 来自页面的会话标识；出站端点能力负责规范化并选择是否发送
-      sessionId: String(input?.sessionId || "")
+      sessionId: String(input?.sessionId || ""),
+      chatTransport: input?.chatTransport
     };
     const provider = providerOf(config);
     if ((provider.needsBaseUrl !== false && !config.baseUrl) || (requireModel && !config.model))
