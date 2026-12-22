@@ -245,7 +245,9 @@ function savedName(name) {
   return dot < 0 ? clean(name) : `${clean(name.slice(0, dot))}.${clean(name.slice(dot + 1))}`;
 }
 /**
- * 页面递来的是几项选择（{ browser }），这里拼成起服务的那一整条；家当一律落在「游目」目录，本机文件一律许开（执事做的网页要自己开来看）
+ * 页面递来的是几项选择（{ browser }），这里拼成起服务的那一整条；家当一律落在「游目」目录。
+ * 不传 --allow-unrestricted-file-access：否则执事可经 file:// 读取存储根下的配置、登录令牌等本机敏感文件，绕过存储根（screenStorePath）与沙箱限制；
+ * 人在游目地址栏或工作区开本机文件（含摊开的文档页）走 CDP 直连，不受影响，执事测自建页面照常起本机开发服务或用工作区预览。
  * @param {{ browser?: string }} stage
  * @param {string} root
  */
@@ -254,7 +256,7 @@ function builtinConfig(stage, root) {
     browser = BROWSERS.includes(String(stage?.browser)) ? String(stage.browser) : "msedge";
   return {
     command: process.execPath,
-    args: [at.cli, "--browser", browser, "--user-data-dir", at.profile, "--output-dir", at.output, "--allow-unrestricted-file-access"],
+    args: [at.cli, "--browser", browser, "--user-data-dir", at.profile, "--output-dir", at.output],
     cwd: at.work,
     env: browser === "chromium" ? { PLAYWRIGHT_BROWSERS_PATH: at.engine } : {}
   };
