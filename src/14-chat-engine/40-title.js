@@ -36,7 +36,8 @@ async function maybeAutoTitle(conversation, profile) {
     const response = await requestChat(profile, [{ role: "user", content: ask }], AbortSignal.timeout(120000), {
       maxTokens: 4000,
       systemPrompt: instruction,
-      reasoning: conversation.reasoning ? "low" : ""
+      reasoning: conversation.reasoning ? "low" : "",
+      conversationId: conversation.id
     });
     if (!response.ok) return;
     const temp = await readAside(response, profile, instruction + "\n\n" + ask, scope);

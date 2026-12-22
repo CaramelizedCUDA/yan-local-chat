@@ -135,7 +135,8 @@ async function compactContext(c, { auto = false, before = null, profile = active
         profile,
         prompt("assistant.compact", { transcript }),
         signal ? AbortSignal.any([signal, timeout]) : timeout,
-        c.reasoning
+        c.reasoning,
+        c.id
       );
     await applyCompaction(c, source, stamp, summary);
     c.updatedAt = now();
@@ -158,12 +159,13 @@ async function compactContext(c, { auto = false, before = null, profile = active
   }
 }
 // 请模型把一段文字压成摘要：前文压缩与轮内压缩共用。不带系统提示；输出上限不另给，随平时的走；花的墨记在模型上
-/** @param {Profile} profile */
-async function summarize(profile, ask, signal, reasoning = "") {
+/** @param {Profile} profile @param {string} [conversationId] 摘要是为哪段对话做的，随请求带上同一会话标识 */
+async function summarize(profile, ask, signal, reasoning = "", conversationId = "") {
   const scope = bootstrap.store;
   const response = await requestPatiently(profile, [{ role: "user", content: ask }], signal, {
     systemPrompt: "",
-    reasoning: reasoning ? "low" : ""
+    reasoning: reasoning ? "low" : "",
+    conversationId
   });
   if (!response.ok) throw Error(await describeResponseError(response));
   const temp = await readAside(response, profile, ask, scope);
@@ -400,7 +402,8 @@ async function keepInWindow(profile, history, signal, overrides, { overflow = fa
       profile,
       prompt("assistant.fold", { task, transcript: foldTranscript(region, window ? window * 0.5 : CONTEXT_HEAVY) }),
       AbortSignal.any([signal, AbortSignal.timeout(300000)]),
-      overrides.reasoning
+      overrides.reasoning,
+      overrides.conversationId
     );
     history.splice(head, cut - head, ...noteMessages(note));
     if (mark) Object.assign(mark, { status: "done", note, fold: { ...mark.fold, to: note.length } });

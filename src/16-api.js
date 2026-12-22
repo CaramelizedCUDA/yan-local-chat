@@ -376,6 +376,27 @@ async function probeReasoningLevels(profile, force = false) {
   }
 }
 /** @param {Profile} profile */
+function profileChatTransport(profile) {
+  try {
+    return scopedChatTransport(profile.chatTransport, profile.baseUrl, profileApi(profile));
+  } catch {
+    return null;
+  }
+}
+/** @param {Profile} profile */
+function configureChatTransport(profile, header, identifyClient) {
+  // 没有声明、声明无效或超出作用域时，不留着先前的能力暗中继续发头。
+  delete profile.chatTransport;
+  const raw = String(header || "").trim(),
+    normalized = sessionHeaderName(raw),
+    scope = chatTransportScope(profile.baseUrl, profileApi(profile));
+  if (!raw && !identifyClient) return true;
+  if (!scope || (raw && !normalized)) return false;
+  profile.chatTransport = { ...scope, sessionHeader: normalized, identifyClient: !!identifyClient };
+  return true;
+}
+
+/** @param {Profile} profile */
 async function requestChat(profile, messages, signal, overrides = {}) {
   // 温度与输出上限同一条规矩：模型设置里留空就不传，由接口定——有的接口（OpenAI 的推理模型）只认默认值，传了反倒 400
   const parameters = {
@@ -396,7 +417,22 @@ async function requestChat(profile, messages, signal, overrides = {}) {
     // probe 是探档位时故意送的、不存在的一档，原样送出去让接口报错（见 probeReasoningLevels）
     ...(overrides.reasoning === "probe" ? { reasoning_effort: "probe" } : reasoningFields(profile, overrides.reasoning))
   };
-  return bridgeFetch("/api/chat", JSON.stringify({ profile: profileForRequest(profile), ...parameters, ...extras }), signal);
+  // 会话标识：同一对话的主答、旁注、帮手、拟题与压缩带同一个，供 OpenCode Go 这类要按对话路由的上游用（见 server/model/openai.js）；
+  // 不属于某个对话的请求（审查、探档位）按模型配置给一个稳定的，不每次换
+  const sessionId =
+    overrides.sessionId ||
+    (overrides.conversationId ? `ses_yan_${overrides.conversationId}` : profile.id ? `ses_yan_profile_${profile.id}` : "");
+  const transport = profileChatTransport(profile);
+  return bridgeFetch(
+    "/api/chat",
+    JSON.stringify({
+      profile: { ...profileForRequest(profile), ...(transport ? { chatTransport: transport } : {}) },
+      ...parameters,
+      ...extras,
+      ...(sessionId ? { sessionId } : {})
+    }),
+    signal
+  );
 }
 /** @param {Endpoint} profile */
 function profileForRequest(profile) {
