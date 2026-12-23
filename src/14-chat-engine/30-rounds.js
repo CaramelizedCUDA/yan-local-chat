@@ -299,6 +299,8 @@ function rememberSentHistory(history, profile) {
 }
 /** 请求被拒、报错说起思考或多出的字段：去掉送回的思绪，有可去的才算数 @param {Profile} profile */
 function dropThoughtEcho(history, profile, message, overrides) {
+  // 要求回传思考时不能删字段重试，更不能把端点记为拒收思考。
+  if (/reasoning_content.+must be passed back/i.test(message)) return false;
   if (!/reasoning|thinking|signature|extra|unrecognized|additional|unknown|not permitted/i.test(message)) return false;
   let dropped = false;
   for (const [i, item] of history.entries()) {
