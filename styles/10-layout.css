@@ -38,8 +38,7 @@ html[data-sidebar="collapsed"] .sidebar .wide {
     transform 0.3s var(--ease-lay);
 }
 /* 侧栏顶上一行：标识即当前的态——对谈一笔言、执事一笔行（设计稿/156 丙），与下面翻页、卷宗、分组同一路笔意，停在它们那一列的中线上，
-   展开收起都不挪。收起时不另留一枚 ›：指上标识，它换成 ›，点即展开。
-   落选：甲收起时 › 占顶行、标识落到下一行（展开收起之间下面各入口要上下挪一行）；原先大字「言」下一行「对谈 /［行］执事」（言既是名又是一态，两态不对账） */
+   收起后双字纵排，展开按钮单独占一行。 */
 .brand-row {
   position: relative;
   height: 34px;
@@ -48,6 +47,7 @@ html[data-sidebar="collapsed"] .sidebar .wide {
   margin-bottom: 18px;
 }
 .brand-mark {
+  padding: 0;
   position: relative;
   width: 26px;
   height: 26px;
@@ -91,18 +91,48 @@ html[data-sidebar="collapsed"] .sidebar .wide {
     background var(--dur-quick),
     opacity var(--dur-quick);
 }
-/* 收起时 › 叠在标识上、平时不露；指上这一行，标识淡去、› 浮出，点它即展开。left 5px 时它 30px 宽的中线正对标识 */
+.brand-row #openFleet {
+  margin-left: 21px;
+}
+.brand-mark[aria-pressed="false"]:not(:hover) {
+  opacity: .5;
+}
+.brand-mark[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: -6px;
+  left: 8px;
+  width: 10px;
+  height: 2px;
+  background: var(--rouge);
+  border-radius: 100%;
+}
+.sidebar.collapsed .brand-row {
+  flex-direction: column;
+  width: 40px;
+  height: auto;
+  gap: 16px;
+}
+.sidebar.collapsed .brand-mark, .sidebar.collapsed #openFleet {
+  margin-left: 0;
+}
 .sidebar.collapsed .collapse-btn {
-  left: 5px;
-  opacity: 0;
+  position: static;
+  order: -1;
 }
-.sidebar.collapsed .brand-row:hover .collapse-btn,
-.sidebar.collapsed .collapse-btn:focus-visible {
+.sidebar:not(.in-fleet) #fleetOverview,
+.sidebar.in-fleet :is(#newChat, #openLibrary, #openGroups) {
+  display: none;
+}
+.sidebar.in-fleet.collapsed #history {
+  width: 40px;
+  padding: 0;
   opacity: 1;
+  pointer-events: auto;
+  transform: none;
 }
-.sidebar.collapsed .brand-row:hover .brand-mark,
-.sidebar.collapsed .brand-row:has(.collapse-btn:focus-visible) .brand-mark {
-  opacity: 0;
+.sidebar.in-fleet.collapsed :is(.history-head, .history-search-wrap, #history > :not(.fleet-bot-row), .fleet-bot-main) {
+  display: none;
 }
 .rail-btn {
   display: flex;

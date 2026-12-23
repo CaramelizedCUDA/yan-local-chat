@@ -369,6 +369,12 @@ function brushFine(points, parts = 6) {
 const BRUSH_DROP = "M-6 -8.5Q-2.5 -8.5 3.5 -2.5Q8.5 2.5 6 6.5Q3.5 9.8 -.4 6.6Q-3 4 -4.4 -1.5Q-5.2 -5 -6 -8.5Z";
 /** @type {Record<string, () => string>} */
 const BRUSH_MARKS = {
+  卯: () =>
+    `<path class="zhu" transform="translate(35 22) rotate(-24) scale(.84)" d="${BRUSH_DROP}"/>` +
+    brushStroke(brushFine([42, 27, 34, 31, 24, 34, 26, 37, 25, 49, 24, 57, 32, 53, 40, 47]), 6.3, { tail: 0.22 }) +
+    brushStroke(brushFine([42, 36, 43, 44, 40, 59, 34, 70, 25, 77]), 6.6) +
+    brushStroke(brushFine([51, 31, 66, 26, 78, 26, 77, 35, 75, 52, 71, 59, 63, 54]), 6.4, { tail: 0.2 }) +
+    brushStroke(brushFine([55, 32, 57, 40, 56, 62, 55, 79]), 6.7, { tail: 0.28 }),
   // 草书连写，三横一路折回、收笔出锋，口化在笔势里；上面一点朱。急弯处笔形自交留个破口，补一点墨
   言: () =>
     `<path class="zhu" transform="translate(50 23) scale(.9)" d="${BRUSH_DROP}"/>` +

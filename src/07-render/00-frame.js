@@ -12,6 +12,8 @@ function render(shouldScroll = false) {
     c.unread = false;
     saveStoreSoon();
   }
+  const thread = $("#botThread");
+  if (thread && (page || thread.dataset.conversation !== c?.id)) closeBotThread();
   renderHeader();
   renderHistory();
   syncDocumentTitle();
@@ -25,16 +27,13 @@ function render(shouldScroll = false) {
   $("#composerArea").classList.toggle("hidden", page || !c);
   $("#openLibrary").classList.toggle("active", library);
   $("#openGroups").classList.toggle("active", groups);
-  $("#openFleet").classList.toggle("active", fleet);
-  // 点卯模式是一个有来有回的世界：侧栏头换成「名册」，言标成为回到对谈的门
-  const lens = typeof fleetMode === "function" && fleetMode();
-  const headLabel = $(".history-head > span");
-  if (headLabel) headLabel.textContent = lens ? t("名册") : t("对话历史");
-  const brand = $("#brandMark");
-  if (brand) {
-    brand.classList.toggle("brand-exit", lens);
-    brand.title = lens ? t("回到对谈") : "";
-  }
+  const lens = fleetMode();
+  $("#sidebar").classList.toggle("in-fleet", lens);
+  $("#brandMark").setAttribute("aria-pressed", String(!lens));
+  $("#brandMark").title = lens ? t("回到 Agent 对话") : t("Agent 对话");
+  $("#openFleet").setAttribute("aria-pressed", String(lens));
+  $("#fleetOverview").classList.toggle("active", fleet);
+  $(".history-head > span").textContent = lens ? t("名册") : t("对话历史");
   renderGroupsCount();
   if (library) renderLibrary();
   else if (groups) renderGroupsPage();

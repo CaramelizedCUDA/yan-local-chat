@@ -120,7 +120,7 @@ function renderConversation(shouldScroll = false) {
   }
   const dry = conversationDry(c);
   $("#chatInput").disabled = dry;
-  $("#chatInput").placeholder = dry ? t("余墨已尽，换个模型再续") : t("续言于此");
+  if (dry) $("#chatInput").placeholder = t("余墨已尽，换个模型再续");
   renderSendButtons();
   if (shouldScroll || !snapshot) {
     followBottom = true;
@@ -291,7 +291,55 @@ function noteMarkHtml(message) {
     : "";
 }
 // 用户消息与上下文分隔的整条 HTML；回复另有画法（见 07-paint.js）
-/** @param {Message} message */
+function letterBot(peer) {
+  const bots = allBots();
+  return bots.find(bot => bot.id === peer) || bots.find(bot => bot.name === peer);
+}
+function letterIdentity(peer) {
+  const bot = letterBot(peer), name = bot?.name || peer || t("未知发件人");
+  return `<i aria-hidden="true" class="letter-seal${bot?.role === "chief" ? " chief" : ""}">${escapeHtml(Array.from(name).pop())}</i>${escapeHtml(name)}`;
+}
+function botMailHtml(peer, key, outgoing) {
+  return `<button type="button" class="bot-letter" data-letter-key="${escapeHtml(key)}" title="${t("查看双方往来")}">${outgoing ? t("已发消息给") : t("收到消息：")}<b data-letter-peer="${escapeHtml(peer)}">${letterIdentity(peer)}</b></button>`;
+}
+function stepLetter(step) {
+  if (step.name === "fleet_send" && step.status === "done") {
+    const { args } = parseToolArguments(step.arguments);
+    if (args?.message) return { peer: args.bot, text: String(args.message), outgoing: true, task: args.taskId };
+  } else if (step.name === "user_note" && step.mailId && step.note) {
+    return { peer: step.mailFrom, text: step.note, outgoing: false };
+  }
+}
+function botMailParts(steps) {
+  const parts = [];
+  for (const step of steps) {
+    const letter = stepLetter(step);
+    if (!letter) continue;
+    const html = botMailHtml(letter.peer, step.id, letter.outgoing);
+    parts.push({ key: "letter:" + step.id, sig: html, html: () => html });
+  }
+  return parts;
+}
+// 只读当前对话这一侧的收发记录，同一封信不会因双方各存一份而重复。
+function botLetters(messages, peer) {
+  const letters = [], partner = letterBot(peer);
+  function add(key, timestamp, letter) {
+    if (letter.peer !== peer && (!partner || letterBot(letter.peer) !== partner)) return;
+    const envelope = !letter.outgoing && /^［信 · (.*?)］\r?\n/.exec(letter.text);
+    const task = envelope ? envelope[1].split(" · ").filter(s => !s.startsWith("寄件 ")).join(" · ") : letter.task;
+    letters.push({ key, timestamp, outgoing: letter.outgoing, task, text: envelope ? letter.text.slice(envelope[0].length) : letter.text });
+  }
+  for (const m of messages) {
+    for (const item of m.relay || []) {
+      if (item.kind === "mail") add(m.id, m.timestamp, { peer: item.title, outgoing: false, text: m.content });
+    }
+    for (const step of m.steps || []) {
+      const letter = stepLetter(step);
+      if (letter) add(step.id, step.startedAt || m.timestamp, letter);
+    }
+  }
+  return letters;
+}
 // 帮手的回报（或候到了：后台指令结束、时刻到）另起的一问：不是用户的话，画成一道细线——谁回来了，点名字开它的那一趟
 // （候回到挂它的那一步；迟到的名后淡墨写迟了多久）。几条一起回来（桥接重启，几条后台同时止）每条一道，叠着排（设计稿/133 乙）
 /** @param {Message} message */
@@ -301,6 +349,7 @@ function relayHtml(message, branch = null) {
     lines = items.length
       ? items
           .map(item => {
+            if (item.kind === "mail") return botMailHtml(item.title, message.id, false);
             const { seal, name, gist } = relayLabel(item),
               tail = gist ? `<span class="relay-gist" title="${escapeHtml(gist)}">${escapeHtml(gist)}</span>` : "";
             return line(

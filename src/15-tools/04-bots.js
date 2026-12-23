@@ -38,6 +38,13 @@ async function syncBots(signal) {
   if (typeof renderHistory === "function" && $("#history")) renderHistory();
   // 开页恢复的正是一段名册位会话时，首画常赶在名册回来前：到位后把头卡补上，别让信息台入口凭空缺席
   if (typeof renderBotHead === "function" && typeof currentConversation === "function" && view === "chat") renderBotHead(currentConversation());
+  // 首画可能早于名册，补上信件两端的名字和印记。
+  if (typeof document !== "undefined") {
+    for (const el of document.querySelectorAll("[data-letter-peer]")) {
+      const peer = el.getAttribute("data-letter-peer");
+      el.innerHTML = letterIdentity(peer);
+    }
+  }
   return bots;
 }
 function allBots() {

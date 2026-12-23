@@ -39,7 +39,10 @@ function renderSendButtons() {
     b.setAttribute("aria-busy", String(sendPreparing));
   });
   const input = $("#chatInput");
-  if (input && !input.disabled) input.placeholder = t("续言于此"); // 生成中也不换提示语，能插言这件事由印上的「寄」示意
+  if (input && !input.disabled) {
+    const recipient = fleetMode() && botOf(currentConversation());
+    input.placeholder = recipient ? t`给${recipient.name}发消息` : t("续言于此");
+  }
 }
 
 // 输入：欢迎页的提示词、两处输入框（回车发送、粘贴图片）、输入区高度、引文

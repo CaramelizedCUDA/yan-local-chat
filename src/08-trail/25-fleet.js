@@ -22,7 +22,7 @@ function exitFleetMode() {
 }
 const FLEET_ROLE_SEAL = { chief: "主", lead: "房", worker: "工", helper: "帮" },
   FLEET_STATE_TEXT = { running: "在跑", waiting: "候批", stopped: "已叫停", idle: "闲着", unknown: "认不得" };
-// bot 模式侧栏的选中册：点哪只，下面就列哪只的对话与差遣。不存盘——刷新后回默认（主簿优先）
+let agentReturnId = "";
 let fleetPick = "",
   fleetTimerCache = [];
 /** 当前选中的那只：主区正开着哪只的会话（含换段退下的旧段）就是哪只——名册与主区是同一个世界，
@@ -135,13 +135,13 @@ async function enrollChief() {
   }
   openConversation(c.id);
 }
-// 侧栏钮上的数：有待定夺的只数它（要人看的才亮），否则记名册总数
+// 只提示待批准的成员，名册总数留在总览。
 function renderFleetBadge() {
   const el = $("#fleetCount");
   if (!el) return;
   const bots = allBots(),
     waiting = bots.filter(bot => sessionDriver(bot).status(bot.activeConversationId).waitingApproval).length;
-  el.textContent = waiting ? String(waiting) : bots.length ? String(bots.length) : "";
+  el.textContent = waiting ? String(waiting) : "";
   el.classList.toggle("awaiting", waiting > 0);
 }
 function openFleetPage() {
@@ -155,21 +155,67 @@ function closeFleetPage() {
   view = "chat";
   render();
 }
+let letterOrigin;
+function closeBotThread() {
+  $("#botThread")?.remove();
+  letterOrigin?.focus({ preventScroll: true });
+  letterOrigin = null;
+}
+function openBotThread(button) {
+  const c = currentConversation(), owner = botOf(c), peer = button.querySelector("[data-letter-peer]").dataset.letterPeer;
+  const letters = botLetters(c.messages, peer), index = letters.findIndex(letter => letter.key === button.dataset.letterKey);
+  if (index < 0) return;
+  const self = owner?.id || t("本方"), thread = document.createElement("section");
+  thread.id = "botThread";
+  thread.dataset.conversation = c.id;
+  thread.setAttribute("aria-label", t("往来消息"));
+  const identity = id => `<b data-letter-peer="${escapeHtml(id)}">${letterIdentity(id)}</b>`;
+  thread.innerHTML = `<header>${identity(self)}<span>⇄</span>${identity(peer)}</header>
+    <div class="letter-scroll" tabindex="0">${letters.map(letter =>
+      `<article class="${letter.outgoing ? "sent" : "received"}">
+        <div class="letter-meta">${identity(letter.outgoing ? self : peer)} ${letter.task ? escapeHtml(letter.task) : ""} · ${escapeHtml(formatDay(letter.timestamp))} ${formatTime(letter.timestamp)}</div>
+        <div class="markdown">${renderMarkdown(letter.text)}</div>
+      </article>`).join("")}</div>
+    <button type="button">${t("关闭")}</button>`;
+  letterOrigin = button;
+  $(".main").append(thread);
+  thread.lastElementChild.addEventListener("click", closeBotThread);
+  const list = thread.querySelector(".letter-scroll");
+  list.focus({ preventScroll: true });
+  const target = list.children[index];
+  list.scrollTop = target.getBoundingClientRect().top - list.getBoundingClientRect().top - Math.max(0, (list.clientHeight - target.clientHeight) / 2);
+}
+defineLayer({ name: "bot-thread", rank: 60, open: () => !!$("#botThread"), close: closeBotThread });
 function bindFleetEvents() {
-  // 卯的三态：滤镜外点它进滤镜看总览；滤镜内看着会话点它回总览；总览上再点脱出滤镜回对谈
-  $("#openFleet").onclick = () => {
-    if (!fleetMode()) return openFleetPage();
-    if (!fleetPageOpen()) return openFleetPage();
-    exitFleetMode();
-    closeFleetPage();
-  };
-  // 言标：bot 模式里的回程门——不管正看着总览还是哪只的会话，一律脱出滤镜回对谈
-  $("#brandMark").addEventListener("click", () => {
-    if (!fleetMode()) return;
-    exitFleetMode();
-    if (fleetPageOpen()) closeFleetPage();
-    else render();
+  $("#messages").addEventListener("click", event => {
+    const button = event.target.closest(".bot-letter");
+    if (button) openBotThread(button);
   });
+  const fleetButton = $("#openFleet");
+  fleetButton.insertAdjacentHTML("afterbegin", brushMark("卯"));
+  $("#fleetOverview").onclick = openFleetPage;
+  fleetButton.onclick = () => {
+    if (fleetMode() && view === "chat" && botOf(currentConversation())) return;
+    if (fleetPageOpen()) fleetPick = fleetSelected()?.id || "";
+    if (!fleetMode()) {
+      agentReturnId = currentId || "";
+      toggleHistorySearch(false);
+      enterFleetMode();
+    }
+    const bots = allBots(),
+      bot = bots.find(item => item.id === fleetPick) || bots.find(item => item.role === "chief") || bots[0];
+    if (!bot || !store.conversations.some(c => c.id === bot.activeConversationId)) return openFleetPage();
+    openConversation(bot.activeConversationId);
+    void syncBots().then(renderFleetBadge);
+  };
+  $("#brandMark").onclick = () => {
+    if (!fleetMode()) return;
+    fleetPick = fleetSelected()?.id || "";
+    toggleHistorySearch(false);
+    exitFleetMode();
+    const previous = store.conversations.find(c => c.id === agentReturnId);
+    openConversation(previous?.id || null);
+  };
   $("#fleetPageBody").addEventListener("click", event => {
     if (event.target.closest("[data-fleet-enroll]")) {
       void enrollChief();

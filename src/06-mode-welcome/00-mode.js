@@ -48,8 +48,8 @@ function workRoot(c) {
 }
 // 侧栏顶上的标识即当前的态：对谈是一笔言、执事是一笔行（设计稿/156 丙），不再另写「对谈 / 执事」；改态的入口是目录签
 function renderModeSwitch() {
-  const mode = workMode() ? "work" : "chat",
-    mark = $("#brandMark");
+  const mark = $("#brandMark"),
+    mode = fleetMode() ? mark?.dataset.mode || "chat" : workMode() ? "work" : "chat";
   if (!mark || (mark.dataset.mode === mode && mark.childElementCount)) return;
   const previous = /** @type {SVGElement|null} */ (mark.querySelector?.("svg.brush:not(.brand-mark-old)") || null),
     animate =

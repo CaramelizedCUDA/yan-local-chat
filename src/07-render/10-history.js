@@ -205,7 +205,7 @@ ${fold ? t("展开") : t("收起")}" aria-expanded="${fold ? "false" : "true"}">
   };
   const nodePart = node => (node.kind === "repo" ? repoPart(node) : node.kind === "set" ? setPart(node) : node.kind === "bot" ? botPart(node) : itemPart(node.c));
   // bot 模式（没在查找时）：侧栏不是会话分组而是名册本身——角色行（是谁/干什么/现在怎样），
-  // 选中的那只名下跟它的对话与派出的帮手。查找时回落平铺，照通用路径走
+  // 当前段由成员直接打开，旧段和派出的帮手另列。查找时回落平铺。
   if (fleetOnly && !query) {
     renderingHistory = true;
     try {
@@ -267,8 +267,6 @@ ${fold ? t("展开") : t("收起")}" aria-expanded="${fold ? "false" : "true"}">
 }
 
 // ---------- bot 模式的侧栏：名册是角色，不是任务 ----------
-// 每行只放「是谁 / 干什么 / 现在怎样」：记忆数、长期任务数、在跑数、上下文做副信息（原型注语）。
-// 数不着的宁缺毋谎：冷段没装进页面时，在跑与上下文宁可不显示，也不编一个。
 const FLEET_ROLE_TAG = { chief: "全权", lead: "房长", worker: "书吏", helper: "帮手" };
 function fleetBriefOf(bot) {
   const line = String(bot.instructions || "").split("\n").map(x => x.trim()).find(Boolean);
@@ -319,24 +317,24 @@ function fleetSidebarParts(itemPart, sorted) {
     ordered = chief ? [chief, ...bots.filter(bot => bot !== chief)] : bots;
   for (const bot of ordered) {
     const sealChar = escapeHtml((bot.name || "").trim().slice(-1) || FLEET_ROLE_SEAL[bot.role] || "卯"),
-      tag = FLEET_ROLE_TAG[bot.role] || "",
-      brief = fleetBriefOf(bot),
-      vitals = fleetVitalLine(bot),
-      on = selected && bot.id === selected.id,
-      featured = bot === chief;
-    const html = `<div class="fleet-bot-row${featured ? " featured" : ""}${on ? " selected" : ""}" data-bot="${escapeHtml(bot.id)}" role="button" tabindex="0" title="${escapeHtml(bot.id)}"><span class="fleet-bot-seal" aria-hidden="true">${sealChar}</span><span class="fleet-bot-main"><span class="fleet-bot-namerow"><span class="fleet-bot-name">${escapeHtml(bot.name || bot.id)}</span>${tag ? `<span class="fleet-bot-role">${t(tag)}</span>` : ""}</span>${brief ? `<span class="fleet-bot-brief">${escapeHtml(brief)}</span>` : ""}<span class="fleet-bot-vitals">${escapeHtml(vitals)}</span></span></div>`;
-    parts.push({ key: `fleet-bot:${bot.id}`, sig: html, html: () => html, paint: el => { const fresh = elementFrom(html); el.className = fresh.className; if (el.innerHTML !== fresh.innerHTML) el.innerHTML = fresh.innerHTML; } });
+      featured = bot === chief,
+      on = !fleetPageOpen() && bot.id === selected?.id,
+      active = sorted.find(c => c.id === bot.activeConversationId),
+      state = sessionDriver(bot).status(bot.activeConversationId),
+      last = active?.messages?.findLast(m => m.role === "assistant" && typeof m.content === "string" && m.content.trim()),
+      brief = state.waitingApproval ? t("等待你批准") : state.state === "running" ? t("正在执行") :
+        featured ? t("统筹差事") : last?.content.trim().slice(0, 80) || active?.title || t(FLEET_ROLE_TAG[bot.role] || "成员"),
+      name = escapeHtml(bot.name || bot.id);
+    const html = `<button class="fleet-bot-row${featured ? " featured" : ""}${on ? " selected" : ""}" data-bot="${escapeHtml(bot.id)}" title="${name}"><span class="fleet-bot-seal" aria-hidden="true">${sealChar}</span><span class="fleet-bot-main"><span class="fleet-bot-name">${name}</span><span class="fleet-bot-brief${state.waitingApproval ? " awaiting" : ""}">${escapeHtml(brief)}</span></span></button>`;
+    parts.push({ key: `fleet-bot:${bot.id}`, sig: html, html: () => html, paint: el => { const fresh = elementFrom(html); el.className = fresh.className; el.title = fresh.title; if (el.innerHTML !== fresh.innerHTML) el.innerHTML = fresh.innerHTML; } });
   }
   if (!selected) return parts;
-  // —— 选中那只得对话 ——
-  const label = t`「${selected.name}」的对话`;
-  parts.push({ key: "fleet-sect-convs", sig: label, html: () => `<div class="fleet-side-label">${escapeHtml(label)}</div>` });
-  const convs = sorted.filter(c => {
-    const o = botOf(c);
-    return o && o.id === selected.id;
-  });
-  if (!convs.length) parts.push({ key: "fleet-no-conv", sig: "0", html: () => `<div class="fleet-side-empty">${t("还没有会话")}</div>` });
-  else for (const c of convs) parts.push(itemPart(c));
+  const older = sorted.filter(c => c.id !== selected.activeConversationId && botOf(c)?.id === selected.id);
+  if (older.length) {
+    const label = t`「${selected.name}」的历史对话`;
+    parts.push({ key: "fleet-sect-convs", sig: label, html: () => `<div class="fleet-side-label">${escapeHtml(label)}</div>` });
+    for (const c of older) parts.push(itemPart(c));
+  }
   // —— 它派出的 session：行迹里的差遣步骤（断着等人续的、正跑着的在前） ——
   const crew = fleetCrewOf(selected);
   if (crew.length) {

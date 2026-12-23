@@ -181,6 +181,7 @@ function paintBlock(block, message, o) {
   }
   const drafting = !work && streaming ? draftingLabel(message) : "";
   if (drafting) parts.push(draftingPart(drafting));
+  if (message.steps?.length) parts.push(...botMailParts(message.steps));
   const note = assistantNoteHtml(message);
   if (note) parts.push({ key: "note", sig: note, enter: true, html: () => note });
   const deliver = deliverablesHtml(message);
