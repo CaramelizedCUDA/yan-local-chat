@@ -261,12 +261,34 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     onSkipped = (/** @type {string} */ _rel) => {},
     legacyGlobstar = false
   ) {
-    const skipped = skip().map(dir => path.resolve(dir));
+    // 跳过的一处按真实路径比；但走的起点可能经链接进来（macOS 的 /var → /private/var），
+    // 先把起点换成真实路径，再把每一层的相对段接回去（down 不跟链接，逐层的真实路径就是这么来的）
+    const rootAbs = path.resolve(root);
+    let rootReal = rootAbs;
+    try {
+      rootReal = physicalPath(rootAbs);
+    } catch {}
+    const realOf = abs => {
+      const rel = path.relative(rootAbs, path.resolve(abs));
+      return rel ? path.join(rootReal, rel) : rootReal;
+    };
+    const skipped = skip().map(dir => {
+      try {
+        return physicalPath(dir);
+      } catch {
+        return path.resolve(dir);
+      }
+    });
+    const isSkipped = abs => {
+      const literal = path.resolve(abs),
+        real = realOf(abs);
+      return skipped.some(dir => same(dir, real) || same(dir, literal));
+    };
     /** @param {boolean} sealed 这一层整棵被忽略、只为收图进来：除它以外一律记「不明」 */
     const down = async (abs, rel, rules, sealed) => {
       // 浏览的起点自己就是跳过的一处（工作目录选成了存储根本身）：整棵都不记——不这么判，
       // 「检查点/」「对话/」会被自己照进快照，退回时把它们当作新增删掉
-      if (skipped.some(dir => same(dir, path.resolve(abs)))) return [];
+      if (isSkipped(abs)) return [];
       const own = rulesFor(abs, rel, rules, legacyGlobstar),
         entries = (await fs.promises.readdir(abs, { withFileTypes: true })).sort((a, b) =>
           a.name < b.name ? -1 : a.name > b.name ? 1 : 0
@@ -275,7 +297,7 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
       for (const entry of entries) {
         const full = path.join(abs, entry.name),
           sub = rel ? `${rel}/${entry.name}` : entry.name;
-        if (entry.isSymbolicLink() || skipped.some(dir => same(dir, full))) {
+        if (entry.isSymbolicLink() || isSkipped(full)) {
           if (isIntent(sub)) items.push(["x", entry.name]);
           continue;
         }
@@ -328,7 +350,8 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     taking.add(capture);
     return serial(store, async () => {
       const started = Date.now(),
-        index = readJsonFile(store.index, {}),
+        rawIndex = readJsonFile(store.index, {}),
+        index = rawIndex && typeof rawIndex === "object" && !Array.isArray(rawIndex) ? rawIndex : {},
         next = {};
       let files = 0,
         read = 0;
@@ -405,7 +428,8 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
   }
   // 此刻的目录：路径 → 哈希（大小、时刻与索引对得上的不重读），连同此刻有哪些夹
   async function presentOf(store, legacyGlobstar) {
-    const index = readJsonFile(store.index, {}),
+    const rawIndex = readJsonFile(store.index, {}),
+      index = rawIndex && typeof rawIndex === "object" && !Array.isArray(rawIndex) ? rawIndex : {},
       files = new Map(),
       dirs = new Set(),
       unknown = new Set(),
@@ -520,8 +544,14 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
         !then.dirs.has(dir) &&
         !unclear(dir) &&
         !nowParents.has(dir) &&
-        // 底下只有忽略的（node_modules、.gitignore 写了的）不算空夹，删不得
-        !fs.readdirSync(path.join(store.full, ...dir.split("/"))).length
+        // 底下只有忽略的（node_modules、.gitignore 写了的）不算空夹，删不得；读不出时也不当空夹
+        (() => {
+          try {
+            return !fs.readdirSync(path.join(store.full, ...dir.split("/"))).length;
+          } catch {
+            return false;
+          }
+        })()
       )
         changes.push({ path: `${dir}/`, kind: "added" });
     changes.sort((a, b) => (a.path < b.path ? -1 : 1));
@@ -743,8 +773,9 @@ module.exports = function createCheckpoints({ home, skip = () => [], deleted = (
     if (prefix === "~") return;
     for (const capture of taking) if (capture.prefix === prefix) capture.discarded = true;
     if (!fs.existsSync(home())) return;
-    for (const code of fs.readdirSync(home())) {
-      const store = storeAt(path.join(home(), code));
+    for (const entry of fs.readdirSync(home(), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const store = storeAt(path.join(home(), entry.name));
       // 在途拍摄已标作废，由拍摄那边丢弃并回收；已落册的在同一目录队列中删册、回收，不和拍摄并发改对象。
       await serial(store, async () => {
         const pages = bookEntries(store).filter(name => name.startsWith(prefix));
