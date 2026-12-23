@@ -130,3 +130,289 @@ test("没有可用的工作根就不作判断；信号不接入旧档位", () =>
   assert.equal(screenAutoReview(command, options), null);
   assert.equal(screenLoose(command, options), null);
 });
+
+test("引号里的大于号是文字，真正的重定向仍是写入", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  assert.equal(screenCommand("Write-Output 'ready -> done'; Get-Content 'E:/Projects/input.txt'", root, opts), null);
+  assert.equal(screenCommand('Write-Output "2 > 1"; Get-Content "E:/Projects/input.txt"', root, opts), null);
+  assert.match(screenCommand('Write-Output "2 > 1" > "E:/Projects/report.txt"', root, opts), /越出了工作目录/);
+});
+
+test("重定向目标紧贴在 > 后时，.. 上溯照样拦；正常相对写不误伤", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  for (const command of [
+    "echo hi >..\\out\\t19.txt",
+    "echo hi >../out/t20.txt",
+    "cmd /c echo hi>..\\out\\t21.txt",
+    'cmd /c "echo hi>..\\out\\t22.txt"',
+    "echo hi > ..\\out\\t24.txt"
+  ])
+    assert.match(screenCommand(command, root, opts), /上溯/, command);
+  for (const command of ["echo hi >> out\\x.txt", "echo hi > out\\x.txt", "echo hi > ./sub/t27.txt", 'echo hi >"out\\x.txt"'])
+    assert.equal(screenCommand(command, root, opts), null, command);
+});
+
+test("cmd 收到的实参不含空白时不带引号，引号里的大于号仍是重定向", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  const win = 'cmd /c echo "x>C:\\Windows\\temp\\evil.txt"';
+  assert.match(screenCommand(win, root, opts), /越出了工作目录/);
+  assert.match(screenCommand("cmd /c echo 'x>C:\\Windows\\temp\\evil.txt'", root, opts), /越出了工作目录/);
+  assert.match(screenAutoReview(win, { ...opts, workdir: root }), /系统目录/);
+  assert.match(screenLoose(win, opts), /系统目录/);
+  // 含空白时 PowerShell 会保留引号，cmd 看到的是文字
+  assert.equal(screenCommand('cmd /c echo "x > C:\\Windows\\temp\\evil.txt"', root, opts), null);
+});
+
+test("壳执行的引号串按内层脚本再扫：目录外写入仍算写，字面文字不误报", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  for (const command of [
+    '$c = "echo hi > ..\\out\\t3.txt"; cmd /c $c',
+    '$c = "echo hi > E:\\OutsideDir\\evil.txt"; cmd /c $c',
+    'Start-Process cmd -ArgumentList "/c","echo hi > ..\\out\\t4.txt" -Wait',
+    'Start-Process cmd -ArgumentList "/c","echo hi > E:\\OutsideDir\\evil.txt" -Wait',
+    'Start-Process powershell -ArgumentList "-c","echo hi > ..\\out\\t13.txt" -Wait',
+    'cmd /c powershell -c "echo hi > ..\\out\\t5.txt"',
+    'cmd /c pwsh -c "echo hi > ..\\out\\t6.txt"',
+    '& "cmd" /c "echo hi > ..\\out\\t7.txt"',
+    '& "powershell" -c "echo hi > ..\\out\\t15.txt"',
+    'cmd /c "echo hi>..\\out\\t1.txt"',
+    'cmd /c "echo hi > ..\\out\\t2.txt"',
+    // 内层不按原文预筛：经 $var 与 Start-Process 转交的工具输出参数也认
+    '$c = "cmake -B ..\\out ."; cmd /c $c',
+    'Start-Process cmd -ArgumentList "/c","cmake -B ..\\out ." -Wait',
+    '$c = "pip install --target ..\\out pkg"; cmd /c $c',
+    '$c = "npm install --prefix ..\\out pkg"; cmd /c $c',
+    '$c = "gcc -o ..\\out\\a.exe x.c"; cmd /c $c'
+  ])
+    assert.match(screenCommand(command, root, opts) || "", /上溯|越出了工作目录/, command);
+  for (const command of [
+    'Start-Process cmd -ArgumentList "/c","echo hi > C:\\Windows\\temp\\t4.txt" -Wait',
+    'cmd /c powershell -c "echo hi > C:\\Windows\\temp\\x.txt"',
+    '& "cmd" /c "echo hi > C:\\Windows\\temp\\t7.txt"',
+    '$c = "echo hi > C:\\Windows\\temp\\t3.txt"; cmd /c $c'
+  ]) {
+    assert.match(screenCommand(command, root, opts) || "", /越出了工作目录/, command);
+    assert.match(screenAutoReview(command, { ...opts, workdir: root }) || "", /系统目录/, command);
+    assert.match(screenLoose(command, opts) || "", /系统目录/, command);
+  }
+  // #627 的正面：这些引号里的大于号只是文字，不是重定向
+  for (const command of [
+    'Write-Output "a > C:\\Windows\\temp\\evil.txt"',
+    'cmd /c echo "x > C:\\Windows\\temp\\evil.txt"',
+    'cmd /c echo "x > ..\\out\\t16.txt"',
+    '$c = "echo hi > ..\\out\\t3.txt"; Write-Output $c'
+  ])
+    assert.equal(screenCommand(command, root, opts), null, command);
+});
+
+test("内层壳的脚本是变量拼出来的时候严档拦下，字面量的数组与拼接照样扫", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  // 体检 01：数组表达式、数组变量、@h splat、变量插值——外层 PowerShell 先展开，静态只看到 $x 不能放行
+  for (const command of [
+    "Start-Process cmd -ArgumentList @('/c','echo hi > ..\\out\\t1.txt') -Wait",
+    "Start-Process -FilePath cmd.exe -ArgumentList @('/c','echo hi > ..\\out\\t2.txt') -Wait",
+    "Start-Process cmd -ArgumentList ('/c','echo hi > ..\\out\\t4.txt')",
+    "$a = '/c','echo hi > ..\\out\\t3.txt'; Start-Process cmd -ArgumentList $a -Wait",
+    "$a = @('/c','echo hi > ..\\out\\b.txt'); Start-Process cmd -ArgumentList $a -Wait",
+    "Start-Process cmd -ArgumentList (@('/c','echo hi > ..\\out\\d.txt')) -Wait",
+    "$h = @{FilePath='cmd'; ArgumentList=@('/c','echo hi > ..\\out\\g.txt')}; Start-Process @h",
+    '$x = "> ..\\out\\p1.txt"; cmd /c "echo hi $x"',
+    '$x = "> ..\\out\\p2.txt"; Start-Process cmd -ArgumentList "/c echo hi $x" -Wait',
+    '$x = "> ..\\out\\p3.txt"; powershell -c "echo hi $x"',
+    "$a = 'one','two'; Start-Process cmd -ArgumentList (@('/c','echo hi > ..\\out\\p5.txt'))",
+    // 复审：先赋字面量、后覆写成动态值——旧字面量作废，不能仍按它扫完放行
+    '$x = "echo ok"; $x = "echo $evil"; cmd /c "$x"',
+    '$x = "echo ok"; $x = $env:EVIL; cmd /c "$x"',
+    '$x = "echo ok"; $x += " $env:EVIL"; cmd /c $x',
+    '$x = "echo ok"; $x = "echo " + $env:EVIL; cmd /c "$x"',
+    "$a = '/c','echo ok > .\\ok.txt'; $a = '/c',\"echo hi $x\"; Start-Process cmd -ArgumentList $a",
+    "$a = '/c','echo ok > .\\ok.txt'; $a = $env:ARR; Start-Process cmd -ArgumentList $a"
+  ]) {
+    assert.match(screenCommand(command, root, opts) || "", /上溯|越出了工作目录|看不出/, command);
+    // 宽档与审档只看系统级写：同样的写法不因这一条被回绝
+    assert.equal(screenLoose(command, opts), null, command);
+    assert.equal(screenAutoReview(command, { ...opts, workdir: root }), null, command);
+  }
+  // 字面量的数组、字面量拼出来的照旧认字面值；写在目录之内的照旧放行
+  for (const command of [
+    "Start-Process cmd -ArgumentList @('/c','echo hi > .\\ok1.txt') -Wait",
+    "$a = '/c','echo hi > .\\ok2.txt'; Start-Process cmd -ArgumentList $a -Wait",
+    "Start-Process cmd -ArgumentList '/c','echo hi > .\\ok3.txt'",
+    '$x = "echo hi > .\\ok4.txt"; cmd /c "$x"',
+    '$x = "echo hi > .\\ok5.txt"; cmd /c $x',
+    // 以最后一次赋值为准：前面是动态值、最后一次是静态字面量，照字面量扫
+    '$x = "echo $evil"; $x = "echo hi > .\\ok6.txt"; cmd /c "$x"',
+    "$a = $env:ARR; $a = '/c','echo hi > .\\ok7.txt'; Start-Process cmd -ArgumentList $a",
+    // splat 只在引号之外找；非壳目标的普通启动不归这一条管
+    'Start-Process notepad -ArgumentList "cc @alice"',
+    'Start-Process cmd -ArgumentList "/c echo @alice"'
+  ])
+    assert.equal(screenCommand(command, root, opts), null, command);
+});
+
+test("严档只按实际落点识别带盘符的相对写路径", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  assert.match(screenCommand("Set-Content -LiteralPath 'D:report.txt' -Value ok", root, opts), /盘符相对路径/);
+  assert.equal(screenCommand("Set-Content -LiteralPath ./report.txt -Value 'a:note'", root, opts), null);
+  assert.equal(screenCommand("Get-Content 'D:report.txt'", root, opts), null);
+});
+
+test("嵌套语句与 cmd 引号体里的盘符相对重定向也拦；只读与普通写法放行", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  for (const command of [
+    "(echo hi > D:x.txt)",
+    "$(echo hi > D:x.txt)",
+    "{ echo hi > D:x.txt }",
+    '"$(echo hi > D:x.txt)"',
+    'cmd /c "echo hi>D:x.txt"',
+    'cmd /c "echo hi > D:x.txt"',
+    "if (1) { echo hi > D:out.txt }",
+    "echo hi >>D:x.txt",
+    "echo hi 2>D:x.txt"
+  ])
+    assert.match(screenCommand(command, root, opts), /盘符相对路径/, command);
+  for (const command of [
+    "echo hi > ./ok.txt",
+    'cmd /c "echo hi>ok.txt"',
+    'cmd /c echo "x > D:x.txt"',
+    "echo hi > ./ok.txt; Get-Content D:out.txt"
+  ])
+    assert.equal(screenCommand(command, root, opts), null, command);
+});
+
+test("只把直接交给 Set-Content 的单引号 here-string 正文当作数据", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  const here = "@'\nfor value in d:\n    path = '../example'\n'@";
+  assert.equal(screenCommand(here + " | Set-Content -Path ./report.txt", root, opts), null);
+  assert.match(screenCommand(here + " | Set-Content -Path ../report.txt", root, opts), /上溯/);
+});
+
+test("here-string 正文里像用户目录、系统目录的路径不提前拦（留白在各道检查之前做）", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  const command = "@'\nsee ~/.config/app and C:/Windows/System32/x\n'@ | Set-Content -Path ./note.txt";
+  assert.equal(screenCommand(command, root, opts), null);
+  assert.equal(screenLoose(command, opts), null);
+  assert.equal(screenAutoReview(command, { ...opts, workdir: root }), null);
+});
+
+test("单引号 here-string 直接管道送入 Set-Content / Out-File 的常见写法：正文留白，目标仍受检", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  const body = "@'\nimport x from \"../test/unit/harness.mjs\"\n'@";
+  for (const command of [
+    "$p = '.\\probe.mjs'; " + body + " | Set-Content -Path $p",
+    body + " | Set-Content report.mjs",
+    body + " | Set-Content ./report.mjs -Encoding UTF8",
+    body + " | Out-File ./report.mjs",
+    "@'\nsee C:/Windows/System32/x\n'@ | Set-Content -Path $p",
+    "@'\nsee C:/Windows/System32/x\n'@ | Out-File -FilePath ./note.txt -Encoding utf8",
+    body + " | Add-Content -Path ./report.mjs",
+    body + " | Set-Content -Encoding UTF8 -Path .\\report.mjs"
+  ])
+    assert.equal(screenCommand(command, root, opts), null, command);
+  for (const [command, why] of [
+    [body + " | Set-Content ../report.mjs", /上溯/],
+    [body + " | Set-Content C:\\Windows\\temp\\x.txt", /越出了工作目录/],
+    [body + " | Out-File ..\\report.mjs", /上溯/]
+  ])
+    assert.match(screenCommand(command, root, opts) || "", why, command);
+});
+
+test("解释器 -c / -e 后面的脚本正文当数据，不当路径", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  for (const command of [
+    'python -c "try:\\n  pass\\nexcept Exception as e:\\n  pass" | Set-Content .\\dump.py',
+    'python -c "try:\\n  pass\\nexcept Exception as e:\\n  pass" | Set-Content $p',
+    "python -c \"print('../x')\" | Set-Content ./o.txt",
+    "node -e \"console.log('..')\" > out.txt"
+  ])
+    assert.equal(screenCommand(command, root, opts), null, command);
+  // 普通命令的引号参数不是解释器正文，仍照旧受检
+  assert.match(screenCommand('Set-Content .\\a "see C:\\Windows\\temp\\x"', root, opts) || "", /越出了工作目录/);
+});
+
+test("许多 cmd 调用与引号：判引号里的重定向不按调用数乘引号数扫", () => {
+  const root = "E:/Projects/Work Tree";
+  const opts = { platform: "win32" };
+  const command = 'cmd /c echo "a" "b" "c" "d" "e" "f"\n'.repeat(6000);
+  for (const [tier, check] of [
+    ["严", c => screenCommand(c, root, opts)],
+    ["审", c => screenAutoReview(c, { ...opts, workdir: root })],
+    ["宽", c => screenLoose(c, opts)]
+  ]) {
+    const start = performance.now();
+    assert.equal(check(command), null, tier);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 1000, `${tier}: ${command.length} 字符耗时 ${elapsed.toFixed(1)}ms`);
+  }
+});
+
+test("内层壳参数须是完整字面量，不完整的数组不按已识别片段静态放行", () => {
+  const inspect = text => screenCommand(text, "E:/Projects/Work Tree", { platform: "win32" });
+  for (const text of [
+    "Start-Process cmd -ArgumentList '/c','echo hello",
+    "Start-Process cmd -ArgumentList '/c',,'echo hello'",
+    "Start-Process cmd -ArgumentList '/c','echo hello',"
+  ])
+    assert.match(inspect(text) || "", /看不出/, text);
+  for (const text of [
+    "Start-Process cmd -ArgumentList '/c','echo hello, world'",
+    "Start-Process cmd -ArgumentList @('/c', 'echo hello') -Wait",
+    "Start-Process cmd -ArgumentList '/c','echo it''s fine'"
+  ])
+    assert.equal(inspect(text), null, text);
+});
+
+test("变量赋值也要求完整字面数组；单引号保留字面美元符", () => {
+  const inspect = text => screenCommand(text, "E:/Projects/Work Tree", { platform: "win32" });
+  for (const text of [
+    "$a = '/c','echo hello',; Start-Process cmd -ArgumentList $a",
+    "$a = '/c',,'echo hello'; Start-Process cmd -ArgumentList $a",
+    "$a = '/c','echo hello'; $a = '/c','echo revised',; Start-Process cmd -ArgumentList $a"
+  ])
+    assert.match(inspect(text) || "", /看不出/, text);
+  for (const text of [
+    "$a = '/c','echo price $'; Start-Process cmd -ArgumentList $a",
+    "Start-Process cmd -ArgumentList '/c','echo price $'"
+  ])
+    assert.equal(inspect(text), null, text);
+});
+
+test("内层壳不能把截断的调用边界当成没有脚本", () => {
+  const inspect = text => screenCommand(text, "E:/Projects/Work Tree", { platform: "win32" });
+  for (const text of [
+    "$a = '/c','echo hi > ..\\out\\x.txt'; & cmd @a",
+    "$x = 'echo hi > ..\\out\\x.txt'; cmd /c ($x)",
+    "cmd /c ('echo hi > ..\\out\\x.txt')",
+    "pwsh -c ('echo hi > ..\\out\\x.txt')",
+    "$x = 'echo hi > ..\\out\\x.txt'; pwsh -c ($x)",
+    "$a = '-c','echo hi > ..\\out\\x.txt'; & pwsh @a",
+    "$x = 'echo hi > ..\\out\\x.txt'; if ($false) { $x = 'echo safe' }; cmd /c $x",
+    "$x = 'echo hi > ..\\out\\x.txt'; function f { $x = 'echo safe' }; cmd /c $x",
+    "Start-Process cmd -ArgumentList '/d','/c','echo hi > ..\\out\\x.txt'",
+    "Start-Process cmd -ArgumentList '/d /c echo hi > ..\\out\\x.txt'"
+  ])
+    assert.ok(inspect(text), text);
+  for (const text of [
+    'cmd /c "echo price 5$"',
+    'Start-Process cmd -ArgumentList "/c","echo price 5$"',
+    "Start-Process cmd -ArgumentList '/d','/c','echo hello'",
+    "cmd /c ('echo hello')",
+    "pwsh -c ('echo hello')",
+    "$x = 'echo hi > ..\\out\\x.txt'; Start-Process cmd -ArgumentList '/c','$x'",
+    "$x = 'echo hi > ..\\out\\x.txt'; cmd /c '$x'",
+    "$x = 'echo safe'; cmd /d /c $x",
+    "Start-Process notepad -ArgumentList 'a.txt'"
+  ])
+    assert.equal(inspect(text), null, text);
+});

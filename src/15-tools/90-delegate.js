@@ -144,13 +144,15 @@ function tellHelper(step, args, ctx) {
       title: text.split("\n").find(Boolean)?.slice(0, 80) || "",
       note: text,
       at: sub.content.length,
+      atSeq: nextStepAtSeq(sub),
       rat: String(sub.reasoning || "").length
     };
     sub.steps.push(note);
     step.mode = "tell";
     step.ref = box.step.id;
     step.noteId = note.id;
-    box.queue.push({ report: prompt("delegate.note", { text }), note });
+    // steer：这一项要在落点递上（watchSteer 停这一轮）；断线续等（restFor）后新轮起来时按这个记号补挂
+    box.queue.push({ report: prompt("delegate.note", { text }), note, steer: true });
     if (box.reading) watchSteer(box, sub);
     releaseForeground(ctx.conversation.id, sub.id);
     // 睡着等后台的：叫醒它读这句
@@ -440,7 +442,7 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
   const task = resume ? String(step.sub.task) : String(args.task).trim();
   // 续的时候缺模型、缺工具：仍挂着，换好了再续
   if (!profile) return { ok: false, held: resume, content: t("没有可用的模型"), display: "无模型" };
-  const tools = toolDefinitions(conversation, { sub: true });
+  const tools = toolDefinitions(conversation, { sub: true, profile });
   if (!tools) return { ok: false, held: resume, content: t("此对话里没有可交给帮手的工具"), display: "无工具可用" };
   // 思考强度：主模型按活的难易给（省略即同主答），续派沿用这名帮手上一趟的；记下的是模型实际认的那一档，卡片上标出
   const asked = resume
@@ -486,6 +488,7 @@ async function runDelegate(step, args, ctx, profile, past, progress, resume = fa
     reasoning: effort,
     // 跑得久了上下文会满：任务说明（续派时连同先前的几趟）之后的往来由 readReply 按需压成工作笔记（见 keepInWindow），帮手接着做
     head: 0,
+    conversationId: conversation.id,
     onFold: busy => {
       const job = requestJob(conversation.id);
       if (job) setJobLabel(conversation, job, busy ? t("帮手正删繁就简") : "");

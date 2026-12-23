@@ -19,6 +19,9 @@ function sendJson(res, status, data) {
 const LARGE_REQUEST_LIMIT = 32 * 1024 * 1024;
 // 请求体上限默认 16 MB：桥接就在本机，绝大多数接口带的是几句交代，整份读进内存再 JSON.parse 的那一下是同步的，
 // 上限越大越容易被一份离谱的请求体卡住事件循环。确需大载荷的路由（存对话、写文件）在注册时显式放宽。
+// 超限时不掐断连接：直接 req.destroy() 的话，页面那头还在发的 fetch 只会收到一句 Failed to fetch，
+// 真正的原因送不到页面上，还会被当成网络不稳重试五分钟（见 src/14-chat-engine/30-rounds.js 的 requestPatiently）。
+// 这里只丢下已攒的块、把余下的请求体照常读掉，由路由把那句 413 的错发出去
 function readJson(req, limit = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -29,8 +32,8 @@ function readJson(req, limit = 16 * 1024 * 1024) {
       size += chunk.length;
       if (size > limit) {
         rejected = true;
-        reject(Error("请求内容过大"));
-        req.destroy();
+        chunks.length = 0;
+        reject(Object.assign(Error(`请求内容过大（上限 ${Math.round(limit / 1024 / 1024)} MB）`), { status: 413 }));
       } else chunks.push(chunk);
     });
     req.on("end", () => {
@@ -79,6 +82,17 @@ function onResponseSettled(res, settle) {
 }
 // 桥接日志每行打头的时刻
 const stamp = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+// Host 头是不是本机的这个端口：防 DNS 重绑定——恶意域名解析到 127.0.0.1 后，它的页面对桥接发的是「同源」请求，
+// GET 不带 Origin，只看 Origin 就会被当成本机脚本放行（卷宗的取件接口能读到任意路径）。
+// http 的默认端口按 RFC 在 Host 里省略（浏览器发 `127.0.0.1` 而不是 `127.0.0.1:80`），
+// 所以端口是 80 时也认不带端口的那两个主机名——与 trustedWorkRequest 认默认端口同一口径。
+// 别的端口不能省：省了就等于「本机任意端口的页面都算本站」
+function hostMatchesPort(host, port) {
+  const value = String(host || "").toLowerCase(),
+    target = Number(port);
+  if (value === `127.0.0.1:${target}` || value === `localhost:${target}`) return true;
+  return target === 80 && (value === "127.0.0.1" || value === "localhost");
+}
 function jsonRoute(handle, describe = errorText, limit = undefined) {
   return async (req, res) => {
     try {
@@ -274,10 +288,7 @@ async function sendFile(
     // 读到一半文件没了（预览途中被删、被移走）：头已发出，只能掐断这条连接，不然页面那头一直等着
     if (res.destroyed) return;
     source = handle ? handle.createReadStream({ start, end }) : fs.createReadStream(file, { start, end });
-    const stop = () => source.destroy();
-    res.once("close", stop);
-    source.once("close", () => res.removeListener("close", stop));
-    source.on("error", () => res.destroy()).pipe(res);
+    pipeToResponse(source, res);
   } finally {
     // 预览可交进已核验的句柄；起流后由流关闭，HEAD、空文件与失败由这里关闭。
     if (!source) await handle?.close();
@@ -317,17 +328,31 @@ const RUNNABLE = new Set([
   "mjs",
   "cjs",
   "msc",
-  "application"
+  "application",
+  "url",
+  "chm",
+  "appref-ms",
+  "diagcab",
+  "scf",
+  "terminal"
 ]);
+function isRunnablePath(file) {
+  // Windows 会忽略文件名末尾的点与空格（如 foo.bat. / foo.cmd ），先剥掉再取扩展名
+  const ext = path
+    .extname(process.platform === "win32" ? String(file).replace(/[. ]+$/, "") : String(file))
+    .slice(1)
+    .toLowerCase();
+  return RUNNABLE.has(ext);
+}
 function openWithSystem(file) {
-  if (RUNNABLE.has(path.extname(file).slice(1).toLowerCase())) throw Error("可执行的文件不在此打开，请到资源管理器里自行处理");
+  if (isRunnablePath(file)) throw Error("可执行的文件不在此打开，请到资源管理器里自行处理");
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw Error("文件不存在");
   const real = fs.realpathSync(file);
-  const runnable = RUNNABLE.has(path.extname(real).slice(1).toLowerCase());
+  const runnable = isRunnablePath(real);
   // POSIX 下扩展名不能代表是否可执行；原件有执行位时交给人自行处理。
   const executable = process.platform !== "win32" && Boolean(fs.statSync(real).mode & 0o111);
   if (runnable || executable) throw Error("可执行的文件不在此打开，请到资源管理器里自行处理");
-  openPath(file);
+  openPath(real);
 }
 // 读盘上的 JSON 文本：带 UTF-8 BOM 的（PowerShell 5.1 的 -Encoding UTF8、旧记事本都会写）先去掉，不然 JSON.parse 认不得
 function parseJsonText(text) {
@@ -347,6 +372,13 @@ async function fileHash(file, signal = undefined) {
   for await (const chunk of fs.createReadStream(file, { signal })) hash.update(chunk);
   return hash.digest("hex");
 }
+// 把一份文件流交给回应：客户端中途断开时主动关掉文件流，别让描述符挂到进程退出
+function pipeToResponse(source, res) {
+  const stop = () => source.destroy();
+  res.once("close", stop);
+  source.once("close", () => res.removeListener("close", stop));
+  source.on("error", () => res.destroy()).pipe(res);
+}
 module.exports = {
   LARGE_REQUEST_LIMIT,
   sendJson,
@@ -355,6 +387,7 @@ module.exports = {
   requestSignal,
   onResponseSettled,
   stamp,
+  hostMatchesPort,
   errorText,
   uniqueStamp,
   writeAtomic,
@@ -365,5 +398,6 @@ module.exports = {
   openWithSystem,
   parseJsonText,
   readJsonFile,
-  fileHash
+  fileHash,
+  pipeToResponse
 };

@@ -42,11 +42,14 @@ function mailReport(conversation, item) {
     return;
   if (job) return void deliverInline(conversation, job, item);
   if (bag) return void bag.push(item);
-  mailbags.set(conversation.id, [item]);
+  // 回报的收件袋归它入袋时的存储根。换根时同 id 也可能是另一份对话；迟到的回调不得拿走新根的袋。
+  const scope = bootstrap.store,
+    items = [item];
+  mailbags.set(conversation.id, items);
   setTimeout(() => {
-    const items = mailbags.get(conversation.id) || [];
+    if (bootstrap.store !== scope || mailbags.get(conversation.id) !== items) return;
     mailbags.delete(conversation.id);
-    wakeWithReports(conversation, items);
+    wakeWithReports(conversation, items, scope);
   }, 0);
 }
 /** @returns {Relay} */
@@ -75,7 +78,7 @@ function relayClassText(relay) {
 // 一条消息在一段转写里挂什么头：回报按它各自的身份标，其余照角色
 /** @param {Message} message */
 function transcriptRoleName(message) {
-  if (message.relay?.length) return [...new Set(message.relay.map(relayClassText))].join(" · ");
+  if (message.role === "user" && !isHumanQuestion(message)) return [...new Set(message.relay.map(relayClassText))].join(" · ");
   return message.role === "user" ? t("用户") : t("助手");
 }
 // 收信的那一个（主答的消息，或帮手的 sub）在自己的时间线末落一小步「回报」，递上后打勾；回这一步
@@ -91,6 +94,7 @@ function postRelayNote(owner, item) {
     title: relay.title,
     relay,
     at: owner.content.length,
+    atSeq: nextStepAtSeq(owner),
     rat: String(owner.reasoning || "").length
   };
   (owner.steps ||= []).push(note);
@@ -145,16 +149,20 @@ function reportWakeParked(conversation) {
   return !!conversation.adoptedBy || (!!conversation.userHalted && !!botOf(conversation));
 }
 /** @param {Conversation} conversation */
-async function wakeWithReports(conversation, items) {
-  if (!items.length || !store.conversations.some(c => c.id === conversation.id)) return;
+async function wakeWithReports(conversation, items, scope = bootstrap.store) {
+  if (bootstrap.store !== scope || !items.length || !store.conversations.some(c => c.id === conversation.id)) return;
   // 几处页面同开：照发送的规矩先认领，别处正在这段里作答就等它松手（报到每几秒一回，见 syncLeases）再来。
   // 等过之后按 id 重找：别处写过的，这边读回来已换了一个对象。这段或相交的目录正退回的也等它退完（认领之后再看，等的工夫里可能点了退回）
-  if (!requestJob(conversation.id) && (remoteBusy.has(conversation.id) || !(await claimTurn(conversation, { quiet: true }))))
+  if (!requestJob(conversation.id) && (remoteBusy.has(conversation.id) || !(await claimTurn(conversation, { quiet: true })))) {
+    if (bootstrap.store !== scope) return;
     return void setTimeout(() => {
+      if (bootstrap.store !== scope) return;
       const fresh = store.conversations.find(c => c.id === conversation.id);
-      if (fresh) void wakeWithReports(fresh, items);
+      if (fresh) void wakeWithReports(fresh, items, scope);
     }, 5000);
-  // 认领的工夫里对象也可能被换过：往下都写当前这一份
+  }
+  // 同根内对象换代照旧按 id 重找；换根后即使复制来的对话与步骤 id 一样，也不是同一个投递地址。
+  if (bootstrap.store !== scope) return;
   const live = store.conversations.find(c => c.id === conversation.id);
   if (!live) return;
   conversation = live;
@@ -256,25 +264,56 @@ function returnHeldReports(conversation, host, taken, job) {
   conversation.heldReports = [...taken.map(({ report, relay }) => ({ report, relay })), ...(conversation.heldReports || [])];
 }
 // 续写一答时，它底下只有回报另起、又没写出东西就断了或停了的几答（断网时帮手回报的常见残留）：收回来，回报交给续上的这一答
+// 一条尾巴能不能折：回报另起的空问、正文与思绪都没写出且无步骤的空答可折。
+// 信不是「为叫醒而起的回报」：它是收下的指令，得留在册。当空回报折掉，凭据正文会一起丢（mail 细线不算空）
+/** @param {Message} m */
+function isRelayTailEmpty(m) {
+  return m.role === "user"
+    ? !!m.relay?.length && !m.relay.some(relay => relay?.kind === "mail")
+    : m.role === "assistant" &&
+        m.status !== "streaming" &&
+        !String(m.content || "").trim() &&
+        !String(m.reasoning || "").trim() &&
+        !m.steps?.length;
+}
+// 进展留影（kind:progress 的信）不算空回报、也不算正经输入：它只是影子——折掉会丢凭据正文，
+// 拿它当边界又会让影子前面的空回报永远归并不了。看透它：留在原地，不挡归并
+/** @param {Message} m */
+function isProgressShadow(m) {
+  return m.role === "user" && m.mailKind === "progress";
+}
+/** @param {Conversation|null} conversation @param {Message} message */
+function resumableRelayTail(conversation, message) {
+  const at = conversation?.messages.indexOf(message) ?? -1;
+  if (at < 0) return null;
+  const tail = conversation.messages.slice(at + 1),
+    ids = new Set([message.id, ...tail.map(m => m.id)]);
+  if (
+    tail.length &&
+    (!tail.every(m => isRelayTailEmpty(m) || isProgressShadow(m)) ||
+      (conversation.forks || []).some(fork => ids.has(fork.parentId)))
+  )
+    return null;
+  return tail;
+}
+// Only the current answer (or the empty relay tail that can be folded back) may be
+// resumed in place. Later real turns must not silently inherit a rewritten past.
+/** @param {Conversation|null} conversation @param {Message} message */
+function canResumeAnswer(conversation, message) {
+  return (message.status === "interrupted" || message.status === "stopped") && resumableRelayTail(conversation, message) !== null;
+}
 /** @param {Conversation} conversation @param {Message} message */
 function foldRelayTail(conversation, message) {
-  const at = conversation.messages.indexOf(message),
-    tail = conversation.messages.slice(at + 1),
-    ids = new Set([message.id, ...tail.map(m => m.id)]);
-  const empty = m =>
-    m.role === "user"
-      ? // 信不是「为叫醒而起的回报」：它是收下的指令，得留在册。当空回报折掉，凭据正文会一起丢
-        !!m.relay?.length && !m.relay.some(relay => relay?.kind === "mail")
-      : m.role === "assistant" && m.status !== "streaming" && !m.content.trim() && !m.steps?.length;
-  // 进展留影（kind:progress 的信）不算空回报、也不算正经输入：它只是影子——折掉会丢凭据正文，
-  // 拿它当边界又会让影子前面的空回报永远归并不了。看透它：留在原地，不挡归并
-  const shadow = m => m.role === "user" && m.mailKind === "progress";
-  if (at < 0 || !tail.length || !tail.every(m => empty(m) || shadow(m)) || (conversation.forks || []).some(fork => ids.has(fork.parentId)))
-    return;
+  const tail = resumableRelayTail(conversation, message);
+  if (!tail?.length) return;
   // 只收空回报那些；影子留在原处，次序不动。一尾全是影子的没有可折之物，不动册也不动账
-  const removable = tail.filter(empty);
+  const removable = tail.filter(m => isRelayTailEmpty(m) && !isProgressShadow(m));
   if (!removable.length) return;
-  conversation.messages = [...conversation.messages.slice(0, at + 1), ...tail.filter(m => !empty(m))];
+  const removableSet = new Set(removable);
+  conversation.messages = [
+    ...conversation.messages.slice(0, conversation.messages.indexOf(message) + 1),
+    ...tail.filter(m => !removableSet.has(m))
+  ];
   const folded = removable
     .filter(m => m.role === "user")
     .flatMap(m => (m.relay || []).map((relay, i) => ({ report: i ? "" : m.content, relay })));
@@ -437,9 +476,10 @@ async function deliverLetter(letter) {
           mailId: letter.id,
           mailFrom: String(letter.from || ""),
           at: host.content.length,
+          atSeq: nextStepAtSeq(host),
           rat: String(host.reasoning || "").length
         };
-        (running.queue ||= []).push({ user, step });
+        (running.queue ||= []).push({ user, step, steer: true });
         (host.steps ||= []).push(step);
         refreshSteps(host);
         if (running.reading) watchSteer(running, host);

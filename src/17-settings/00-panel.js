@@ -41,6 +41,16 @@ function closeSettings() {
   }
   render();
 }
+// 更新那一块的操作：回执回来时先看这一趟还算不算数——后发的操作压在先发的上面（同一块面板一个闭包），
+// 换过存储根更是整块都不作数。算清楚了再改状态，别反过来
+let releaseOpSeq = 0;
+function beginReleaseOp() {
+  return { scope: bootstrap.store, seq: ++releaseOpSeq };
+}
+// 这一趟还算不算数：存储根没换过、也没有更新的操作压在它上面
+function releaseOpCurrent(op, now = { store: bootstrap.store, seq: releaseOpSeq }) {
+  return op.scope === now.store && op.seq === now.seq;
+}
 // 版本与更新：检查只问正式发布；下载与安装都经桥接（见 server/update.js 与 server/update-runner.js）
 function renderReleaseFooter() {
   const nav = $(".settings-nav");
@@ -74,6 +84,16 @@ function renderReleaseFooter() {
       label.textContent = downloaded ? t("安装并重启") : waiting ? t("下载更新") : t("检查更新");
       setIcon(waiting || downloaded ? "download" : "reload");
     };
+    // 换过存储根：旧根里下的包与新位置不相干，回执与状态一并作废，别让按钮还写着「安装并重启」。
+    // 序号一并推进：还在路上的那一趟回来时不许再改这一块
+    host._releaseReset = () => {
+      releaseOpSeq += 1;
+      waiting = null;
+      downloaded = null;
+      phase = "idle";
+      show("");
+      settle();
+    };
     const check = async () => {
       phase = "checking";
       button.disabled = true;
@@ -94,35 +114,56 @@ function renderReleaseFooter() {
       settle();
     };
     const download = async () => {
+      const op = beginReleaseOp();
       phase = "downloading";
       button.disabled = true;
       button.classList.add("checking");
       label.textContent = t("下载中");
       show(t`正在下载 v${waiting.version}`);
       try {
-        downloaded = await bridge(
+        // 回执先拿在手里，确认这一趟还算数才写进状态：先写共享的 downloaded、再发现根变了，
+        // 会把中途在新根里下好的那一份一并抹掉
+        const receipt = await bridge(
           "/api/update/download",
           { version: waiting.version, url: waiting.url },
           AbortSignal.timeout(15 * 60 * 1000)
         );
+        if (!releaseOpCurrent(op)) {
+          // 换过存储根、且没有更新的操作压在它上面：这一块的回执照旧作废
+          if (op.scope !== bootstrap.store && op.seq === releaseOpSeq) {
+            waiting = null;
+            downloaded = null;
+            show(t("存储位置已变化，请重新检查更新"));
+          }
+          return;
+        }
+        downloaded = receipt;
         show(t`已下载 v${downloaded.version}，可安装`, true);
       } catch (error) {
-        show(error.message || t("下载更新失败"));
+        if (releaseOpCurrent(op)) show(error.message ? friendlyError(error.message) : t("下载更新失败"));
+      } finally {
+        // 这一块的状态只在还没有更新的操作时归位；被后一趟压着时，交给那一趟收尾
+        if (op.seq === releaseOpSeq) {
+          phase = "idle";
+          settle();
+        }
       }
-      phase = "idle";
-      settle();
     };
     const install = async () => {
+      const op = beginReleaseOp();
       phase = "installing";
       button.disabled = true;
       button.classList.add("checking");
       label.textContent = t("安装中");
       try {
         await bridge("/api/update/install", { version: downloaded.version }, AbortSignal.timeout(30000));
+        // 安装途中换过存储根、或又发了别的操作：这一趟的回执不再作数，别提示「正在退出」
+        if (!releaseOpCurrent(op)) return;
         show(t("正在退出并安装，稍后重新打开"));
         return; // 桥接要退出了，按钮不再恢复
       } catch (error) {
-        show(error.message || t("安装失败"));
+        if (!releaseOpCurrent(op)) return;
+        show(error.message ? friendlyError(error.message) : t("安装失败"));
       }
       phase = "idle";
       settle();
@@ -133,6 +174,11 @@ function renderReleaseFooter() {
       else if (waiting) void download();
       else void check();
     });
+  }
+  // 换过存储根：旧根里下的包与新位置不相干，回执与状态一并作废
+  if (host._releaseScope !== bootstrap.store) {
+    host._releaseScope = bootstrap.store;
+    host._releaseReset?.();
   }
   $("#releaseVersion").textContent = `v${bootstrap.version || APP_VERSION}`;
 }
@@ -339,9 +385,9 @@ function bindGeneralSettings() {
       await refreshArchive();
       renderSettings();
       toast(
-        t`存储已迁至 ${pathTail(data.root)}；${data.adopted ? t("沿用该处原有数据") : t("旧处原样保留")}${
-          data.busyCount ? t`；${data.busyCount} 个文件正被占用未拷（如 ${data.busy[0]}），可从旧处补拷` : ""
-        }`
+        t`存储已迁至 ${pathTail(data.root)}；${data.adopted ? t("沿用该处原有数据") : t("旧处原样保留")}${data.busyCount ? t`；${data.busyCount} 个文件正被占用未拷（如 ${data.busy[0]}），可从旧处补拷` : ""}${data.linkCount ? t`；${data.linkCount} 个链接未随迁（如 ${data.links[0]}）：它们仍留在旧处，需要时请在新位置按原样重建` : ""}`,
+        // 迁移不完整这件事要看得见：一句比寻常提示多留一会儿，别让它一闪而过
+        data.linkCount || data.busyCount ? 9000 : 2200
       );
     };
   };
@@ -379,12 +425,19 @@ function bindGeneralSettings() {
         [
           ...attachmentIds(everyMessage(c)),
           ...draftRecord(c.id).attachments.map(file => file.id),
+          ...tailDrafts(c.id)
+            .flatMap(draft => draft.attachments)
+            .map(file => file.id),
           ...(c.id === currentId ? pendingAttachments.map(file => file.id) : [])
         ]
       ])
     );
+    for (const c of store.conversations) dropTailDrafts(c.id);
     store.conversations = [];
-    store.drafts = store.drafts?.[NEW_DRAFT_ID] ? { [NEW_DRAFT_ID]: store.drafts[NEW_DRAFT_ID] } : {};
+    const kept = store.drafts || {};
+    store.drafts = {};
+    if (kept[NEW_DRAFT_ID]) store.drafts[NEW_DRAFT_ID] = kept[NEW_DRAFT_ID];
+    for (const [at, draft] of Object.entries(kept)) if (tailKeyOf(at) === NEW_DRAFT_ID) store.drafts[at] = draft;
     scrollPositions.clear();
     currentId = null;
     pendingAttachments = [];

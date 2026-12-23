@@ -121,10 +121,17 @@ function maskedEgressArgs(args, tool = "") {
   if (args.url) {
     try {
       const url = new URL(String(args.url));
-      if (url.password || [...url.searchParams.keys()].some(sensitiveEgressKey)) {
+      const hashBody = url.hash ? url.hash.slice(1) : "",
+        hashParams = hashBody.includes("=") ? new URLSearchParams(hashBody) : null,
+        hashSensitive = hashParams ? [...hashParams.keys()].some(sensitiveEgressKey) : false;
+      if (url.password || [...url.searchParams.keys()].some(sensitiveEgressKey) || hashSensitive) {
         if (url.password) url.password = SECRET_MASK;
         const params = [...url.searchParams].map(([key, value]) => [key, sensitiveEgressKey(key) ? SECRET_MASK : value]);
         url.search = new URLSearchParams(params).toString();
+        if (hashSensitive && hashParams) {
+          const maskedHash = [...hashParams].map(([key, value]) => [key, sensitiveEgressKey(key) ? SECRET_MASK : value]);
+          url.hash = new URLSearchParams(maskedHash).toString();
+        }
         masked.url = url.href;
       }
     } catch {}
@@ -178,9 +185,9 @@ function userWords(conversation, step) {
   return conversation.messages
     .flatMap((m, at) =>
       m.role === "user"
-        ? m.relay
-          ? []
-          : [{ text: words(m.content, m.attachments), at }]
+        ? isHumanQuestion(m)
+          ? [{ text: words(m.content, m.attachments), at }]
+          : []
         : allSteps(m).flatMap(s =>
             s.name === "user_note"
               ? [{ text: words(s.note, s.attachments), at }]
@@ -404,11 +411,11 @@ function reviewCase(step, args, conversation, why, kind = "", label = "") {
   // 由后台结束、帮手回报叫醒的答没有新的用户原话（relay 不算），仍以最近一次任务原话为准——长活续推靠它
   const at = conversation.messages.findIndex(message => allSteps(message).includes(step));
   let start = at;
-  while (start >= 0 && !(conversation.messages[start].role === "user" && !conversation.messages[start].relay)) start--;
+  while (start >= 0 && !isHumanQuestion(conversation.messages[start])) start--;
   // 找不到这一步（旁注的线程、合成的步骤）：也从最近一条用户主动说的话算起，至少不把整段历史都当成这一答的授权
   if (at < 0) {
     start = conversation.messages.length - 1;
-    while (start >= 0 && !(conversation.messages[start].role === "user" && !conversation.messages[start].relay)) start--;
+    while (start >= 0 && !isHumanQuestion(conversation.messages[start])) start--;
   }
   const turn = Math.max(start, 0),
     // 这一答是从 turn 到含这一步那则消息之间的话；更晚的话不给这一步授权，也不当背景

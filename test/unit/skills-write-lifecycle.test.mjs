@@ -35,6 +35,42 @@ test("同名技能并发新建只有一份成功", async t => {
   assert.match(fs.readFileSync(path.join(home, "demo", "SKILL.md"), "utf8"), /one|two/);
 });
 
+test("新建保存途中出现外部技能文件，拒绝覆盖且保留外部文件", async t => {
+  const home = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), "yan-skill-create-race-"))),
+    dir = path.join(home, "demo"),
+    main = path.join(dir, "SKILL.md"),
+    extra = path.join(dir, "notes.txt");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // 保存入口会先解析技能根的真实路径；替身用同一口径（Windows 大小写及 macOS 临时路径链接）。
+  const mkdir = fs.promises.mkdir;
+  t.mock.method(fs.promises, "mkdir", async (target, options) => {
+    const result = await mkdir(target, options);
+    if (target === dir) {
+      fs.writeFileSync(main, "external skill");
+      fs.writeFileSync(extra, "external notes");
+    }
+    return result;
+  });
+  const save = createSkills({ skillsHome: () => home }).routes["POST /api/skills/save"];
+  assert.equal((await call(save, { name: "demo", body: "my skill" })).status, 400);
+  assert.equal(fs.readFileSync(main, "utf8"), "external skill");
+  assert.equal(fs.readFileSync(extra, "utf8"), "external notes");
+});
+
+test("新建保存失败后仍清理自己留下的空目录", async t => {
+  const home = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), "yan-skill-create-fail-"))),
+    dir = path.join(home, "demo");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (target, ...args) => {
+    if (typeof target === "string" && path.dirname(target) === dir) throw Object.assign(Error("write failed"), { code: "EACCES" });
+    return open(target, ...args);
+  });
+  const save = createSkills({ skillsHome: () => home }).routes["POST /api/skills/save"];
+  assert.equal((await call(save, { name: "demo", body: "my skill" })).status, 400);
+  assert.equal(fs.existsSync(dir), false);
+});
+
 test("自带技能复制失败不隐藏已有技能，下次重试", async t => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-skill-seed-")),
     home = path.join(base, "home"),
@@ -64,4 +100,29 @@ test("自带技能复制失败不隐藏已有技能，下次重试", async t => 
   const second = await call(list, {});
   assert.equal(second.status, 200);
   assert.deepEqual(second.data.skills.map(skill => skill.name).sort(), ["builtin", "mine"]);
+});
+
+test("linked skill outside the store stays readable but not writable", async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "yan-linked-skill-")),
+    home = path.join(base, "home"),
+    outside = path.join(base, "outside"),
+    linked = path.join(home, "linked"),
+    original = path.join(outside, "SKILL.md");
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, "local"), { recursive: true });
+  fs.mkdirSync(outside);
+  fs.writeFileSync(original, "Outside skill");
+  fs.writeFileSync(path.join(home, "local", "SKILL.md"), "Local skill");
+  fs.symlinkSync(outside, linked, process.platform === "win32" ? "junction" : "dir");
+  const { routes } = createSkills({ skillsHome: () => home });
+  const skill = action => routes["POST /api/skills/" + action];
+  const listed = await call(skill("list"), {});
+  assert.equal(listed.status, 200);
+  assert.equal(listed.data.skills.find(item => item.name === "linked").readOnly, true);
+  assert.equal(listed.data.skills.find(item => item.name === "local").readOnly, undefined);
+  assert.deepEqual(await call(skill("read"), { dir: linked }), { status: 200, data: { text: "Outside skill" } });
+  for (const action of ["manual", "save", "remove"]) {
+    assert.equal((await call(skill(action), { dir: linked, name: "linked", manual: true })).status, 400);
+  }
+  assert.equal(fs.readFileSync(original, "utf8"), "Outside skill");
 });

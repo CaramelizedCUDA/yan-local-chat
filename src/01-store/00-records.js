@@ -6,6 +6,17 @@ const STORE_VERSION = 6;
 const NEW_DRAFT_ID = "__new__";
 // 旁注草稿在 store.drafts 里的键：thread:<对话id>:<旁注id>。正文草稿按对话 id 存（对话 id 不含冒号），两不相干
 const SIDE_DRAFT_PREFIX = "thread:";
+// 寄出后本页又新打的续稿：别页换过共享草稿时不覆盖人家那份，另存在 draftKey 前加这个前缀的一格（同样带冒号，不与对话 id 撞）。
+// 续稿是那个页签自己的私稿：键里带着页签（tail:<页签>:<键>），别页看不见它、也不该把它写坏（见 02-conversation.js 的 tailDraft）
+const TAIL_DRAFT_PREFIX = "tail:";
+// 逻辑地址既包括正文 id / 新题，也包括旁注的对话、旁注 id；私稿格不是共享逻辑地址。
+function isLogicalDraftKey(key) {
+  return !!key && (!key.includes(":") || /^thread:[^:]+:[^:]+$/.test(key));
+}
+function sideDraftBelongsTo(at, id) {
+  const key = tailKeyOf(at) ?? at;
+  return key.startsWith(`${SIDE_DRAFT_PREFIX}${id}:`);
+}
 /** 专司里另配的一份：缺的补上，认不得的接口换回各职的起手（审查 OpenAI 兼容、生图硅基流动） @returns {Duty} */
 function normalizeDuty(raw, api) {
   const d = raw && typeof raw === "object" ? raw : {};
@@ -106,7 +117,17 @@ function normalizeStoreData(value) {
         // 借 Codex CLI 登录的「Codex 订阅」换成了官方登录的「ChatGPT 订阅」
         ...(p.api === "codex" ? { api: "chatgpt" } : {}),
         ...(p.reasoning !== undefined ? { reasoning: normalizeReasoning(p.reasoning) } : {})
-      }));
+      }))
+      .map(p => {
+        // 旧键把非 Anthropic 的接口一并写成 openai|<地址>|<模型>（硅基流动、ChatGPT 订阅也在内），
+        // 新版按真实接口分开记。旧标记按旧版在同一个 api 下会写的键认得的，迁到新键；
+        // 曾改过接口又保留地址模型的此刻分不出，宁可先认下（下次改接口即失效），也别丢手填的档位。
+        const key = reasoningProbeKey(p),
+          oldKey = `${profileApi(p) === "anthropic" ? "anthropic" : "openai"}|${String(p.baseUrl || "").trim()}|${String(p.model || "").trim()}`;
+        if (p.reasoningProbed === oldKey) p.reasoningProbed = key;
+        if (p.reasoningProbed === "manual|" + oldKey) p.reasoningProbed = "manual|" + key;
+        return p;
+      });
     settings.presets = normalizePresets(settings.presets);
     if (!settings.presets.some(preset => preset.id === settings.presetId)) settings.presetId = "";
     settings.groups = (Array.isArray(settings.groups) ? settings.groups : [])
@@ -192,6 +213,11 @@ function readLocalStoreRecord() {
       revision: Number(meta?.revision) || 0,
       dbOnly: meta?.dbOnly === true,
       split: meta?.split === true,
+      // 正文与基准分键存：正文旁记着写它时的基准指纹与「还有没有未确认的改动」（见 20-config.js 的 rememberConfigBase）
+      base: typeof meta?.base === "string" ? meta.base : "",
+      dirty: meta?.dirty === true,
+      // 有没有这套标记：旧版缓存没写，判「正文是不是本页的编辑」时照旧按老规矩来
+      tagged: typeof meta?.dirty === "boolean",
       // 旧版是纯 id 的名单，新版是 [id, 删除时刻]：两样都认（见 30-chats.js 的 hydrateStore 与 deleteConversationStorage）
       pendingDeletes: Array.isArray(meta?.pendingDeletes)
         ? meta.pendingDeletes.filter(Boolean).map(item => (Array.isArray(item) ? [String(item[0]), Number(item[1]) || 0] : String(item)))
@@ -204,6 +230,21 @@ function readLocalStoreRecord() {
 }
 function loadStore() {
   return normalizeStoreData(readLocalStoreRecord()?.data);
+}
+// 开页时记下配置缓存的正文与基准：正文只序列化一次，指纹就从这一份算（见 30-chats.js 的 hydrateStore）；
+// 基准指纹与「有没有未确认的改动」来自 localStorage 里正文旁写的元数据，syncConfigWithDisk 拿它判是不是本页的编辑
+// （见 20-config.js 的 restoreConfigBase）。启动与测试都经 hydrateStore 走这一处，别另写读取口径
+function readConfigCache() {
+  const local = readLocalStoreRecord(),
+    bootText = JSON.stringify(metaOf());
+  return {
+    local,
+    base: local?.base || "",
+    dirty: local?.dirty === true,
+    tagged: local?.tagged === true,
+    bootText,
+    hash: hashText(bootText)
+  };
 }
 // 旧版草稿只存一段字符串；统一成 { text, attachments, quote }，此后各处只认对象
 /** @returns {Draft} */

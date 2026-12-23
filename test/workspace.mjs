@@ -1,9 +1,9 @@
 // 工作区：独立树、页签、预览、搜索、命令区与浏览器切换。
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { officeZipFixture } from "./helpers/office-zip.mjs";
 import { createRequire } from "node:module";
 const { readOffice } = createRequire(import.meta.url)("../server/work/office.js");
-import { connect, check, sleep, PAGE, ARCHIVE } from "./lib.mjs";
+import { connect, check, sleep, PAGE, ARCHIVE, TMP } from "./lib.mjs";
 const { send, evalJs, waitFor, close } = await connect();
 // 工作区的实情（页面脚本包在闭包里读不到变量，只好看 DOM）：断言不过时一并写出来，省得再猜
 const workState = () =>
@@ -43,6 +43,9 @@ writeFileSync(`${ROOT}/笔记.md`, "# 笔记\n\n工作区里的这一份。\n");
 writeFileSync(`${ROOT}/引用.md`, "# 引用\n\n[去另一份](一页.txt)\n");
 // 引用的写法与页签只差大小写：Windows 上是同一份（判据走工作区路径键，不认字面）
 writeFileSync(`${ROOT}/自引.md`, "# 自引\n\n[看自己](自引.MD)\n");
+// 工作根之外的一份：预览取件不限根，编辑却只认工作根（/api/work/read 的 roam:false）
+writeFileSync(`${TMP}/根外.md`, "# 根外\n\n工作根之外的那一份。\n");
+writeFileSync(`${ROOT}/外引.md`, "# 外引\n\n[去根外](../../../根外.md)\n");
 writeFileSync(`${ROOT}/一页.txt`, "只有一页字。\n");
 writeFileSync(`${ROOT}/.gitattributes`, "* text=auto eol=lf\n");
 writeFileSync(`${ROOT}/CustomConfig`, "alpha=1\n");
@@ -52,11 +55,14 @@ writeFileSync(`${ROOT}/数据表.csv`, '"品名",数量,备注\n藜麦,2,"原备
 // 列数不齐的 CSV：表格画面会把短行补齐到等宽，但那只是画面的事，写回时不能长出尾部的空列
 writeFileSync(`${ROOT}/不等宽.csv`, "品名,数量,备注\n香蕉,2\n苹果,1,\n");
 writeFileSync(`${ROOT}/空记录.csv`, "姓名,备注\n甲\n乙,保留\n");
+writeFileSync(`${ROOT}/空行.csv`, "h\nA\n\nB\n\n");
 writeFileSync(`${ROOT}/空记录.tsv`, "姓名\t备注\n甲\n乙\t保留\n");
 // 冲突用：编辑期间由外部改这份原件
 writeFileSync(`${ROOT}/冲突.csv`, "甲,乙\n1,2\n");
 // 在别的页签上点它的保存朱点：冲突的这份不是当前页签，对照页也得出得来
 writeFileSync(`${ROOT}/旁签.csv`, "甲,乙\n1,2\n");
+// 编辑期间原件被外面删掉：保存回的是「原件已不在」，不是「被改过」
+writeFileSync(`${ROOT}/删掉.txt`, "要留住的字。\n");
 writeFileSync(
   `${ROOT}/笔记本.ipynb`,
   JSON.stringify(
@@ -78,6 +84,11 @@ writeFileSync(
     null,
     2
   ) + "\n"
+);
+// 元数据里有个超出 JS 精确表示范围的大整数：整份 parse 再 stringify 会把它改写
+writeFileSync(
+  `${ROOT}/大数.ipynb`,
+  `{\n  "cells": [{"cell_type": "markdown", "metadata": {}, "source": ["# 大数\\n"]}],\n  "metadata": {"big": 9007199254740993},\n  "nbformat": 4,\n  "nbformat_minor": 5\n}\n`
 );
 writeFileSync(`${ROOT}/子夹/深.md`, "# 深一层\n");
 // 言的运行数据（目录记忆、图）落在 .yan/：工作区照列，想读的时候点开就是，不必另开一条路
@@ -284,6 +295,29 @@ if (process.platform === "win32") {
     await evalJs(`document.querySelector("#stageWork").innerHTML.slice(0, 240)`)
   );
 }
+// 借看的是工作根之外的一份：预览照旧看得见（取件不限根），编辑入口却不能挂——
+// 编辑走 /api/work/read 的 roam:false，必然报「路径越出了工作目录」，只留下一张能看不能改的页签
+await evalJs(`document.querySelector('[data-work-file$="/外引.md"]').click(); true`);
+await waitFor(`document.querySelector("#fileViewerStage h1")?.textContent === "外引"`);
+await evalJs(`document.querySelector('#fileViewerStage a[data-file="根外.md"]').click(); true`);
+await waitFor(`document.querySelector("#fileViewerStage h1")?.textContent === "根外"`);
+check(
+  "借看工作根之外的一份：预览照看，不挂编辑入口",
+  await evalJs(`!document.querySelector("#stageWork [data-work-edit-borrowed]") && !document.querySelector("#stageWork [data-work-edit]")`),
+  await evalJs(
+    `JSON.stringify({ btns: [...document.querySelectorAll("#stageWork [data-work-edit], #stageWork [data-work-edit-borrowed]")].map(b => b.dataset.workEditBorrowed === "" ? "borrowed" : "tab"), parent: document.querySelector("#fileViewer")?.parentElement?.id })`
+  )
+);
+// 根内的借看不受影响：同一段路仍旧给铅笔
+await evalJs(`document.querySelector('[data-work-file$="/引用.md"]').click(); true`);
+await waitFor(`document.querySelector("#fileViewerStage h1")?.textContent === "引用"`);
+await evalJs(`document.querySelector('#fileViewerStage a[data-file="一页.txt"]').click(); true`);
+await waitFor(`document.querySelector("#fileViewerStage pre")?.textContent.includes("只有一页字")`);
+check(
+  "根内借看仍挂编辑入口",
+  await evalJs(`!!document.querySelector("#stageWork [data-work-edit-borrowed]")`),
+  await evalJs(`document.querySelector("#stageWork").innerHTML.slice(0, 240)`)
+);
 await evalJs(`document.querySelector('[data-work-file$="/笔记.md"]').click(); true`);
 await waitFor(`document.querySelector("#fileViewerStage h1")?.textContent === "笔记"`);
 // 真实鼠标双击，确保单击不会重建目录行而吞掉 dblclick。
@@ -948,6 +982,21 @@ check(
     check(`${ext}：重开后空记录还在原位`, reopened === JSON.stringify(["", "乙保留"]), reopened);
   }
 
+  // 记录之间的物理空行、末尾的多个空行不因为改一格被吞掉（报告 09）
+  await evalJs(`document.querySelector('[data-work-file$="/空行.csv"]').click(); true`);
+  await waitFor(
+    `document.querySelector("#fileViewerName").textContent === "空行.csv" && !!document.querySelector("#fileViewerStage .file-viewer-table")`
+  );
+  await evalJs(`document.querySelector("[data-work-edit]").click(); true`);
+  await waitFor(`!!document.querySelector("#fileViewerStage .work-table-editor .work-table-cell")`);
+  await evalJs(
+    `(() => { const cell = document.querySelector('.work-table-cell[data-row="1"][data-col="0"]'); cell.focus(); cell.textContent = "new"; cell.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`
+  );
+  await evalJs(`document.querySelector("[data-work-save]").click(); true`);
+  await waitFor(`!document.querySelector(".work-tab.on .work-dirty-dot")`);
+  const blankSaved = readFileSync(`${ROOT}/空行.csv`, "utf8");
+  check("CSV 改一格不吞记录之间的物理空行与末尾空行", blankSaved === "h\nnew\n\nB\n\n", JSON.stringify(blankSaved));
+
   // 原件在编辑期间被外部改过：保存不覆盖，但不能只报一句就没下文——对照两版、复制草稿、弃稿载入新版
   await evalJs(`document.querySelector('[data-work-file$="/冲突.csv"]').click(); true`);
   await waitFor(`!!document.querySelector("#fileViewerStage .file-viewer-table")`);
@@ -1092,6 +1141,57 @@ check(
     )
   );
 
+  // 编辑期间原件被外面删掉：写回去会凭空造出一个人已经删掉的文件，对照两版也无从取回。
+  // 说的话要与此刻的事实对齐（「原件已不在」不是「被改过」），按钮只留走得通的那条路
+  await evalJs(`document.querySelector('[data-work-file$="/删掉.txt"]').click(); true`);
+  await waitFor(`document.querySelector("#fileViewerStage pre")?.textContent.includes("要留住的字")`);
+  await evalJs(`document.querySelector("#stageWork [data-work-edit]").click(); true`);
+  await waitFor(`!!document.querySelector("#fileViewerStage .work-file-editor")`);
+  await evalJs(
+    `(() => { const box = document.querySelector("#fileViewerStage .work-file-editor"); box.value = "改过的字。\\n"; box.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`
+  );
+  unlinkSync(`${ROOT}/删掉.txt`);
+  await evalJs(`document.querySelector("[data-work-save]").click(); true`);
+  await waitFor(`!document.querySelector("#confirmModal").classList.contains("hidden")`);
+  check(
+    "原件已被删除时照实说，不报「已被修改」",
+    await evalJs(
+      `(() => { const title = document.querySelector("#confirmTitle")?.textContent || ""; const body = document.querySelector("#confirmBody")?.textContent || ""; return title.includes("不在") && !title.includes("已被修改") && body.includes("没") && !body.includes("已被修改"); })()`
+    ),
+    await evalJs(
+      `JSON.stringify([document.querySelector("#confirmTitle")?.textContent, document.querySelector("#confirmBody")?.textContent])`
+    )
+  );
+  check(
+    "只留走得通的那条路：复制草稿，不摊「对照两版」",
+    await evalJs(
+      `document.querySelector("#confirmOk").textContent === "复制草稿" && document.querySelector("#confirmCancel").textContent !== "对照两版"`
+    ),
+    await evalJs(`document.querySelector("#confirmCancel")?.textContent`)
+  );
+  check("没有凭白把删掉的文件写回来", !existsSync(`${ROOT}/删掉.txt`));
+  await evalJs(`document.querySelector("#confirmCancel").click(); true`);
+  await waitFor(`document.querySelector("#confirmModal").classList.contains("hidden")`);
+  check("点「留着草稿」后稿还在、朱点还在", await evalJs(`!!document.querySelector(".work-tab.on .work-dirty-dot")`));
+  await evalJs(
+    `(() => {
+       window.__copied = null;
+       Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__copied = text; } } });
+       return true;
+     })()`
+  );
+  await evalJs(`document.querySelector("[data-work-save]").click(); true`);
+  await waitFor(`!document.querySelector("#confirmModal").classList.contains("hidden")`);
+  await evalJs(`document.querySelector("#confirmOk").click(); true`);
+  await waitFor(`document.querySelector("#toast")?.textContent === "草稿已复制"`);
+  check("复制草稿把整份稿交了出去", await evalJs(`window.__copied === "改过的字。\\n"`), await evalJs(`JSON.stringify(window.__copied)`));
+  await evalJs(`delete navigator.clipboard; true`);
+  // 收干净：关掉这一张（稿弃掉），后面的用例从没有朱点的页签接着走
+  await evalJs(`document.querySelector(".work-tab.on [data-work-tab-close]").click(); true`);
+  await waitFor(`!document.querySelector("#confirmModal").classList.contains("hidden")`);
+  await evalJs(`document.querySelector("#confirmCancel").click(); true`);
+  await waitFor(`!document.querySelector(".work-tab.on")?.textContent.includes("删掉.txt")`);
+
   await evalJs(`document.querySelector('[data-work-file$="/笔记本.ipynb"]').click(); true`);
   await waitFor(`document.querySelector("#fileViewerStage pre")?.textContent.includes("print(1)")`);
   await evalJs(`document.querySelector("[data-work-edit]").click(); true`);
@@ -1106,6 +1206,21 @@ check(
   check(
     "Notebook 原地编辑保存保留原有结构与输出",
     nbSaved.cells[1].source.join("") === "print(2)\n" && nbSaved.cells[1].outputs[0].text[0] === "ok\n"
+  );
+
+  // 笔记本里有 JS 不能精确表示的数字（报告 23）：不进格子编辑，只给源码——整份往返会把没动过的大整数改写
+  await evalJs(`document.querySelector('[data-work-file$="/大数.ipynb"]').click(); true`);
+  await waitFor(
+    `document.querySelector("#fileViewerName").textContent === "大数.ipynb" && !!document.querySelector("[data-work-edit]")`,
+    8000
+  );
+  await evalJs(`document.querySelector("[data-work-edit]").click(); true`);
+  await waitFor(`!!document.querySelector("#fileViewerStage .work-file-editor")`, 8000).catch(() => {});
+  check(
+    "笔记本里有大整数：不进格子编辑，只给源码",
+    (await evalJs('document.querySelectorAll(".work-ipynb-cell").length === 0')) &&
+      (await evalJs('!!document.querySelector("#fileViewerStage .work-file-editor")')) &&
+      readFileSync(`${ROOT}/大数.ipynb`, "utf8").includes("9007199254740993")
   );
 
   // 进编辑：等预览落定、工具条挂出那一枚；Markdown 是块内就地改，切到源码才有一整块编辑框可打字
@@ -1173,15 +1288,26 @@ check(
 
 // 目录树顶栏操作、右键纸签菜单与行内新建/改名/删除（含 .gitignore 一类点文件）
 {
-  const contextClick = async (selector, offsetX = 12, offsetY = 10) => {
+  const contextClick = async selector => {
+    const target = `document.querySelector(${JSON.stringify(selector)})`;
+    await waitFor(`${target}?.matches(".work-row:not(.renaming)")`);
+    await evalJs(`new Promise(resolve => {
+      ${target}.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+    })`);
     const point = await evalJs(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (${offsetY} >= 0) el.scrollIntoView({ block: "nearest" });
-      const rect = el.getBoundingClientRect();
-      return { x: rect.x + ${offsetX}, y: ${offsetY} < 0 ? rect.bottom + ${offsetY} : rect.y + ${offsetY} };
+      const row = ${target};
+      if (!row) return null;
+      const rect = row.getBoundingClientRect();
+      const x = Math.floor(rect.left + rect.width / 2), y = Math.floor(rect.top + rect.height / 2);
+      const hit = document.elementFromPoint(x, y);
+      return { x, y, hit: hit?.closest(".work-row") === row, actual: hit?.closest(".work-row")?.dataset.workFile || hit?.className || "" };
     })()`);
-    await send("Input.dispatchMouseEvent", { ...point, type: "mousePressed", button: "right", clickCount: 1 });
-    await send("Input.dispatchMouseEvent", { ...point, type: "mouseReleased", button: "right", clickCount: 1 });
+    if (!point?.hit) throw Error(`右键没有命中 ${selector}: ${JSON.stringify(point)}`);
+    const { x, y } = point;
+    await send("Input.dispatchMouseEvent", { x, y, type: "mousePressed", button: "right", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { x, y, type: "mouseReleased", button: "right", clickCount: 1 });
+    await waitFor(`${target}?.classList.contains("ctx-target") && !!document.querySelector('.chip-pop[data-kind="work-ctx"]')`);
   };
   const keyPress = async (key, code, windowsVirtualKeyCode, modifiers = 0, text = "") => {
     const event = { key, code, windowsVirtualKeyCode, modifiers };
@@ -1247,6 +1373,9 @@ check(
   await waitFor(`!!document.querySelector("#fileViewerStage .work-file-editor")`);
   await evalJs(
     `(() => { const ta = document.querySelector("#fileViewerStage .work-file-editor"); ta.value = "改名后的稿\\n"; ta.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`
+  );
+  await waitFor(
+    'document.querySelector(".work-tab.on")?.textContent.includes("CustomConfig") && !!document.querySelector(".work-tab.on .work-dirty-dot")'
   );
   await contextClick('#workStrips [data-work-file$="/CustomConfig"]');
   await waitFor("document.querySelector('.chip-pop[data-kind=\"work-ctx\"]') !== null");
@@ -1359,6 +1488,170 @@ check(
   await evalJs('document.querySelector("#confirmOk").click(); true');
   await waitFor("!document.querySelector('#workStrips [data-work-dir$=\"/新建子夹\"]')");
   check("删除非空文件夹连同子件一并移除", !existsSync(`${ROOT}/新建子夹`));
+  // 删掉多张页签所在的目录后，当前签与画面要对得上（报告 11）：夹具 [页签夹/a, 页签夹/b, 停在这里, 另一件]，
+  // 当前停在「停在这里」；删掉页签夹后应仍停在它，而不是落到下一张
+  mkdirSync(`${ROOT}/页签夹`, { recursive: true });
+  writeFileSync(`${ROOT}/页签夹/a.txt`, "A\n");
+  writeFileSync(`${ROOT}/页签夹/b.txt`, "B\n");
+  writeFileSync(`${ROOT}/停在这里.md`, "# 停在这里的正文\n");
+  writeFileSync(`${ROOT}/另一件.md`, "# 另一件\n");
+  await evalJs(
+    'if (document.querySelector(\'[data-work-mode="list"]\')?.getAttribute("aria-pressed") !== "true") document.querySelector(\'[data-work-mode="list"]\').click(); true'
+  );
+  await evalJs('document.querySelector("[data-work-refresh]")?.click(); true');
+  await waitFor(`!!document.querySelector('#workStrips [data-work-dir$="/页签夹"]')`, 8000);
+  await evalJs(`document.querySelector('#workStrips [data-work-dir$="/页签夹"]').click(); true`);
+  await waitFor(`!!document.querySelector('#workStrips [data-work-file$="/页签夹/a.txt"]')`);
+  for (const name of ["页签夹/a.txt", "页签夹/b.txt", "停在这里.md", "另一件.md"]) {
+    await evalJs(
+      `(() => { const row = document.querySelector('#workStrips [data-work-file$="/${name}"]'); row.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; })()`
+    );
+    await waitFor(
+      `[...document.querySelectorAll("#workTabs .work-tab")].some(tab => tab.textContent.includes(${JSON.stringify(name.split("/").pop())}))`,
+      8000
+    );
+  }
+  await evalJs("document.querySelector('#workStrips [data-work-file$=\"/停在这里.md\"]').click(); true");
+  await waitFor('document.querySelector(".work-tab.on")?.textContent.includes("停在这里")', 8000);
+  await evalJs(
+    `(() => { const row = document.querySelector('#workStrips [data-work-dir$="/页签夹"]'); row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: 40, clientY: 40 })); return true; })()`
+  );
+  await waitFor('document.querySelector(\'.chip-pop[data-kind="work-ctx"] [data-menu="delete"]\') !== null');
+  await evalJs('document.querySelector(\'.chip-pop[data-kind="work-ctx"] [data-menu="delete"]\').click(); true');
+  await waitFor('!document.querySelector("#confirmModal").classList.contains("hidden")');
+  await evalJs('document.querySelector("#confirmOk").click(); true');
+  await waitFor(`!document.querySelector('#workStrips [data-work-dir$="/页签夹"]')`, 8000);
+  await waitFor('document.querySelector(".work-tab.on")?.textContent.includes("停在这里")', 8000).catch(() => {});
+  check(
+    "删掉目录后当前签与画面仍停在原来那一张",
+    (await evalJs('document.querySelector(".work-tab.on")?.textContent.includes("停在这里")')) &&
+      (await evalJs('document.querySelector("#fileViewerStage")?.textContent.includes("停在这里的正文")'))
+  );
+
+  // 两趟行内提交交错（报告 12）：新建那一趟的回执迟到，回来时改名这一趟正在飞。
+  // 回执只该清自己那一趟的标记——把后来这一趟的也清掉，改名输入框还开着，再按一次回车就重复发一遍
+  writeFileSync(`${ROOT}/交错乙.txt`, "乙\n");
+  await evalJs('document.querySelector("[data-work-refresh]")?.click(); true');
+  await waitFor(`!!document.querySelector('#workStrips [data-work-file$="/交错乙.txt"]')`, 8000);
+  await evalJs(`(() => {
+    const orig = window.fetch;
+    window.__moveCalls = 0;
+    window.__restoreFetch2 = () => { window.fetch = orig; };
+    window.fetch = (url, opts) => {
+      const body = typeof opts?.body === "string" ? opts.body : "";
+      if (!String(url).includes("/api/bus/send")) return orig(url, opts);
+      let wait = 0;
+      if (body.includes("/api/archive/move")) {
+        window.__moveCalls += 1;
+        wait = 900;
+      } else if (body.includes("/api/work/write")) wait = 400;
+      if (!wait) return orig(url, opts);
+      return new Promise((resolve, reject) => setTimeout(() => orig(url, opts).then(resolve, reject), wait));
+    };
+    return true;
+  })()`);
+  // 甲趟：新建一个文件，回执 400ms 后才到
+  await evalJs("document.querySelector('.work-bar [data-work-new=\"file\"]').click(); true");
+  await waitFor('document.activeElement?.classList.contains("work-rename")');
+  await evalJs('document.activeElement.value = "交错新件.txt"; true');
+  await keyPress("Enter", "Enter", 13);
+  await sleep(100);
+  // 乙趟：新建还在飞的时候开一次改名，回执 900ms。
+  // 先把焦点从那行新建输入框上移开：移除它时浏览器会派 focusout，冲击同一个重画循环
+  await evalJs("document.activeElement?.blur?.(); true");
+  await evalJs(
+    `(() => { const row = document.querySelector('#workStrips [data-work-file$="/交错乙.txt"]'); row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: 40, clientY: 40 })); return true; })()`
+  );
+  await waitFor('document.querySelector(\'.chip-pop[data-kind="work-ctx"] [data-menu="rename"]\') !== null');
+  await evalJs('document.querySelector(\'.chip-pop[data-kind="work-ctx"] [data-menu="rename"]\').click(); true');
+  await waitFor('document.activeElement?.classList.contains("work-rename")');
+  await evalJs('document.activeElement.value = "交错乙改.txt"; true');
+  await keyPress("Enter", "Enter", 13);
+  // 新建那一趟的回执先到（约 400ms），旧代码此时会把改名这一趟的标记清掉
+  await sleep(500);
+  await evalJs('document.querySelector("#workStrips .work-rename")?.focus(); true');
+  await keyPress("Enter", "Enter", 13);
+  await sleep(900);
+  await evalJs("window.__restoreFetch2?.(); true");
+  const moveCalls = await evalJs("window.__moveCalls");
+  check("两趟行内提交交错：迟到的回执不放开后一趟，改名只发一次", moveCalls === 1, String(moveCalls));
+  check("两趟行内提交交错：改名照旧落盘", existsSync(`${ROOT}/交错乙改.txt`));
+  // 反方向：先改甲，在甲回执前打开乙、写好新名字。甲落盘后可刷新列表，不能清乙的输入。
+  for (const name of ["迟到改名甲.txt", "迟到改名乙.txt"]) writeFileSync(`${ROOT}/${name}`, "x\n");
+  await evalJs('document.querySelector("[data-work-refresh]")?.click(); true');
+  await waitFor(`!!document.querySelector('#workStrips [data-work-file$="/迟到改名乙.txt"]')`, 8000);
+  await evalJs(`(() => {
+    const orig = window.fetch;
+    window.__restoreRenameFetch = () => { window.fetch = orig; };
+    window.fetch = (url, opts) => {
+      const body = typeof opts?.body === "string" ? opts.body : "";
+      if (!String(url).includes("/api/bus/send") || !body.includes("/api/archive/move") || !body.includes("迟到改名甲.txt"))
+        return orig(url, opts);
+      return new Promise((resolve, reject) => {
+        window.__releaseOldRename = () => orig(url, opts).then(resolve, reject);
+      });
+    };
+    return true;
+  })()`);
+  const startDelayedRename = async (name, next) => {
+    await evalJs(`(() => {
+      const row = document.querySelector('#workStrips [data-work-file$="/${name}"]');
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: 40, clientY: 40 }));
+      return true;
+    })()`);
+    await waitFor(`!!document.querySelector('.chip-pop[data-kind="work-ctx"] [data-menu="rename"]')`);
+    await evalJs(`document.querySelector('.chip-pop[data-kind="work-ctx"] [data-menu="rename"]').click(); true`);
+    await waitFor('document.activeElement?.classList.contains("work-rename")');
+    await evalJs(`document.activeElement.value = ${JSON.stringify(next)}; true`);
+  };
+  try {
+    await startDelayedRename("迟到改名甲.txt", "甲已改.txt");
+    await keyPress("Enter", "Enter", 13);
+    await waitFor('typeof window.__releaseOldRename === "function"');
+    await evalJs("document.activeElement?.blur?.(); true");
+    await startDelayedRename("迟到改名乙.txt", "乙已改.txt");
+    await evalJs("window.__releaseOldRename(); true");
+    await waitFor(`!!document.querySelector('#workStrips [data-work-file$="/甲已改.txt"]')`, 8000);
+    const preserved = await evalJs(`(() => {
+      const input = document.querySelector('#workStrips [data-work-file$="/迟到改名乙.txt"] .work-rename');
+      return input?.value === "乙已改.txt" && input === document.activeElement;
+    })()`);
+    check("旧改名回执落盘后保留下一趟的输入和值", preserved && existsSync(`${ROOT}/甲已改.txt`));
+    if (preserved) {
+      await keyPress("Enter", "Enter", 13);
+      await waitFor(`!!document.querySelector('#workStrips [data-work-file$="/乙已改.txt"]')`, 8000);
+      check("旧改名回执之后下一趟仍能落盘", existsSync(`${ROOT}/乙已改.txt`));
+    }
+  } finally {
+    await evalJs("window.__restoreRenameFetch?.(); true");
+  }
+  // 建件回执跨过换根（报告 10）：新建还没回话就点面包屑换到上一层；迟到的回执不能把旧根的名字拼到新根上，
+  // 也不能拿旧根的文件打开页签（文件本身仍按旧根写盘）
+  await evalJs(`(() => {
+    const orig = window.fetch;
+    window.__restoreFetch = () => { window.fetch = orig; };
+    window.fetch = (url, opts) => {
+      const body = typeof opts?.body === "string" ? opts.body : "";
+      if (String(url).includes("/api/bus/send") && body.includes("/api/work/write")) {
+        return new Promise((resolve, reject) => setTimeout(() => orig(url, opts).then(resolve, reject), 900));
+      }
+      return orig(url, opts);
+    };
+    return true;
+  })()`);
+  await evalJs("document.querySelector('.work-bar [data-work-new=\"file\"]').click(); true");
+  await waitFor('document.activeElement?.classList.contains("work-rename")');
+  await evalJs('document.activeElement.value = "晚到的.txt"; true');
+  await keyPress("Enter", "Enter", 13);
+  await sleep(100);
+  await evalJs('(() => { const crumb = document.querySelector("#workCrumbs [data-work-dir]"); crumb?.click(); return !!crumb; })()');
+  await sleep(1500);
+  await evalJs("window.__restoreFetch?.(); true");
+  check(
+    "新建回执迟到、根已换：不打开旧根的页签，文件仍按旧根写盘",
+    existsSync(`${ROOT}/晚到的.txt`) &&
+      (await evalJs('![...document.querySelectorAll("#workTabs .work-tab")].some(tab => tab.textContent.includes("晚到的"))'))
+  );
 }
 
 check("全程没有页面异常", await evalJs(`window.__yanExceptions.length === 0`), await evalJs(`JSON.stringify(window.__yanExceptions)`));

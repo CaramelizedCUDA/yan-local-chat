@@ -202,7 +202,7 @@ test("learnReasoningLevels：从报错里认出接口支持的几档，被拒的
   // 旧版只有档位没有标记的：当手填的，绑在当前身份上
   const old = { model: "m", baseUrl: "https://x/v1", reasoningLevels: "low, high" };
   assert.equal(f.reasoningProbed(old), true);
-  assert.equal(old.reasoningProbed, "manual|openai|https://x/v1|m");
+  assert.equal(old.reasoningProbed, "manual|v2|openai|https://x/v1|m");
 });
 test("isReadOnlyCommand：开发与系统检查免确认，只放行纯展示管道", () => {
   assert.equal(f.isReadOnlyCommand("git status"), true);
@@ -352,7 +352,7 @@ test("repairEchartsOption：直角坐标的标签算进格子，没写格子的�
 });
 test("anthropicRequest：system 单列、工具结果并进 user、思考块回传、工具定义与思考预算换算", () => {
   const body = f.anthropicRequest({
-    model: "claude",
+    model: "claude-sonnet-4-5",
     max_tokens: 4096,
     temperature: 0.7,
     reasoning_effort: "medium",
@@ -877,6 +877,7 @@ test("结束原因：认不出的原样交出，由页面的白名单判半途�
   };
   assert.equal(await stopWith("end_turn"), "stop");
   assert.equal(await stopWith("max_tokens"), "length");
+  assert.equal(await stopWith("model_context_window_exceeded"), "context_length");
   assert.equal(await stopWith("refusal"), "refusal");
   const redacted = [
     ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "redacted_thinking", data: "密文" } }],

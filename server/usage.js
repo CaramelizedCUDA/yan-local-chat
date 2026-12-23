@@ -5,24 +5,44 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
-const { jsonRoute, writeAtomic, parseJsonText, errorText } = require("./http.js");
+const { jsonRoute, writeAtomic, parseJsonText, errorText, uniqueStamp } = require("./http.js");
 
 const KINDS = ["main", "helper", "side", "review", "image"];
+const plainObject = (/** @type {any} */ value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+// 日用量归一：每天须是普通对象，各类记数须是有限数值；形状不对一律当坏文件，免得赋值抛错或数组属性静默丢掉。
+function cleanDays(/** @type {any} */ value) {
+  if (value === undefined) return {};
+  if (!plainObject(value)) return null;
+  const entries = [];
+  for (const [day, row] of Object.entries(value)) {
+    if (!plainObject(row)) return null;
+    for (const amount of Object.values(row)) if (typeof amount !== "number" || !Number.isFinite(amount)) return null;
+    entries.push([day, Object.fromEntries(Object.entries(row))]);
+  }
+  return Object.fromEntries(entries);
+}
 
 /** @param {{ file: () => string, route?: typeof jsonRoute }} options */
 module.exports = function createUsage({ file, route = jsonRoute }) {
   // 把批次回执和日用量写进同一次原子替换：桥接已记账、页面没收到 ACK 时，
   // 页面重试同一个 batchId 不再重复入账。旧的只有 days 的文件仍能读。
   function read(target) {
+    let bytes;
     try {
-      const saved = parseJsonText(fs.readFileSync(target, "utf8")) || {};
-      return {
-        days: saved.days && typeof saved.days === "object" ? saved.days : {},
-        batches: Array.isArray(saved.batches) ? saved.batches : []
-      };
+      bytes = fs.readFileSync(target);
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       return { days: {}, batches: [] };
+    }
+    try {
+      const saved = parseJsonText(bytes);
+      if (!plainObject(saved)) throw SyntaxError("用量形状不对");
+      const days = cleanDays(saved.days);
+      if (!days || (saved.batches !== undefined && !Array.isArray(saved.batches))) throw SyntaxError("用量形状不对");
+      return { days, batches: Array.isArray(saved.batches) ? saved.batches : [] };
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { days: {}, batches: [], corrupt: bytes };
     }
   }
   // 同一存储根短时间到达的批次一起记账；写盘成功才确认，仍是原来的原子提交语义。
@@ -43,7 +63,9 @@ module.exports = function createUsage({ file, route = jsonRoute }) {
       }
       if (dirty) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        writeAtomic(target, JSON.stringify({ 言: "用量", ...state }, null, 1));
+        const { days, batches, corrupt } = state;
+        if (corrupt) fs.writeFileSync(target + "." + uniqueStamp() + ".bad", corrupt, { flag: "wx", flush: true });
+        writeAtomic(target, JSON.stringify({ 言: "用量", days, batches }, null, 1), true);
       }
       group.items.forEach((item, i) => item.resolve(results[i]));
     } catch (error) {

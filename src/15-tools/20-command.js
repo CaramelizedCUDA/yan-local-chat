@@ -35,7 +35,8 @@ defineTool({
         step.skipped = true;
         return { ok: false, content: prompt("assistant.declined"), display: "" };
       }
-      escalated = !!step.sandboxWhy;
+      // 只有仍在「问而后行」（人明确批了这一条）才算批准出沙箱；切到审而后行 / 径行时不静默关闭沙箱
+      escalated = !!step.sandboxWhy && commandPolicyOf(conversation) === "ask";
     }
     // 用户可能在请示条上把这一段对话切成了径行：执行前再取一次，不沿用旧档位
     policy = commandPolicyOf(conversation);
@@ -80,10 +81,12 @@ defineTool({
     }
     if (background) {
       step.exitCode = data.exitCode ?? undefined;
-      // 还在跑的：等它结束再叫醒开它的那一个——主答（这段对话），或帮手自己（帮手手上有它就睡着等，见 90-delegate.js）
-      if (data.running) {
-        step.bg = { id: data.id, key: data.key, state: "running", started: Date.now() - (Number(data.durationMs) || 0) };
-        watchBackground(conversation, ctx.assistant, step);
+      // 还在跑的：等它结束再叫醒开它的那一个——主答（这段对话），或帮手自己（帮手手上有它就睡着等，见 90-delegate.js）。
+      // 已经结束、后面还有没领完的输出：留着编号与凭据，接着 check_command 领得到
+      const identity = backgroundIdentity(data);
+      if (identity) {
+        step.bg = identity;
+        if (identity.state === "running") watchBackground(conversation, ctx.assistant, step);
       }
       return {
         ok: data.running || commandRan(data),
@@ -99,6 +102,20 @@ defineTool({
     };
   }
 });
+
+// 后台开出去的一条：还在跑的挂上等它结束；已经结束、输出还没领完的也留住编号与凭据——
+// check_command 靠它接着领后面的输出（见 bgStepOf），但它已不会再叫，不挂唤醒
+/**
+ * @param {{ id?: string, key?: string, running?: boolean, more?: boolean, durationMs?: number }} data
+ * @returns {{ id: string, key: string, state: "running"|"done", started: number } | null}
+ */
+function backgroundIdentity(data, now = Date.now()) {
+  if (!data?.id || !data?.key) return null;
+  const started = now - (Number(data.durationMs) || 0);
+  if (data.running) return { id: data.id, key: data.key, state: "running", started };
+  if (data.more) return { id: data.id, key: data.key, state: "done", started };
+  return null;
+}
 
 // 指令跑完了没有，不论答的是什么：打叉只留给没跑成的（shell 起不来、等满作罢、被止）。
 // 退出码是指令自己的回答——gh pr checks 还有没跑完的回 8、grep 没匹配回 1、测试不过回 1——照实写在签上、交给模型，不算这一步失败；
@@ -137,9 +154,14 @@ defineTool({
       step.exitCode = data.exitCode;
       if (started) settleBackground(started, stop ? "stopped" : "done", data.exitCode, assistant);
     }
+    const state = data.running
+      ? stop
+        ? t`${data.id} 还在进行`
+        : prompt("work.bgStillRunning", { id: data.id })
+      : t`${data.id} 已结束，退出码：${data.exitCode}`;
     return {
       ok: true,
-      content: t`${data.running ? t`${data.id} 还在进行` : t`${data.id} 已结束，退出码：${data.exitCode}`}\n--- 新的 stdout ---\n${data.stdout || t("(空)")}\n--- 新的 stderr ---\n${data.stderr || t("(空)")}`,
+      content: t`${state}\n--- 新的 stdout ---\n${data.stdout || t("(空)")}\n--- 新的 stderr ---\n${data.stderr || t("(空)")}`,
       display: data.running ? "进行中" : stop ? "已结束" : `已结束 · 退出码 ${data.exitCode}`
     };
   }
@@ -164,6 +186,7 @@ function watchBackground(conversation, assistant, step) {
   if (bgWatches.has(step.id) || !step.bg) return;
   // 叫醒时用这段对话自己的模型（续答与记账都归它），不是页面此刻开着的那段的
   const controller = new AbortController(),
+    scope = bootstrap.store,
     profile = requestJob(conversation.id)?.profile || activeProfile(conversation);
   bgWatches.set(step.id, controller);
   holdAwake();
@@ -171,7 +194,7 @@ function watchBackground(conversation, assistant, step) {
   bridge("/api/work/watch", { id: step.bg.id, key: step.bg.key }, controller.signal)
     .then(
       data => {
-        if (data.superseded) return;
+        if (data.superseded || bootstrap.store !== scope) return;
         // 等的这阵子别处可能写过这段，store 里已换了对象：签要改在当前那份上，改在旧的上人看不到、也存不下
         const message = store.conversations.find(c => c.id === conversation.id)?.messages.find(m => m.id === assistant.id),
           current = message && allSteps(message).find(s => s.id === step.id);
@@ -221,7 +244,7 @@ function watchBackground(conversation, assistant, step) {
         if (error.name === "AbortError") return;
         // 桥接断了一下（重启、睡眠醒来）：稍候再等；重启过的，那时会回 lost
         setTimeout(() => {
-          if (store.conversations.some(c => c.id === conversation.id) && step.bg?.state === "running")
+          if (bootstrap.store === scope && store.conversations.some(c => c.id === conversation.id) && step.bg?.state === "running")
             watchBackground(conversation, assistant, step);
         }, 10000);
       }
@@ -410,14 +433,19 @@ function isReadOnlyCommand(command) {
   if (/[;&<>`\r\n{}()]|\|\|/.test(text) || /-(?:ComputerName|CimSession|Session|Credential)\b/i.test(text)) return false;
   // git log / diff 带 --output 会写文件，--ext-diff 会跑外部程序：都不算只读
   if (/--output\b|--ext-diff\b|--textconv\b/i.test(text)) return false;
-  // 读着不放的（Get-Content -Wait、tail -f）会一直挂到超时：照样请示
-  if (/\s-Wait\b|\btail\s+(?:-\w*f|--follow)/i.test(text)) return false;
+  // 读着不放的（Get-Content -Wait、tail -f）会一直挂到超时；tree -o 写文件；wmic /output /node /format 可写盘、联远端或跑 XSL：都照样请示
+  if (
+    /\s-Wait\b|\btail\b[^\n|]*(?:\s-\w*f\b|\s--follow\b)|\btree\b[^\n|]*\s-o\b|\bwmic(?:\.exe)?\b[^\n|]*\/(?:output|node|format)\b/i.test(
+      text
+    )
+  )
+    return false;
   const parts = text.split("|").map(part => part.trim());
-  // diff/show 与带补丁的 log 可能运行仓库配置的外部程序。只认可明确关闭两者的简单写法。
+  // diff/show 与带补丁的 log（含 -L/-G/-S）可能运行仓库配置的外部程序。只认可明确关闭两者的简单写法。
   const gitPatch =
     /^git\s+(?:diff|show)\b/i.test(parts[0]) ||
     (/^git\s+log\b/i.test(parts[0]) &&
-      /(?:\s-[A-Za-z]*[pcu]\b|\s--(?:patch|cc|combined-all-paths|stat|numstat|shortstat|dirstat|raw)\b)/i.test(parts[0]));
+      /(?:\s-[A-Za-z]*[pcuLGS]\b|\s--(?:patch|cc|combined-all-paths|stat|numstat|shortstat|dirstat|raw)\b)/i.test(parts[0]));
   if (gitPatch) {
     const options = parts[0].split(/\s+--(?:\s|$)/, 1)[0];
     if (/["'\\]/.test(options)) return false;

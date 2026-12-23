@@ -1,5 +1,17 @@
 // 言 · 对话引擎 · 历史：每一问送给模型的历史怎么装（附件、引文、上一答的行迹、补言）
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
+
+// Relay reports use the model API user role, but are not questions from the person.
+/** @param {Message} message */
+function isHumanQuestion(message) {
+  return message.role === "user" && !message.relay?.length;
+}
+// 当前人的任务可跨正常摘要分隔继续，但不能跨旧版无摘要的主动清空边界。
+/** @param {Message[]} before */
+function humanTaskQuestion(before) {
+  const hardCut = before.findLastIndex(m => m.role === "context" && !m.summary);
+  return before.slice(hardCut + 1).findLast(m => m.status !== "error" && isHumanQuestion(m));
+}
 const HISTORY_TEXT_CHARS = 3000; // 与 server/files.js 的历史摘录一致
 // 旧版无摘要的分隔也截断发给模型的历史；页面只折叠确有摘要的前文。
 /** @param {Message[]} messages */
@@ -74,6 +86,10 @@ function inlineTextBudget(profile = activeProfile()) {
   const window = Number(profile?.contextWindow) || 0;
   return window ? Math.max(4000, Math.floor(window * 0.15)) : 24000;
 }
+// 没抽出正文的原件（扫描件 PDF 之类）整份送出时，要以 base64 编进 /api/chat 的请求 JSON：字数约是原件的 4/3，同问几件还相加。
+// 桥接那头请求体上限 32 MiB（server/http.js 的 LARGE_REQUEST_LIMIT）：32 MB 的原件编完就 42.7 MB，单按原件大小（INLINE_FILE_BYTES）卡不住。
+// 这一问合计给它们留 24 MiB 的 base64 字数——其余正文、系统提示与工具定义还留出几 MB 余量；超了的与压缩包一样给本机原件路径
+const RAW_INLINE_BASE64 = 24 * 1024 * 1024;
 // 这一答给不给翻阅文档的工具：技能的说明过长、没随消息附上时，全靠它读全文。
 // 与 15-tools/41-document.js 的登记同源（预设挑了这一组、没关本机工具），装历史时就得知道，那时还算不出实际工具表
 /** @param {Profile} profile @param {Conversation} conversation */
@@ -90,14 +106,62 @@ function attachmentTokens(file, latest, budget) {
 // 与作答当时递上的同一个写法（见 deliverSupplements），模型往后读到的先后与字句都与当时一样。下一问装历史、续写、压缩转写、
 // 上下文计数都经这里，不各写一份：当时递得进去的，往后就重装得出来，加一种递进来的话只需在登记表里给它一个 replay。
 // 若把补言折成一行冠在下一问头上，它读不出先后，会把上一答里的一句「不用了，我来」当成这一问的吩咐
-/** @typedef {{ role: "assistant", content: string } | { role: "user", step: Step, entry: Promise<Record<string, any>>|Record<string, any> }} AnswerPart */
+/** @typedef {Record<string, any> | Record<string, any>[]} Replay 一步重放出来的话：寻常一条；撮要的笔记之后还有一句请它接着做，是两条 */
+/** @typedef {{ role: "assistant", content: string } | { role: "user", step: Step, entry: Promise<Replay>|Replay }} AnswerPart */
+// 最后一次撮要把它之前的往来整个换成了笔记（见 60-context.js 的 foldByModel / keepInWindow）：重装时照那次替代的范围放。
+// 笔记之前的正文与被它盖住的步骤不再带一遍，旧笔记也随被覆盖的那一段退场——当场看到的就是这样，往后重装也要一样；
+// 笔记没盖住的补言、回报与工具结果照原位留着。
+// 这一处判定同时给右下角的上下文计数用（见 18-outline.js 的 contextEstimate）：重装送出多少，读数就该是多少。
+// 只给判定，不给步骤次序：角标每次输入都走这里，真正重装时才需要排（见 answerParts）
+/** @param {{ content?: string, steps?: Step[] }} message */
+function foldWindow(message) {
+  const content = String(message.content || ""),
+    steps = message.steps || [];
+  let foldStep = null,
+    replayFrom = 0,
+    covered = null;
+  for (const step of steps) {
+    if (step.name !== "fold" || step.status !== "done" || !step.note) continue;
+    foldStep = step;
+    replayFrom = Math.min(content.length, Math.max(0, Number(step.fold?.until ?? step.at) || 0));
+    covered = Array.isArray(step.fold?.covered) ? new Set(step.fold.covered) : null;
+  }
+  // 新笔记记录了实际被裁掉的步骤；自动撮要标记的落点不是保留段的起点，不能用它推断边界。
+  // 旧笔记继续兼容：三个口径取并集：位置在替代范围之前的，已经随那一段写进笔记；covered 里的（工具调用、旧笔记、撮要当时认下的补言与回报）
+  // 即使偏移记在不同尺度上也照丢；恰落在边界上的，按落定先后判——先于这次撮要的不再出场，之后递上的照旧留着。
+  // 补言与回报在 history 里没有 tool_call id：只按 covered 会把早先存档里的它们漏掉，只按偏移又分不出边界上那两步的先后，
+  // 于是同一句「不用了，我来」在笔记之后又递一次（见报告 01 与其复审）
+  const seq = new Map(steps.map((step, index) => [step, stepSeq(step, index)])),
+    seqOf = step => seq.get(step),
+    dropped = step =>
+      !!foldStep &&
+      step !== foldStep &&
+      (covered?.has(step.id) ||
+        (!foldStep.fold?.exactCoverage &&
+          ((Number(step.at) || 0) < replayFrom || ((Number(step.at) || 0) === replayFrom && (seqOf(step) ?? 0) < (seqOf(foldStep) ?? 0)))));
+  return { content, foldStep, replayFrom, dropped, seqOf };
+}
 /** @param {{ content?: string, steps?: Step[] }} message 一答、帮手的一趟，或续写时那一答开工前的样子 @returns {AnswerPart[]} */
 function answerParts(message, budget = inlineTextBudget()) {
-  const content = String(message.content || "");
+  const { content, foldStep, replayFrom, dropped, seqOf } = foldWindow(message),
+    // 同一处正文偏移上可以先后落两步（拟调用期间进来的补言，递上时恰逢撮要）：按步骤落定的次序排，
+    // 才是模型当时读到的先后。只看数组里排队的位置，会把后递上的补言排到笔记前面去。
+    // 排序只在这里做：上下文计数每次输入都走 foldWindow，用不到这一次排；序号表与它共用同一张
+    order = (message.steps || [])
+      .map((step, index) => ({ step, index }))
+      .sort((a, b) => (Number(a.step.at) || 0) - (Number(b.step.at) || 0) || (seqOf(a.step) ?? a.index) - (seqOf(b.step) ?? b.index))
+      .map(item => item.step);
   /** @type {AnswerPart[]} */
   const parts = [];
   let from = 0;
-  for (const step of message.steps || []) {
+  if (foldStep) {
+    // 笔记就放在被替代那一段的位置：先它，再它之后的正文与没被盖住的步骤
+    parts.push({ role: "user", step: foldStep, entry: noteMessages(foldStep.note) });
+    from = replayFrom;
+  }
+  // 按落定次序走，但撮要那一步只出场一次：它的位次由 replayFrom 定，不再按 at 排到补言前面去
+  for (const step of order) {
+    if (step === foldStep || dropped(step)) continue;
     const replay = step.status === "done" && TOOLS.get(step.name)?.replay,
       entry = replay && replay(step, { latest: false, budget });
     if (!entry) continue;
@@ -110,9 +174,10 @@ function answerParts(message, budget = inlineTextBudget()) {
   if (content.slice(from).trim()) parts.push({ role: "assistant", content: content.slice(from).trimStart() });
   return parts;
 }
-/** 一答装成送给接口的几条消息 @param {{ content?: string, steps?: Step[] }} message */
-function answerForApi(message, budget = inlineTextBudget()) {
-  return Promise.all(answerParts(message, budget).map(part => (part.role === "assistant" ? part : part.entry)));
+/** 一答装成送给接口的几条消息：一步重放出来的可能不止一条（撮要的笔记之后还要请它接着做） @param {{ content?: string, steps?: Step[] }} message */
+async function answerForApi(message, budget = inlineTextBudget()) {
+  const entries = await Promise.all(answerParts(message, budget).map(part => (part.role === "assistant" ? part : part.entry)));
+  return entries.flat();
 }
 // 续写只重放这一答已写的部分：途中递来的话照原位排，做过的步骤随「继续」附上。
 /** @param {{ content?: string, steps?: Step[] }} message */
@@ -198,7 +263,7 @@ function placeSuffix(places, file) {
 // 再早的换成一行字。与工具交回的图同一条规矩（见 attachToolImages）；新的一批来了才换，前文不会每问都变，缓存只在那时断一回
 /** @param {Message[]} source @param {string|null|undefined} current 这一问（它的附件本就整份送） */
 function keptImageQuestion(source, current) {
-  return source.findLast(m => m.role === "user" && m.id !== current && m.attachments?.some(file => file.kind === "image"))?.id || "";
+  return source.findLast(m => isHumanQuestion(m) && m.id !== current && m.attachments?.some(file => file.kind === "image"))?.id || "";
 }
 // 上次压缩以来的往来装成送给接口的历史。每一答的行迹摘要不接在助手自己的话后面——那样模型会把「［行迹］…」学成自己回复的
 // 格式，答末照样写一行出来；而是冠在下一问的开头，当作系统附上的记录。末尾的一答后面没有下一问时（旁注锚在一答上）才退回接在它话后
@@ -261,6 +326,8 @@ async function messageForApi(message, latest, budget = inlineTextBudget(), image
       budget -= got;
       reserved.set(metadata.id, got);
     }
+  // 这一问还能整份送多少 base64 字给没抽出正文的原件（见 RAW_INLINE_BASE64）
+  let rawInlineLeft = RAW_INLINE_BASE64;
   for (const metadata of message.attachments) {
     const place = places[metadata.id] || "";
     // 模型接口通常不收压缩包；原件已经落在本机，给出可用的路径，让本机工具解包。
@@ -285,13 +352,18 @@ async function messageForApi(message, latest, budget = inlineTextBudget(), image
       notes += t`\n\n[${t("文件")}：${metadata.name}，${formatFileSize(metadata.size)}，先前发过，原件已不在上下文中${placeSuffix(places, metadata)}]`;
       continue;
     }
-    if (raw && metadata.size > INLINE_FILE_BYTES) {
-      const why = metadata.extractionError ? t`；本机没抽出正文：${metadata.extractionError}` : "",
-        at = place ? { path: place, error: "" } : await attachmentPlace(metadata, places);
-      notes += at.path
-        ? t`\n\n[文件：${metadata.name}，${formatFileSize(metadata.size)}，过大未随消息附上；本机原件路径：${at.path}。需要时用工具读取，不要修改原件${why}]`
-        : t`\n\n[文件 ${metadata.name} 的本机原件暂不可用：${at.error}${why}]`;
-      continue;
+    if (raw) {
+      // 整份送的原件以 base64 嵌进请求，字数约是原件的 4/3：按编完后的字数合计扣减，不给它撑破桥接的请求体上限
+      const encoded = Math.ceil((Number(metadata.size) || 0) / 3) * 4;
+      if (encoded > rawInlineLeft) {
+        const why = metadata.extractionError ? t`；本机没抽出正文：${metadata.extractionError}` : "",
+          at = place ? { path: place, error: "" } : await attachmentPlace(metadata, places);
+        notes += at.path
+          ? t`\n\n[文件：${metadata.name}，${formatFileSize(metadata.size)}，过大未随消息附上；本机原件路径：${at.path}。需要时用工具读取，不要修改原件${why}]`
+          : t`\n\n[文件 ${metadata.name} 的本机原件暂不可用：${at.error}${why}]`;
+        continue;
+      }
+      rawInlineLeft -= encoded;
     }
     // 需要适配的图片保留的是原件，不把原件误送给只认常见格式和尺寸的模型。
     if (metadata.kind === "image" && metadata.modelImage) {

@@ -13,11 +13,13 @@ const { finished } = require("node:stream/promises");
 const { sendJson, readJson, jsonRoute, requestSignal, stamp, LARGE_REQUEST_LIMIT } = require("../http.js");
 const { readLimitedBytes, ERROR_BODY_LIMIT } = require("../web.js");
 const fetchUpstream = require("./upstream.js");
+const { chatTransport, endpointCapabilities, catalogModelIds } = require("./chat-transport.js");
 const openai = require("./openai.js");
 const anthropic = require("./anthropic.js");
 const { hinted } = require("./chatgpt.js");
 const createImage = require("./image.js");
 const { wholeReplyEvents } = require("./sse.js");
+const { modelErrorStatus } = require("../../src/00-model-error.js");
 
 // 工具定义一次最多带多少件：超过不再静默截掉后面的，明确报错，接入更多工具时一眼能看出来
 const TOOLS_LIMIT = 128;
@@ -111,8 +113,7 @@ function replayBody(chunks, reader) {
 // 上游回了 200，交给页面的只有事件流：页面只有一种读法，各家、各中转的样子到此为止。
 // 判定途中就断了：页面这头还没写头，补不了「连接中断」那条事件，按连不上算、可重试（502）。
 // 整份回来的：OpenAI 兼容那路摆成一块事件流；要重译的两路译不了，说清不是事件流，带上原文前 200 字（415，等一等也不会好，不重试）。
-// 整份的报错：要重译的两路多是过载一类（Anthropic 的 Overloaded），回 503 由页面等一等再试；
-// OpenAI 兼容那路多是中转说余额不足之类，当场交回，不让页面把 RETRY_DELAYS 排满干等五分钟
+// 整份的报错优先于答复（中转有时附带空 choices）；按机器码恢复状态，使真正临时故障才重试。
 /** @param {Response} response @param {{ stream?: Function }} provider @returns {Promise<ReadableStream<Uint8Array>>} */
 async function eventBody(response, provider) {
   /** @param {any} error */
@@ -139,9 +140,15 @@ async function eventBody(response, provider) {
   try {
     json = JSON.parse(raw);
   } catch {}
-  if (json?.choices && !provider.stream) return new Response(wholeReplyEvents(json)).body;
-  if (json && ((json.error && !json.choices) || json.type === "error"))
-    throw Object.assign(Error(await upstreamError(response, raw)), { status: provider.stream ? 503 : 400 });
+  if (json && (json.error || json.type === "error"))
+    throw Object.assign(Error(await upstreamError(response, raw)), {
+      status: modelErrorStatus(json.error) ?? 400,
+      retryAfter: response.headers.get("retry-after") || ""
+    });
+  // 整份回复须能取到真正的首选 message；空 choices 或没有消息的数组不是可翻译的答复。
+  const message = Array.isArray(json?.choices) && json.choices[0]?.message;
+  if (message && typeof message === "object" && !Array.isArray(message) && !provider.stream)
+    return new Response(wholeReplyEvents(json)).body;
   throw Object.assign(
     Error(
       json
@@ -167,7 +174,10 @@ module.exports = function createModel({ home, route = jsonRoute }) {
       apiKey: String(input?.apiKey || "").trim(),
       api: String(input?.api || "")
         .trim()
-        .toLowerCase()
+        .toLowerCase(),
+      // 来自页面的会话标识；出站端点能力负责规范化并选择是否发送
+      sessionId: String(input?.sessionId || ""),
+      chatTransport: input?.chatTransport
     };
     const provider = providerOf(config);
     if ((provider.needsBaseUrl !== false && !config.baseUrl) || (requireModel && !config.model))
@@ -177,7 +187,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
   // 列模型；接口没给出列表（不是 { data } 或 { models } 的样子）回 null。kind 为 image 时列画图的（专司里的生图）
   async function listModels(provider, config, kind = "", signal = null) {
     if (provider.models) return provider.models(config, signal);
-    const response = await fetchUpstream(provider.modelsUrl(config, kind), {
+    const cap = endpointCapabilities(config.baseUrl);
+    const response = await fetchUpstream(cap?.modelCatalog || provider.modelsUrl(config, kind), {
       headers: await provider.headers(config),
       // 页面关了或点了别处，这一趟不该再占到超时；与生图、对话同一口径
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
@@ -186,9 +197,14 @@ module.exports = function createModel({ home, route = jsonRoute }) {
     // 模型列表按上限读：接口回一份超大（或源源不断）的 JSON，整份进内存一样能撑死桥接
     const { buffer, truncated } = await readLimitedBytes(response, LIST_LIMIT);
     if (truncated) throw Error(`模型列表过大（超过 ${LIST_LIMIT / 1024 / 1024} MB），不再往下读`);
-    const data = /** @type {any} */ (JSON.parse(new TextDecoder().decode(buffer)));
+    let data;
+    try {
+      data = /** @type {any} */ (JSON.parse(new TextDecoder().decode(buffer)));
+    } catch {
+      throw Error("模型列表返回的不是有效 JSON");
+    }
     const list = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : null;
-    return list && list.map(item => (typeof item === "string" ? item : item?.id || item?.name)).filter(Boolean);
+    return catalogModelIds(list, cap, kind);
   }
 
   const handleTest = jsonRoute(async (body, req, res) => {
@@ -206,7 +222,8 @@ module.exports = function createModel({ home, route = jsonRoute }) {
     try {
       // 大模型请求会绕开总线直连：保留 32 MB 预算，其余接口仍用默认上限。
       const body = await readJson(req, LARGE_REQUEST_LIMIT),
-        { config, provider } = resolveProfile(body.profile, true);
+        // 会话标识随对话请求放在顶层（不混进模型身份，免得影响设置里的身份比较）；连同模型配置一起交给登记
+        { config, provider } = resolveProfile({ ...body.profile, sessionId: body.sessionId }, true);
       meter.model = config.model;
       if (!Array.isArray(body.messages) || !body.messages.length) throw Error("消息不能为空");
       const messages = body.systemPrompt ? [{ role: "system", content: String(body.systemPrompt) }, ...body.messages] : body.messages;
@@ -238,9 +255,11 @@ module.exports = function createModel({ home, route = jsonRoute }) {
       console.log(`${stamp()} → ${config.model}：${messages.length} 条消息${payload.tools ? `，工具 ${payload.tools.length} 个` : ""}`);
       // 上游的状态码原样带回页面（连不上记作 502）：429、5xx、过载这些页面会等一等再试，参数错之类的 4xx 不试
       const upstream = provider.request(payload, config);
-      const response = await fetchUpstream(provider.url(config), {
+      const endpoint = provider.url(config);
+      const transport = chatTransport(endpoint, config, await provider.headers(config, upstream));
+      const response = await fetchUpstream(endpoint, {
         method: "POST",
-        headers: await provider.headers(config, upstream),
+        ...transport,
         body: JSON.stringify(upstream),
         signal: requestSignal(res)
       }).catch(error => {
@@ -249,6 +268,10 @@ module.exports = function createModel({ home, route = jsonRoute }) {
           name: error.name
         });
       });
+      if (transport.redirect === "manual" && response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        throw Object.assign(Error("此端点的会话请求发生重定向，请核对 Base URL 后再试"), { status: 400 });
+      }
       if (!response.ok)
         throw Object.assign(Error(await upstreamError(response)), {
           status: response.status,

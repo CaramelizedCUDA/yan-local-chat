@@ -73,8 +73,10 @@ function stagePinInk() {
     roller = brushStroke([3.6, foot, 11, foot - 0.3, 18.4, foot], 2.4, { head: 1, tail: 0.85 });
   return `<g class="scroll">${cord}${top}<g class="scroll-paper">${paper}</g><g class="scroll-foot">${roller}</g><rect class="zhu scroll-tie" x="10.2" y="${rod - 1.4}" width="1.6" height="3.8" rx=".3"/></g>`;
 }
-// 执事在不在用浏览器：调用在途；这一答碰过浏览器而还没答完（步与步之间不灭，帮手还在做也算）；歇手不到八秒
+// 执事在不在用浏览器：调用在途；这一答碰过浏览器而还没答完（步与步之间不灭，帮手还在做也算）；歇手不到八秒。
+// 浏览器没连着时一概不算（正在打开它的那一下除外）：都关了还摆着「在用」，人只当它没关
 function stageActing() {
+  if (!stage.ws) return !!stage.launching;
   for (const id of stage.usedBy) if (!requestJobs.has(id) && !crews.has(id)) stage.usedBy.delete(id);
   return stage.busy > 0 || stage.usedBy.size > 0 || Date.now() - stage.lastAct < 8000;
 }
@@ -166,11 +168,12 @@ async function stageLaunchBrowser(server) {
 function stageNewTab() {
   workLeave();
   if (!stage.ws) return void stageLaunch();
-  // 真正的标签仍是空白页；游目在自己的画面上铺一张新页，画好就把光标交给它的搜索线
-  stageNewPageClaimFocus();
-  void stageSend("Target.createTarget", { url: "about:blank" }).catch(() => {
-    stageNewPageClaimFocus(false);
-  });
+  // 每趟带着自己的认领；早一趟的成功或失败都不替后来那趟落定。
+  const claim = stageNewPageClaimFocus();
+  void stageSend("Target.createTarget", { url: "about:blank" }).then(
+    result => stageNewPageClaimTarget(claim, String(result?.targetId || "")),
+    () => stageNewPageClaimTarget(claim, "")
+  );
 }
 // ---------- 收藏 ----------
 // 看台只转网页，浏览器自己的收藏栏看不到。读：桥接读它配置目录里那份（每回现读）；改：借浏览器自己的收藏页——那一页里调得到 chrome.bookmarks，

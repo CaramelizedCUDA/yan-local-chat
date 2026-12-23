@@ -53,7 +53,7 @@ async function refreshArchive() {
       if (libraryDir && !archiveDirs.some(dir => dir.path === libraryDir)) libraryDir = "";
     })
     .catch(error => {
-      if (sameRoot() && archiveEntries === null) toast(t`卷宗目录不可用：${String(error.message || error).slice(0, 80)}`);
+      if (sameRoot() && archiveEntries === null) toast(t`卷宗目录不可用：${errorDetail(error, 80)}`);
     })
     .finally(() => {
       if (archiveLoading !== loading) return;
@@ -280,7 +280,7 @@ async function commitLibraryRename(value) {
     if (scope !== bootstrap.store || root !== archiveDir()) return;
     rebaseDeliverables(path, moved.path);
   } catch (error) {
-    toast(t`改名失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`改名失败：${errorDetail(error, 80)}`);
   }
   await refreshArchive();
 }
@@ -300,7 +300,7 @@ async function newArchiveFolder() {
     libraryRenaming = made.path;
     await refreshArchive();
   } catch (error) {
-    toast(t`新建失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`新建失败：${errorDetail(error, 80)}`);
   }
 }
 /** dir：落进卷宗的哪一层，缺省为根（导出、附件上的「藏」都落在根上；卷宗页上拖入的落在此刻所在的那一层） @param {string} name @param {Blob} body 原件 */
@@ -333,7 +333,7 @@ async function moveArchiveItem(path, dir) {
     rebaseDeliverables(path, moved.path);
     toast(t`已移入「${dir ? dir.split("/").pop() : t("卷宗")}」${renamed ? t`，同名已有，改作 ${moved.name}` : ""}`);
   } catch (error) {
-    toast(t`移动失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`移动失败：${errorDetail(error, 80)}`);
   }
   await refreshArchive();
 }
@@ -357,7 +357,7 @@ async function cleanScratch(conversation) {
       await refreshArchive();
     }
   } catch (error) {
-    if (!conversation) toast(t`清理失败：${String(error.message || error).slice(0, 80)}`);
+    if (!conversation) toast(t`清理失败：${errorDetail(error, 80)}`);
   }
 }
 async function addLibraryFiles(fileList, dir = libraryDir) {
@@ -375,7 +375,7 @@ async function storeLibraryFiles({ items, root = archiveDir(), targetDir = libra
       await putArchiveFile(file.name, file, dir, root);
       added += 1;
     } catch (error) {
-      toast(t`${file.name} 收入失败：${String(error.message || error).slice(0, 60)}`);
+      toast(t`${file.name} 收入失败：${errorDetail(error, 60)}`);
     }
   }
   await refreshArchive();
@@ -425,7 +425,7 @@ async function addLibraryEntries(entries, targetDir = libraryDir) {
   try {
     for (const entry of entries) await walk(entry, targetDir);
   } catch (error) {
-    toast(t`文件夹未能收入：${String(/** @type {any} */ (error).message || error).slice(0, 80)}`);
+    toast(t`文件夹未能收入：${errorDetail(error, 80)}`);
   }
   await storeLibraryFiles({ items, root, targetDir, folders });
 }
@@ -446,7 +446,7 @@ async function saveDraggedAttachment(id, root = archiveDir()) {
     // 收入的是卷宗根目录：卷宗页正列着根目录时不另说，格子里的新件已经在那儿了
     if (view !== "library" || libraryDir) toast(t`${saved.name} 已收入卷宗`);
   } catch (error) {
-    toast(t`收入失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`收入失败：${errorDetail(error, 80)}`);
   }
 }
 // 删一项：夹连同里头的一并删，可见列表不是完整的磁盘清单。
@@ -464,10 +464,10 @@ async function removeArchiveItem(path) {
   }
   if (!(await askConfirm(ask)) || scope !== bootstrap.store || root !== archiveDir()) return;
   try {
-    await bridge("/api/archive/remove", { root, path }, AbortSignal.timeout(20000));
+    await bridge("/api/archive/remove", { root, path, kind: dir ? "dir" : "file" }, AbortSignal.timeout(20000));
     toast(t("已删除"));
   } catch (error) {
-    toast(t`删除失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`删除失败：${errorDetail(error, 80)}`);
   }
   await refreshArchive();
 }
@@ -478,30 +478,39 @@ function canPlaceAttachment(size, attachments = pendingAttachments) {
 }
 // 磁盘上的卷宗置于案上：取回原件，按普通附件收进浏览器（图片、可提取的文档照常处理）
 async function placeFromArchive(path) {
-  const key = draftKey(),
+  const target = attachmentPlacement(),
+    { key } = target,
     sourceView = view,
     root = archiveDir();
   let entry = (archiveEntries || []).find(file => file.path === path);
   if (!entry) {
     await refreshArchive();
+    if (!attachmentPlacementCurrent(target)) return;
     entry = (archiveEntries || []).find(file => file.path === path);
   }
   if (!entry) return toast(t("卷宗里已没有这件"));
   if (!canPlaceAttachment(entry.size, draftKey() === key ? pendingAttachments : draftRecord(key).attachments)) return;
-  await placeLocalFile(joinFile(root, path), key, entry.name, sourceView);
+  await placeLocalFile(joinFile(root, path), target, entry.name, sourceView);
 }
 // 成品、工作文件、卷宗文件都走既有原件读取与附件接入。正文链接先按点击时的规矩找件，读的过程中换页也不换落点。
 /** @typedef {{ raw: string, name: string, anchor: RefAnchor }} DraggedRef */
 /** @param {string | DraggedRef} source */
-async function placeLocalFile(source, key = draftKey(), name = "", sourceView = view) {
+async function placeLocalFile(source, target = attachmentPlacement(), name = "", sourceView = view) {
+  const { key } = target;
+  if (!attachmentPlacementCurrent(target)) return;
   const targetAttachments = () => (draftKey() === key ? pendingAttachments : draftRecord(key).attachments);
   if (!canPlaceAttachment(0, targetAttachments())) return;
   try {
     const path = typeof source === "string" ? source : (await locateRef(source.raw, source.name, source.anchor))?.file;
+    if (!attachmentPlacementCurrent(target)) return;
     if (!path) return toast(t`找不到「${typeof source === "string" ? source : source.name}」`);
     name ||= path.split("/").pop();
     // 下载入口才给原件；预览可能换壳、只保留部分视频与音轨。
     const response = await fetch(localFileUrl(path, true), { signal: AbortSignal.timeout(60000) });
+    if (!attachmentPlacementCurrent(target)) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
     if (!response.ok) throw Error(t("取回失败"));
     const length = Number(response.headers.get("content-length"));
     if (!canPlaceAttachment(length, targetAttachments())) {
@@ -509,16 +518,18 @@ async function placeLocalFile(source, key = draftKey(), name = "", sourceView = 
       return;
     }
     const blob = await response.blob();
+    if (!attachmentPlacementCurrent(target)) return;
     if (!canPlaceAttachment(blob.size, targetAttachments())) return;
     const file = new File([blob], name, { type: blob.type || "" });
-    if (!placeAttachment(key, await ingestFile(file))) return;
+    if (!placeAttachment(target, await ingestFile(file, target))) return;
     if (draftKey() !== key || view !== sourceView) return toast(t`已置于原对话的案上：${name}`);
     persistDraft();
     if (view === "library") closeLibrary();
     else renderAttachments();
     setTimeout(() => (currentConversation() ? $("#chatInput") : $("#welcomeInput")).focus(), 0);
   } catch (error) {
-    toast(t`置入失败：${String(error.message || error).slice(0, 80)}`);
+    if (!attachmentPlacementCurrent(target)) return;
+    toast(t`置入失败：${errorDetail(error, 80)}`);
   }
 }
 

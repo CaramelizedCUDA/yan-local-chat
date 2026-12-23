@@ -20,7 +20,7 @@ async function connectBridge() {
     const next = await response.json();
     bootstrap = next;
     if (!bootBundle && typeof next.bundle === "string") bootBundle = next.bundle;
-    if (next.stale) toast(t("本机桥接已更新，请关闭桥接窗口后重新运行 start.cmd"), 8000);
+    if (next.stale) toast(t("本机桥接已更新，请关闭桥接窗口后重新启动本机桥接"), 8000);
     return true;
   } catch {
     return false;
@@ -34,12 +34,12 @@ async function checkBridgeReconnect() {
     const response = await fetch("/api/bootstrap", { signal: AbortSignal.timeout(servedByBridge() ? 8000 : 1400) });
     if (!response.ok || !(response.headers.get("content-type") || "").includes("application/json")) return;
     const next = await response.json();
-    if (next.stale) toast(t("本机桥接已更新，请关闭桥接窗口后重新运行 start.cmd"), 8000);
+    if (next.stale) toast(t("本机桥接已更新，请关闭桥接窗口后重新启动本机桥接"), 8000);
     else if (bootBundle && typeof next.bundle === "string" && next.bundle && next.bundle !== bootBundle)
       toast(t("页面脚本已更新，请刷新页面"), 8000);
   } catch {}
 }
-// 言离不开本机桥接（模型转发、存储、工具都在它那头）：接上了才开张。接不上就只挂一句「请先运行 start.cmd」，每隔几秒再探。
+// 言离不开本机桥接（模型转发、存储、工具都在它那头）：接上了才开张。接不上就只挂一句「请先启动本机桥接」，每隔几秒再探。
 // 桥接开的页面就在桥接自己的地址上，换了 YAN_PORT 也写得对；别处打开的不知道端口，留 index.html 里写的默认地址
 async function awaitBridge() {
   while (!(await connectBridge())) {
@@ -95,8 +95,14 @@ function busReady() {
   // 头一回连给一点时间；连过而没连上的不再等，直接走 fetch
   if (busOpen || !busSource || busTried) return Promise.resolve(busOpen);
   return new Promise(resolve => {
-    busWaiters.push(resolve);
-    setTimeout(() => resolve(busOpen), 3000);
+    const finish = ok => {
+      clearTimeout(timer);
+      const at = busWaiters.indexOf(finish);
+      if (at >= 0) busWaiters.splice(at, 1);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(busOpen), 3000);
+    busWaiters.push(finish);
   });
 }
 // 读回存着的东西（整个对话目录、几答的行迹、附件原件）：一问即答、回话却可能几十 MB。走总线时回话被切成一段段再包一层 JSON 从事件流回来，
@@ -104,6 +110,17 @@ function busReady() {
 const DIRECT_PATHS = new Set(["/api/chats/load", "/api/chats/trail/get", "/api/files/get"]);
 /** @returns {Promise<Response>} */
 async function bridgeFetch(path, body, signal) {
+  // /api/chat 桥接上限为 32 MiB（server/http.js 的 LARGE_REQUEST_LIMIT）。附件预算只是预估；
+  // 这里按最终 JSON 的 UTF-8 字节数守住整份请求，包括历史图片、正文、系统提示和工具定义。
+  // UTF-16 每代码单元至多占 3 个 UTF-8 字节，小请求不用再编码；超限按 413 返回，不抛网络错误触发重试。
+  const chatLimit = 32 * 1024 * 1024;
+  if (path === "/api/chat" && typeof body === "string" && body.length * 3 > chatLimit && new Blob([body]).size > chatLimit) {
+    signal?.throwIfAborted();
+    return new Response(JSON.stringify({ error: t("对话请求内容过大（上限 32 MB），请减少附件或压缩前文后重试") }), {
+      status: 413,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
   const direct = () => fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal });
   if (DIRECT_PATHS.has(path)) return direct();
   // 大文件与长对话直接送原请求，避免总线再包一层 JSON、服务端拆开后再复制一整份。

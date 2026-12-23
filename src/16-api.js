@@ -218,8 +218,16 @@ function normalizeReasoning(level) {
 // 模型认的档位（不含「关」）：配置里填的（或探到的）优先，否则通用四档；一律按由低到高排，不管填写或报错里是什么顺序。
 // 填的是 none：这个模型不认思考档位（探测时接口说不认识 reasoning_effort），菜单上只剩「默认」
 /** @param {Profile} profile */
+function profileReasoningText(profile) {
+  // 旧档位只对记录时的接口、地址及模型有效。探测挂起或失败时也不能沿用另一模型的档位。
+  const mark = String(profile?.reasoningProbed || ""),
+    key = reasoningProbeKey(profile);
+  if (mark && mark !== key && mark !== `manual|${key}`) return "";
+  return String(profile?.reasoningLevels || "");
+}
+/** @param {Profile} profile */
 function profileReasoningLevels(profile) {
-  const raw = String(profile?.reasoningLevels || "").toLowerCase();
+  const raw = profileReasoningText(profile).toLowerCase();
   if (raw.trim() === "none") return [];
   const listed = raw.split(/[\s,，、/|]+/).filter(item => REASONING_ORDER.includes(item) && item !== "none");
   return listed.length
@@ -293,7 +301,7 @@ function learnReasoningLevels(profile, message, sent) {
 // 档位有定表的接口（Anthropic、DashScope、ChatGPT 订阅）由桥接照表回同样的报错，不必另走一路。回值是探到的几档，没探成给 null
 /** @param {Profile} profile 探的是这个模型此刻的身份 */
 function reasoningProbeKey(profile) {
-  return `${anthropicLike(profile) ? "anthropic" : "openai"}|${String(profile?.baseUrl || "").trim()}|${String(profile?.model || "").trim()}`;
+  return `v2|${profileApi(profile)}|${String(profile?.baseUrl || "").trim()}|${String(profile?.model || "").trim()}`;
 }
 // 探过、或用户亲手填过档位（记成 manual|键——手填的是定论，测试连接也不重探；换了模型才作废）。
 // 旧版只有 reasoningLevels、没有探过的标记（那时的档位是手填或从报错里学来的）：当手填的，绑在当前身份上，首次探测不能把它冲掉
@@ -312,6 +320,7 @@ function reasoningProbed(profile) {
 function reasoningManual(profile) {
   return !!profile?.model && profile.reasoningProbed === `manual|${reasoningProbeKey(profile)}`;
 }
+const reasoningProbeClaims = new Map();
 // 走到这里就是身份变了（或亲手要求重探）：此前记的档位是旧模型的，一律不沿用——接口照单全收就按通用四档，
 // 不然旧模型的 none 会跟着新模型走，把一个认档位的模型永远标成不认
 /**
@@ -320,7 +329,18 @@ function reasoningManual(profile) {
  */
 async function probeReasoningLevels(profile, force = false) {
   if (!profile?.model || (!force && reasoningProbed(profile))) return null;
-  const key = reasoningProbeKey(profile);
+  const key = reasoningProbeKey(profile),
+    scope = bootstrap.store,
+    owner = profile.id || profile,
+    claim = {},
+    originallyLive = profiles().some(item => item.id === profile.id);
+  reasoningProbeClaims.set(owner, claim);
+  // 所属根、身份、探测代次和手填状态在实际写入时必须仍匹配；HTTP 头和正文可能隔很久才到。
+  const current = () => {
+    if (bootstrap.store !== scope || reasoningProbeClaims.get(owner) !== claim) return false;
+    const live = profiles().find(item => item.id === profile.id);
+    return (!originallyLive || !!live) && ![profile, live].some(item => item && (reasoningProbeKey(item) !== key || reasoningManual(item)));
+  };
   const controller = new AbortController(),
     timer = setTimeout(() => controller.abort(), 20000);
   try {
@@ -331,8 +351,7 @@ async function probeReasoningLevels(profile, force = false) {
     });
     // 探着探着模型被换了：这份结果是旧模型的，作废；探着的时候用户亲手填了档位：手填的是定论，也作废。
     // 此刻表里那份也要看：配置同步可能刚把别处的改动带进来
-    const live = profiles().find(item => item.id === profile.id);
-    if ([profile, live].some(item => item && (reasoningProbeKey(item) !== key || reasoningManual(item)))) return null;
+    if (!current()) return null;
     let learned;
     if (response.ok) learned = REASONING_DEFAULT_LEVELS;
     else {
@@ -345,6 +364,7 @@ async function probeReasoningLevels(profile, force = false) {
       else if (/unknown|unrecognized|unsupported|not support|不支持|不认识/i.test(message)) learned = [];
       else learned = REASONING_DEFAULT_LEVELS;
     }
+    if (!current()) return null;
     recordReasoningLevels(profile, key, learned.length ? learned.join(", ") : "none");
     return learned;
   } catch {
@@ -352,8 +372,30 @@ async function probeReasoningLevels(profile, force = false) {
   } finally {
     clearTimeout(timer);
     controller.abort();
+    if (reasoningProbeClaims.get(owner) === claim) reasoningProbeClaims.delete(owner);
   }
 }
+/** @param {Profile} profile */
+function profileChatTransport(profile) {
+  try {
+    return scopedChatTransport(profile.chatTransport, profile.baseUrl, profileApi(profile));
+  } catch {
+    return null;
+  }
+}
+/** @param {Profile} profile */
+function configureChatTransport(profile, header, identifyClient) {
+  // 没有声明、声明无效或超出作用域时，不留着先前的能力暗中继续发头。
+  delete profile.chatTransport;
+  const raw = String(header || "").trim(),
+    normalized = sessionHeaderName(raw),
+    scope = chatTransportScope(profile.baseUrl, profileApi(profile));
+  if (!raw && !identifyClient) return true;
+  if (!scope || (raw && !normalized)) return false;
+  profile.chatTransport = { ...scope, sessionHeader: normalized, identifyClient: !!identifyClient };
+  return true;
+}
+
 /** @param {Profile} profile */
 async function requestChat(profile, messages, signal, overrides = {}) {
   // 温度与输出上限同一条规矩：模型设置里留空就不传，由接口定——有的接口（OpenAI 的推理模型）只认默认值，传了反倒 400
@@ -375,7 +417,22 @@ async function requestChat(profile, messages, signal, overrides = {}) {
     // probe 是探档位时故意送的、不存在的一档，原样送出去让接口报错（见 probeReasoningLevels）
     ...(overrides.reasoning === "probe" ? { reasoning_effort: "probe" } : reasoningFields(profile, overrides.reasoning))
   };
-  return bridgeFetch("/api/chat", JSON.stringify({ profile: profileForRequest(profile), ...parameters, ...extras }), signal);
+  // 会话标识：同一对话的主答、旁注、帮手、拟题与压缩带同一个，供 OpenCode Go 这类要按对话路由的上游用（见 server/model/openai.js）；
+  // 不属于某个对话的请求（审查、探档位）按模型配置给一个稳定的，不每次换
+  const sessionId =
+    overrides.sessionId ||
+    (overrides.conversationId ? `ses_yan_${overrides.conversationId}` : profile.id ? `ses_yan_profile_${profile.id}` : "");
+  const transport = profileChatTransport(profile);
+  return bridgeFetch(
+    "/api/chat",
+    JSON.stringify({
+      profile: { ...profileForRequest(profile), ...(transport ? { chatTransport: transport } : {}) },
+      ...parameters,
+      ...extras,
+      ...(sessionId ? { sessionId } : {})
+    }),
+    signal
+  );
 }
 /** @param {Endpoint} profile */
 function profileForRequest(profile) {
@@ -387,7 +444,13 @@ function profileForRequest(profile) {
 function profileApi(profile) {
   const api = String(profile?.api || "").toLowerCase();
   if (api === "anthropic" || api === "chatgpt" || api === "siliconflow") return api;
-  return !api && /anthropic\.com/i.test(String(profile?.baseUrl || "")) ? "anthropic" : "openai";
+  if (!api) {
+    try {
+      if (new URL(String(profile?.baseUrl || "").trim()).hostname.toLowerCase().replace(/\.$/, "") === "api.anthropic.com")
+        return "anthropic";
+    } catch {}
+  }
+  return "openai";
 }
 const anthropicLike = profile => profileApi(profile) === "anthropic";
 // 提示里有多少走了缓存，各家记法不一（OpenAI 系与桥接换过的 Anthropic、ChatGPT 订阅在 prompt_tokens_details，DeepSeek 叫 prompt_cache_hit_tokens），
@@ -404,6 +467,7 @@ const REFUSED_FINISH = /content_filter|refusal|safety|sensitive|blocked|prohibit
 /** 这一轮的结束原因不对时给一个错（finish 上记着原因，读流的据此判接着写还是作罢）；正常给 null */
 function finishFault(reason) {
   if (!reason || NORMAL_FINISH.has(reason)) return null;
+  if (reason === "context_length") return Object.assign(Error("模型达到上下文窗口上限，答复尚未写完"), { finish: reason });
   const why =
     reason === "length"
       ? "模型达到输出长度上限，答复尚未写完"
@@ -445,7 +509,11 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
     dataLines = [],
     scheduled = false,
     ended = false,
-    finishReason = "";
+    finishReason = "",
+    finishDeadline = Infinity;
+  // finish_reason 已明确收尾，宽限几秒读随后来的 usage / DONE。按绝对时刻计，
+  // 代理的心跳或别的空事件不能不断延长等待（它可能永远不发 DONE 或关连接）。
+  const FINISH_GRACE_MS = 5000;
   // 落墨节奏：正文不按网络分块一坨坨出现，而是每帧按积压量的一定比例匀速写出（积压越多写得越快，最多滞后零点几秒）；新写出的字带短暂渐显，末尾跟一支笔尖光标
   // live: false 的是不进页面的答复（拟题、撮要、审查）：一次落下，不按帧写、不为它存盘
   const paced = live && !inkMotionOff();
@@ -497,6 +565,8 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
   // 与 vLLM 拆 DeepSeek 的规矩一样：这一轮正文里先出现一个裸的 </think>、前面没有 <think>，它之前的都是思考（bare）。
   // 挪走的思考不进历史，免得下一轮模型照着正文里的思考接着往正文里想
   const roundStart = assistant.content.length;
+  // 有些协议把正常结束的拒绝原文放在独立的 refusal 字段，不能当空白成功或断线继续请求。
+  let refusalSeen = false;
   const think = { mode: "probe", held: "", last: "", bare: true, tail: "", beforeTail: assistant.content[roundStart - 1] || "" };
   const ingest = text => {
     // 刚收住思考：结束标签后的空行可能分几块到，正文从头一个字起
@@ -601,10 +671,16 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
   // 流静默太久（桥接那头 Node 自带五分钟的读超时）：五分钟一个字节都没有就当断了，按中断处理、可续写
   const readChunk = () =>
     new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reader.cancel().catch(() => {});
-        reject(Error("接口静默超过五分钟，连接已中断"));
-      }, SSE_IDLE_MS);
+      const remaining = finishDeadline - performance.now();
+      const grace = remaining <= SSE_IDLE_MS;
+      const timer = setTimeout(
+        () => {
+          reader.cancel().catch(() => {});
+          if (grace) resolve({ done: true, value: undefined });
+          else reject(Error("接口静默超过五分钟，连接已中断"));
+        },
+        Math.max(0, Math.min(SSE_IDLE_MS, remaining))
+      );
       reader
         .read()
         .then(resolve, reject)
@@ -623,7 +699,7 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
     });
     flushThink();
     if (!ended) throw Error("接口未发送结束标志，连接已中断");
-    const fault = finishFault(finishReason);
+    const fault = finishFault(refusalSeen ? "refusal" : finishReason);
     if (fault) throw fault;
   } catch (error) {
     flushThink();
@@ -631,6 +707,7 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
     inkReveal.delete(assistant.id);
     // 半途出错（流里的报错事件）：把还开着的连接收掉，别让桥接那头替一个没人读的流继续转发
     reader.cancel().catch(() => {});
+    if (refusalSeen && error.name !== "AbortError") error.finish = "refusal";
     throw error;
   }
   async function pump() {
@@ -675,11 +752,13 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
         let failure = "";
         {
           // 流里夹着的报错（限流、上游掐线、桥接补的「连接中断」）：不能当没看见让半截话冒充写完了——按中断处理，已写的留着、可续写
-          if (json.error && !json.choices)
-            failure = (typeof json.error === "string" ? json.error : json.error?.message) || "接口在作答途中返回了错误";
+          if (json.error) failure = (typeof json.error === "string" ? json.error : json.error?.message) || "接口在作答途中返回了错误";
+          // 同一块的 error 优先于伪造的 stop；仍收下已有正文和用量，随后报错。
+          // 更早的正常结束块之后迟来的报错由 pump 的既有规则处理。
           const delta = json.choices?.[0]?.delta;
-          if (json.choices?.[0]?.finish_reason) {
+          if (!failure && json.choices?.[0]?.finish_reason) {
             finishReason = json.choices[0].finish_reason;
+            if (!ended) finishDeadline = performance.now() + FINISH_GRACE_MS;
             ended = true;
           }
           const text = normalizeContent(delta?.content),
@@ -690,6 +769,11 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
           }
           if (text) {
             ingest(text);
+            refresh();
+          }
+          if (typeof delta?.refusal === "string" && delta.refusal) {
+            refusalSeen = true;
+            ingest(delta.refusal);
             refresh();
           }
           // Anthropic、ChatGPT 订阅的思考块（带签名，或被遮蔽的只有密文）：这一轮带工具调用时要原样回传，记在消息上
@@ -717,9 +801,14 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
           }
           if (json.usage) assistant.usage = withCached(json.usage);
         }
-        if (failure) throw Error(failure);
+        if (failure) throw streamFailure(failure, json.error);
       }
       if (done) break;
+      // 即使连续不断有字节（read 从不阻塞），同样在宽限到时退出并收掉流。
+      if (performance.now() >= finishDeadline) {
+        reader.cancel().catch(() => {});
+        return;
+      }
     }
   }
   // 流结束后把积压的字写完再返回，收尾和下一轮工具调用都等在这后面；标签页不可见时直接补齐
@@ -731,6 +820,16 @@ async function readSse(response, assistant, { onFrame = null, live = true } = {}
   inkReveal.delete(assistant.id);
   closed = true; // 之后迟到的帧一律作废：后台标签页里 rAF 会攒到切回来才跑，那时收尾已把图表画好，再用 suppressViz 重绘会把它们打回占位
 }
+function streamFailure(message, error) {
+  const status = modelErrorStatus(error),
+    code = modelErrorCode(error);
+  return Object.assign(
+    Error(message),
+    status === null
+      ? {}
+      : { streamRetry: retryableStatus(status), ...(code === "context_length_exceeded" ? { finish: "context_length" } : {}) }
+  );
+}
 function normalizeContent(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map(part => part?.text || part?.content || "").join("");
@@ -739,9 +838,16 @@ function normalizeContent(content) {
 // 报错的原话（中文）：存进消息、步骤的用它，显示时再 tr；直接显示的用 friendlyError
 function bridgeErrorText(message) {
   if (/Failed to fetch|NetworkError|Load failed/i.test(message))
-    return "本机桥接已停止或无法访问。请重新运行 start.cmd 或 VS Code 任务「言：启动模型桥接」，并保持终端窗口开启。";
+    return "本机桥接已停止或无法访问。请重新启动本机桥接（运行 start.cmd，macOS 用 start.command），或运行 VS Code 任务「言：启动模型桥接」，并保持终端窗口开启。";
   return String(message).slice(0, 500);
 }
 function friendlyError(message) {
   return tr(bridgeErrorText(message));
+}
+// 界面上报错的一句缘由：取原因、翻译、截短。卷宗、预览与工作区原先各自手写这一串，
+// 漏了 tr 就露出未译的原因。外层文案（「打开失败：」）与 escapeHtml 仍归调用处；
+// 存进数据或发给模型的错误原文不走这里
+/** @param {any} error @param {number} [limit] */
+function errorDetail(error, limit = 80) {
+  return tr(String(error?.message || error)).slice(0, limit);
 }

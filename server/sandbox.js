@@ -1247,6 +1247,30 @@ function shellText(text, shell, dotComments = false) {
       frame.at += 2;
       continue;
     }
+    if (
+      shell === "powershell" &&
+      !dotComments &&
+      text[i] === "<" &&
+      text[i + 1] === "#" &&
+      (i === 0 || /[\s;&|(){},]/.test(text[i - 1]) || ((text[i - 1] === '"' || text[i - 1] === "'") && syntax[at - 1] === text[i - 1]))
+    ) {
+      // PowerShell 块注释 <# … #>（可跨行）整段遮成空格、换行留着；不然闭合处 #> 的 # 会被当成行注释起点，
+      // 把同一行后面的指令遮掉。得真站在词首（空白、分隔符、逗号或未被转义的收尾引号之后）才算：
+      // a<#x; Stop-Computer #> 的 <# 在字面词里，那个分号真会分隔语句。
+      const close = text.indexOf("#>", i + 2),
+        end = close < 0 || close >= to ? to : close + 2;
+      for (; frame.at < end; frame.at++) {
+        const at = offset + frame.at;
+        if (text[frame.at] === "\n" || text[frame.at] === "\r") {
+          if (text[frame.at] === "\n") {
+            if (frame.parenDepth === 0 && frame.braceDepth === 0) frame.stmtStart = frame.at + 1;
+            frame.start = frame.at + 1;
+            frame.checked = false;
+          }
+        } else chars[at] = syntax[at] = unquoted[at] = " ";
+      }
+      continue;
+    }
     if (commentAt(text, i, shell)) {
       while (frame.at < to && text[frame.at] !== "\n" && text[frame.at] !== "\r") {
         const at = offset + frame.at++;
@@ -2109,9 +2133,9 @@ const SECRET_PATH_IN_COMMAND =
 // 「.env::$DATA」若原样去比，就绕过了机密文件这一道。比之前把每段里冒号起往后截掉；盘符段「C:」的冒号后是
 // 分隔符，开头的单个字母是盘符，都不截。只用于单条路径：混着别的话的文本（指令）不能这么截。
 // 别的平台上冒号就是文件名的一部分（keys/service:prod.pem、/tmp/user:data/.yan），不动
-function withoutDataStream(value) {
+function withoutDataStream(value, win = process.platform === "win32") {
   const text = String(value || "");
-  return process.platform === "win32" ? text.replace(/(^|[\\/])([^\\/]*?)(?<!^[A-Za-z]):(?![\\/])[^\\/]*/g, "$1$2") : text;
+  return win ? text.replace(/(^|[\\/])([^\\/]*?)(?<!^[A-Za-z]):(?![\\/])[^\\/]*/g, "$1$2") : text;
 }
 // `.git` 要由 git 自己维护；显式读可以，直接用 shell 写、删、搬则拒绝。脚本内部仍不在静态筛查能力之内。
 const GIT_INTERNAL_PATH = /(^|[\s"'=;|&(])[^\s"'`;|&<>()]*\.git[\\/][^\s"'`;|&<>()]*/i;
@@ -2148,10 +2172,7 @@ function outputArgsOf(call) {
 }
 // .NET 直写文件：[IO.File]::WriteAllText、[IO.Directory]::Delete、New-Object IO.StreamWriter 之类
 const DOTNET_WRITE = String.raw`\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo)\]::(?:Write|Append|Create|Delete|Move|Copy|Replace|Set)\w*|\b(?:System\.)?IO\.(?:StreamWriter|FileStream|BinaryWriter)\b`;
-const DIRECT_FILE_MUTATION = new RegExp(
-  String.raw`${CMD}(?:${WRITE_VERBS})(?:\.exe)?\b|(?:^|[^<])>{1,2}\s*[^&\x01]|${OUTPUT_PARAMS}|${DOTNET_WRITE}`,
-  "im"
-);
+const DIRECT_FILE_MUTATION = new RegExp(String.raw`${CMD}(?:${WRITE_VERBS})(?:\.exe)?\b|${OUTPUT_PARAMS}|${DOTNET_WRITE}`, "im");
 
 // 审而后行只守系统目录；POSIX 的 /usr、/etc、macOS 的 /System 等也认。用户目录、临时目录、别的项目照常可写。
 const REVIEW_SYSTEM_PATH = new RegExp(
@@ -2174,6 +2195,36 @@ const DELETE_WORD = /\b(?:Remove-Item|ri|rm|del|erase|rmdir|rd)\b/i;
 // 操作数按 workdir 解析成规范路径再判：只认绝对路径的话，`Remove-Item ..\other -Recurse` 一个绝对路径都没有，
 // 审档就这么把它放过去了。$dir、cd 过去的相对路径静态看不出来，与本文件其余规则一样不猜
 const DELETE_PROGRAM = /^(?:remove-item|ri|rm|del|erase|rmdir|rd)$/i;
+// 搬走与删掉一样会让一样东西从原处消失：改名的目标、移动的来源都算「动」了它。
+// 落点不算——把一份文件挪进存储根，根还在，不该按「搬走根」拦。
+const MOVE_PROGRAM = /^(?:move-item|mi|move|mv|ren|rename|rni)$/i;
+const MOVE_WORD = /\b(?:Move-Item|mi|move|mv|ren|rename|rni)\b/i;
+/**
+ * 一条删除或搬运调用里「会被删掉或搬走的来源」：删的看全部操作数，搬的只看来源
+ * （-Destination 与第二个位置参数是落点，不算）。 @param {any} call
+ */
+function destructiveOperands(call) {
+  const values = call.args.map(arg => arg.value),
+    moving = MOVE_PROGRAM.test(call.name);
+  if (call.shell === "powershell") {
+    const operands = boundaryPsOperands(values);
+    if (!operands) return [];
+    const { positional, paths } = operands;
+    if (!moving) return paths.length ? paths : positional;
+    // 搬：-Path 或第一个位置参数是来源；-Destination 与第二个位置参数是落点
+    return paths.length ? paths : positional.slice(0, 1);
+  }
+  const words = [];
+  let options = true;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (options && value === "--") options = false;
+    else if (!options || !value.startsWith("-") || value === "-") words.push(value);
+    else if (/^(?:-t|--target-directory|-S|--suffix)$/.test(value)) i++; // 带值的选项
+  }
+  if (!moving) return words;
+  return boundaryOption(values, "-t", "--target-directory") ? words : words.slice(0, -1);
+}
 // 这一段是递归删吗：cmd 与 PowerShell 的 /s（del /s、rmdir /s）、POSIX 的 --recursive、
 // PowerShell 的 -Recurse 及唯一前缀（-r、-Rec、-Recurse:$true；-Recurse:$false 不算）、
 // POSIX 短选项簇里的 r（-rf、-fr、-R）。del、erase、rm 在 PowerShell 里都是 Remove-Item 的别名，
@@ -2670,9 +2721,531 @@ function outputShortOption(name, value) {
   if (at < 0 || letters[at] !== "o") return null;
   return letters.slice(at + 1) + match[2];
 }
+// PowerShell 把参数交给原生程序时，不含空白的实参不补引号，引号里的 > 到 cmd 手里是重定向；
+// 含空白时 PowerShell 会保留引号，照旧是文字。只认 cmd 调用参数里的这种引号。
+// 逐个调用各扫一遍引号会成平方级：先把同一层扫描里各 cmd 调用的参数区间归并，再拿排好序的 quotes 单趟扫过。
+function cmdQuotedRedirect(scanned, calls) {
+  const byScan = new Map();
+  for (const call of calls) {
+    const scan = call.scan ?? scanned;
+    if (scan.shell !== "powershell" || !/^cmd$/i.test(call.name)) continue;
+    const end = call.argEnd ?? scan.text.length;
+    if (end <= call.nameEnd) continue;
+    const spans = byScan.get(scan);
+    if (spans) spans.push([call.nameEnd, end]);
+    else byScan.set(scan, [[call.nameEnd, end]]);
+  }
+  for (const [scan, spans] of byScan) {
+    spans.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [start, end] of spans) {
+      const last = merged[merged.length - 1];
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+      else merged.push([start, end]);
+    }
+    const quotes = [...scan.quotes].sort((a, b) => a[0] - b[0]);
+    let at = 0;
+    for (const [start, close] of quotes) {
+      while (at < merged.length && merged[at][1] <= start) at++;
+      if (at >= merged.length) break;
+      if (start < merged[at][0]) continue;
+      const quote = scan.text[start];
+      if (quote !== '"' && quote !== "'") continue;
+      const body = scan.text.slice(start + 1, close);
+      if (/\s/.test(body)) continue;
+      if (/(?<!<)>{1,2}/.test(body)) return true;
+    }
+  }
+  return false;
+}
+// 被别的壳执行的脚本文本：cmd /c 的命令串、powershell / pwsh -c 的脚本、Start-Process 启动壳时的
+// -ArgumentList，以及先赋字面量再交给壳的 $var。到那层壳手里，这些引号串是另一条新命令行——
+// 按内层 Shell 重新扫一层（见 innerShellScripts），其中的写与重定向由 scanWrites 并回外层。
+// 引号里的原文到哪收尾：单引号内 '' 是一个单引号，双引号内反引号转义下一个字符。
+function psQuotedEnd(raw, at) {
+  const quote = raw[at];
+  let i = at + 1;
+  while (i < raw.length) {
+    if (quote === "'" && raw[i] === "'" && raw[i + 1] === "'") i += 2;
+    else if (quote === '"' && raw[i] === "`" && i + 1 < raw.length) i += 2;
+    else if (raw[i] === quote) return i + 1;
+    else i++;
+  }
+  return i;
+}
+// 参数原文里有没有 PowerShell 会先展开的 $（$var、${…}、$(…)）：单引号串里不展开，双引号里被反引号转义的不算。
+// 外层展开过一遍，内层壳拿到的才是真正要执行的脚本；静态只看到 $x 时不能把它当脚本原样扫完就放行。
+function psExpands(raw) {
+  const variable = at => /[\p{L}\p{N}_:?$^({]/u.test(raw[at + 1] || "");
+  for (let i = 0; i < raw.length; ) {
+    const ch = raw[i];
+    if (ch === "'") {
+      i = psQuotedEnd(raw, i);
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < raw.length) {
+        if (raw[i] === "`" && i + 1 < raw.length) i += 2;
+        else if (raw[i] === '"') {
+          i++;
+          break;
+        } else if (raw[i] === "$" && variable(i)) return true;
+        else i++;
+      }
+      continue;
+    }
+    if (ch === "$" && variable(i)) return true;
+    i++;
+  }
+  return false;
+}
+// 整个数组外头包着 @( … ) 或 ( … ) 时剥掉外壳：括号要到末尾才闭合（里面还可能有括号与引号）。
+function psArrayInner(raw) {
+  let text = String(raw).trim();
+  for (;;) {
+    const head = /^@?\(/.exec(text);
+    if (!head || !text.endsWith(")")) return text;
+    let depth = 0,
+      end = -1;
+    for (let i = head[0].length - 1; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "'" || ch === '"') {
+        i = psQuotedEnd(text, i) - 1;
+        continue;
+      }
+      if (ch === "(") depth++;
+      else if (ch === ")" && --depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    if (end !== text.length - 1) return text;
+    text = text.slice(head[0].length, -1).trim();
+  }
+}
+// 从 at 起（指向 @ 或 (）取一个括号组 @( … ) / ( … )，到与它配对的 ) 为止；没配对的回 null。
+function psParenGroup(text, at) {
+  let start = at;
+  if (text[start] === "@") start++;
+  if (text[start] !== "(") return null;
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"') {
+      i = psQuotedEnd(text, i) - 1;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return text.slice(at, i + 1);
+  }
+  return null;
+}
+// PowerShell 数组参数（Start-Process -ArgumentList "/c","echo …"）：按引号与逗号拆成各项。
+// 原文取自扫描文本，引号里的逗号不拆；单引号内 '' 是一个单引号，双引号内反引号转义下一个字符。
+// 整个外面包着 @( … ) 或 ( … ) 的，先剥掉外壳再拆。
+function psArrayItems(raw) {
+  const input = psArrayInner(raw);
+  const items = [];
+  let at = 0;
+  const spaces = () => {
+    while (at < input.length && /\s/.test(input[at])) at++;
+  };
+  spaces();
+  while (at < input.length) {
+    const quote = input[at];
+    let value = "";
+    if (quote === "'" || quote === '"') {
+      at++;
+      let closed = false;
+      while (at < input.length) {
+        const ch = input[at++];
+        if (ch === quote) {
+          if (input[at] === quote) {
+            value += quote;
+            at++;
+            continue;
+          }
+          closed = true;
+          break;
+        }
+        if (quote === '"' && ch === String.fromCharCode(96)) {
+          const escaped = input[at++];
+          if (escaped !== '"' && escaped !== "$" && escaped !== String.fromCharCode(96)) return null;
+          value += escaped;
+        } else value += ch;
+      }
+      if (!closed) return null;
+    } else {
+      const start = at;
+      while (at < input.length && !/[\s,]/.test(input[at])) at++;
+      value = input.slice(start, at);
+      if (!/^(?:[\p{L}\p{N}_./:\\-]+|\$(?:\{[\w:]+\}|[\w:]+))$/u.test(value)) return null;
+    }
+    items.push(value);
+    spaces();
+    if (at === input.length) break;
+    if (input[at++] !== ",") return null;
+    spaces();
+    if (at === input.length) return null;
+  }
+  return items;
+}
+function psStaticArray(raw) {
+  const items = psArrayItems(raw);
+  return items?.length && (items.length > 1 || psArrayInner(raw) !== raw) ? items : null;
+}
+// 这一层里每个变量最近一次赋值：静态字符串、静态数组，或值静态看不出（value: null）。
+// 只认语句里最后那一次赋值：先赋字面量、后覆写成动态值（插值、$env:…、表达式、+= 之类）之后，旧字面量即作废。
+function assignedVars(scanned) {
+  const vars = new Map();
+  let cursor = 0,
+    blockDepth = 0;
+  for (const match of scanned.text.matchAll(/\$(?:\{([\w:]+)\}|([\w:]+))[^\S\r\n]*([+\-*/%?]*=)[^\S\r\n]*/g)) {
+    const at = match.index;
+    // 脚本块内的词法赋值不保证在当前作用域执行。
+    // 留下未知的赋值记录，不把它当成前一个字面值的确定覆写。
+    for (; cursor < at; cursor++) {
+      if (scanned.unquoted[cursor] === "{") blockDepth++;
+      else if (scanned.unquoted[cursor] === "}") blockDepth = Math.max(0, blockDepth - 1);
+    }
+    if (scanned.syntax[at] !== "$" || scanned.unquoted[at] !== "$") continue;
+    const key = (match[1] || match[2]).toLowerCase(),
+      list = vars.get(key) || [];
+    const entry = { at, value: null };
+    list.push(entry);
+    vars.set(key, list);
+    if (match[3] !== "=" || blockDepth) continue;
+    const rhsAt = at + match[0].length;
+    let end = rhsAt;
+    while (end < scanned.text.length) {
+      if (scanned.quotes.has(end)) {
+        end = scanned.quotes.get(end) + 1;
+        continue;
+      }
+      if (/[;\r\n}]/.test(scanned.text[end])) break;
+      end++;
+    }
+    const raw = scanned.text.slice(rhsAt, end).trim();
+    if (!raw || psExpands(raw)) continue;
+    let qAt = rhsAt;
+    while (qAt < end && /\s/.test(scanned.text[qAt])) qAt++;
+    const quote = scanned.text[qAt];
+    if (quote === "'" || quote === '"') {
+      const close = scanned.quotes.get(qAt);
+      // 引号串须是整段右值才是字符串字面量；包着逗号的（'/c','echo …'）落到下面按数组拆
+      if (close !== undefined && scanned.text.slice(qAt, close + 1) === raw) {
+        if (quote === '"' && /`/.test(raw)) continue;
+        entry.value = raw.slice(1, -1);
+        continue;
+      }
+    }
+    const items = psStaticArray(raw);
+    if (items) entry.value = items;
+  }
+  return vars;
+}
+// Start-Process 的 ArgumentList 原文（它启动的壳随后要执行的那串参数）。认 -ArgumentList / 缩写与位置参数；
+// PowerShell 的数组项可能挤在一个词里（"/c","echo …"），也可能逗号后带空格拆成几个词，一并收齐。
+function startProcessArgumentRaw(scan, call) {
+  const pieces = (from, first) => {
+    const parts = [];
+    if (first !== undefined) parts.push(first);
+    else if (call.args[from]) parts.push(scan.text.slice(call.args[from].start, call.args[from].end));
+    else return null;
+    for (let i = from + 1; i < call.args.length; i++) {
+      const raw = scan.text.slice(call.args[i].start, call.args[i].end);
+      if (/^--?[A-Za-z]/.test(raw)) break;
+      parts.push(raw);
+    }
+    return parts.join(" ");
+  };
+  let positional = 0;
+  for (let i = 0; i < call.args.length; i++) {
+    const value = call.args[i].value;
+    if (!value) continue;
+    const bound = /^-([A-Za-z][A-Za-z0-9]*):([\s\S]*)$/s.exec(value);
+    if (bound) {
+      if (startProcessParam(bound[1])?.name === "argumentlist") return pieces(i, bound[2]);
+      continue;
+    }
+    const flag = /^-([A-Za-z][A-Za-z0-9]*)$/.exec(value);
+    if (flag) {
+      const param = startProcessParam(flag[1]);
+      if (!param) continue;
+      if (param.name === "argumentlist") return pieces(i + 1);
+      if (param.value) {
+        i++;
+        if (param.name === "filepath") positional = Math.max(positional, 1);
+      }
+      continue;
+    }
+    if (value.startsWith("/")) continue;
+    // 位置参数：第 0 位 FilePath、第 1 位 ArgumentList，再往后判不准
+    if (positional === 0) positional = 1;
+    else if (positional === 1) return pieces(i);
+    else positional++;
+  }
+  return null;
+}
+const PS_COMMAND_ARG = /^[-/](?:command|comman|comma|comm|com|co|c)$/i;
+const CMD_COMMAND_ARG = /^[-/][ck]$/i;
+// commandInvocations 遇到引号外的括号会截停调用范围；但壳调用的括号组可能是实际脚本参数。
+// 范围被截断时不能把未读取的参数当成已证实不存在的脚本。
+function psInvocationBoundary(scan, call) {
+  const end = call.argEnd ?? scan.text.length;
+  let at = end;
+  while (at < scan.text.length && /[^\S\r\n]/.test(scan.text[at])) at++;
+  return {
+    splat: /\s@[\w:{]/.test(scan.unquoted.slice(call.nameStart, end)),
+    group: scan.text[at] === "(" || scan.text.slice(at, at + 2) === "@(" ? at : null
+  };
+}
+// Start-Process 把 ArgumentList 拼成一条字符串；cmd 在 /c、/k 前还可以消费其他开关。
+function psDirectLiteralGroup(scan, call, boundary, commandFlag) {
+  if (boundary.splat || boundary.group === null || !commandFlag.test(call.args.at(-1)?.value || "")) return null;
+  const raw = psParenGroup(scan.text, boundary.group);
+  if (!raw || psExpands(raw)) return null;
+  const items = psArrayItems(raw),
+    inner = psArrayInner(raw);
+  // 只认一个完整的引号字面量；表达式、多个项或组后的其他实参都不是这一条。
+  if (items?.length !== 1 || !/^['"]/.test(inner) || !/^[^\S\r\n]*(?:[;\r\n|&)}]|$)/.test(scan.text.slice(boundary.group + raw.length)))
+    return null;
+  return items[0];
+}
+function cmdArgumentScript(items) {
+  const joined = items.join(" ");
+  const match = /^\s*(?:[-/](?:[adsqu]|[efv]:(?:on|off))\s+)*[-/][ck](?:\s+([\s\S]*)|$)/i.exec(joined);
+  return match ? match[1] || "" : null;
+}
+// 内层脚本不按原文预筛：引号拼接与转义能把写动词、-o 藏出字面匹配，经 $var 与 Start-Process 转交的
+// 工具输出参数（cmake -B、pip --target 之类）也只在内层解析里认得。重扫后同一脚本由 seen 去重。
+// 这一层扫描里确实交给别的壳执行的脚本文本（普通引号参数不算）：
+//   cmd /c "整段命令"  → 剥外层引号按 cmd 重扫；cmd /c echo "x > …" → 原样取 /c 后的命令串（保留内部引号）
+//   powershell / pwsh -c "脚本" → 取 -c / -Command 后的脚本
+//   Start-Process cmd|powershell -ArgumentList … → 目标壳与参数按数组项拼成脚本
+//   脚本位置是个 $var → 用这一层先赋的字符串字面量
+function innerShellScripts(scanned, calls) {
+  const scripts = [],
+    seen = new Set(),
+    varCache = new WeakMap();
+  const add = (script, shell) => {
+    const text = String(script || "").trim();
+    if (!text) return;
+    const key = `${shell}\u0000${text}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scripts.push({ script: text, shell });
+  };
+  // 交给内层壳执行的脚本文本静态看不出（变量插值、数组变量、@h splat）：不按原样扫完就放行，
+  // 另记一条，由严档拦下转请示；宽档与审档只看系统级写，不看这一条。
+  const dynamic = (shell, text) => {
+    const shot = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60);
+    scripts.push({
+      dynamic: `交给 ${shell} 执行的命令含变量或无法静态识别的参数（${shot}），静态看不出实际写入路径；请写成不含变量的字面命令`,
+      shell
+    });
+  };
+  const assignedOf = (scan, value, at) => {
+    const match = /^\$(?:\{([\w:]+)\}|([\w:]+))$/.exec(String(value || "").trim());
+    if (!match) return null;
+    let vars = varCache.get(scan);
+    if (!vars) varCache.set(scan, (vars = assignedVars(scan)));
+    let found = null;
+    for (const item of vars.get((match[1] || match[2]).toLowerCase()) || []) if (item.at < at) found = item;
+    return found;
+  };
+  const literalOf = (scan, value, at) => {
+    const found = assignedOf(scan, value, at);
+    return found && typeof found.value === "string" ? found.value : null;
+  };
+  const literalArrayOf = (scan, value, at) => {
+    const found = assignedOf(scan, value, at);
+    return found && Array.isArray(found.value) ? found.value : null;
+  };
+  for (const call of calls) {
+    if (!/^(?:cmd|powershell|pwsh|start-process|saps|start)$/i.test(call.name || "")) continue;
+    const scan = invocationWordScan(scanned, call),
+      name = shellWord(scan, call.nameStart, call.nameEnd)
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.exe$/i, ""),
+      args = call.args,
+      boundary = call.shell === "powershell" ? psInvocationBoundary(scan, call) : { splat: false, group: null };
+    if (/^cmd$/i.test(name)) {
+      if (boundary.splat || boundary.group !== null) {
+        const script = psDirectLiteralGroup(scan, call, boundary, CMD_COMMAND_ARG);
+        if (script === null) dynamic("cmd", scan.text.slice(call.nameEnd, boundary.group === null ? call.argEnd : boundary.group + 1));
+        else add(script, "cmd");
+        continue;
+      }
+      const at = args.findIndex(arg => CMD_COMMAND_ARG.test(arg.value));
+      const first = at < 0 ? null : args[at + 1];
+      if (!first) continue;
+      const raw = scan.text.slice(first.start, first.end),
+        close = scan.quotes.get(first.start);
+      if ((raw[0] === '"' || raw[0] === "'") && close === first.end - 1 && args.length === at + 2) {
+        // 整条命令就是一个引号串：cmd /c "echo hi > …"、& "cmd" /c "echo hi > …"
+        const word = shellWord(scan, first.start, first.end),
+          literal = raw[0] === '"' ? literalOf(scan, word, first.start) : null;
+        if (literal !== null) add(literal, "cmd");
+        else if (raw[0] === '"' && psExpands(raw)) dynamic("cmd", word);
+        else add(word, "cmd");
+      } else {
+        const rest = scan.text.slice(first.start, call.argEnd ?? scan.text.length),
+          literal = literalOf(scan, rest, first.start);
+        if (literal !== null) add(literal, "cmd");
+        else if (psExpands(rest)) dynamic("cmd", rest);
+        else add(rest, "cmd");
+      }
+      continue;
+    }
+    if (/^(?:powershell|pwsh)$/i.test(name)) {
+      if (boundary.splat || boundary.group !== null) {
+        const script = psDirectLiteralGroup(scan, call, boundary, PS_COMMAND_ARG);
+        if (script === null)
+          dynamic("powershell", scan.text.slice(call.nameEnd, boundary.group === null ? call.argEnd : boundary.group + 1));
+        else add(script, "powershell");
+        continue;
+      }
+      const at = args.findIndex(arg => PS_COMMAND_ARG.test(arg.value));
+      if (at < 0) continue;
+      const scriptArgs = args.slice(at + 1),
+        script = scriptArgs.map(arg => shellWord(scan, arg.start, arg.end)).join(" "),
+        literal = scriptArgs.length === 1 && scan.text[scriptArgs[0].start] !== "'" ? literalOf(scan, script, args[at].start) : null;
+      if (literal !== null) add(literal, "powershell");
+      else if (scriptArgs.some(arg => psExpands(scan.text.slice(arg.start, arg.end)))) dynamic("powershell", script);
+      else add(script, "powershell");
+      continue;
+    }
+    if (/^(?:start-process|saps)$/i.test(name) || (/^start$/i.test(name) && call.shell === "powershell")) {
+      const body = scan.text.slice(call.nameStart, call.argEnd ?? scan.text.length);
+      // Start-Process @h：参数在哈希表里，被启动的是谁、后面有没有交给壳执行的串都看不出。
+      // 只在引号之外找 splat（引号里的 @ 只是文字）；目标已知且不是壳的普通启动（notepad 之类）不归这一条管
+      const splat = boundary.splat;
+      const launched = startProcessTarget(call);
+      const target = (launched || "")
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.exe$/i, "")
+        .toLowerCase();
+      const shell = target === "cmd" ? "cmd" : target === "powershell" || target === "pwsh" ? "powershell" : null;
+      if (splat && (!launched || target.startsWith("@") || shell)) {
+        dynamic("start-process", body);
+        continue;
+      }
+      if (!shell) continue;
+      let raw = startProcessArgumentRaw(scan, call);
+      // -ArgumentList @( … ) / ( … )：PowerShell 把括号组切成另一段执行范围，参数里只剩 @ 或空，到源码里取整组
+      if (!raw || /^@?\(?$/.test(raw.trim())) {
+        let at = call.argEnd ?? scan.text.length;
+        while (at < scan.text.length && /\s/.test(scan.text[at])) at++;
+        const group = psParenGroup(scan.text, at);
+        if (group) raw = group;
+      }
+      let items = raw ? psArrayItems(raw) : [];
+      if (items === null) {
+        dynamic(shell, raw);
+        continue;
+      }
+      if (!items.length) continue;
+      // -ArgumentList $a：先认字面量数组，再认字符串字面量；认不出就是变量拼出来的，静态看不出写哪
+      if (items.length === 1 && /^\$(?:\{[\w:]+\}|[\w:]+)$/.test(raw.trim())) {
+        const array = literalArrayOf(scan, items[0], call.nameStart);
+        if (array) items = array;
+        else {
+          const text = literalOf(scan, items[0], call.nameStart);
+          if (text === null) {
+            dynamic(shell, raw);
+            continue;
+          }
+          items = [text];
+        }
+      } else if (psExpands(raw)) {
+        dynamic(shell, raw);
+        continue;
+      }
+      let script = "";
+      if (shell === "cmd") {
+        script = cmdArgumentScript(items);
+        if (script === null) {
+          // 已看见脚本开关但不能完整识别其前置参数：未知，不是没有脚本。
+          if (/(?:^|\s)[-/][ck](?:\s|$)/i.test(items.join(" "))) dynamic(shell, raw);
+          continue;
+        }
+      } else {
+        let rest = null;
+        for (let i = 0; i < items.length; i++) {
+          const inline = /^[-/](?:command|comman|comma|comm|com|co|c)\s+([\s\S]*)$/i.exec(items[i]);
+          if (inline) rest = [inline[1], ...items.slice(i + 1)];
+          else if (PS_COMMAND_ARG.test(items[i])) rest = items.slice(i + 1);
+          else if (!/^[-/]/.test(items[i])) rest = items.slice(i);
+          if (rest) break;
+        }
+        if (!rest) continue;
+        script = rest.join(" ");
+      }
+      add(script, shell);
+    }
+  }
+  return scripts;
+}
+// 写文件的 PowerShell 命令：单引号 here-string 直接管道送给它时，左边那一段是数据。
+const LITERAL_SINK = /^(?:Set-Content|Out-File|Add-Content|sc|ac)$/i;
+// 单引号 here-string 若直接作管道左端送入 Set-Content / Out-File / Add-Content，正文是数据：
+// 与只读来源同一层留白，此后按这份 text 判用户目录、系统目录、盘符相对与越界时都不把正文当作路径。
+// 右端的参数写法不限（目标可以是变量或相对字面量，-Encoding 等参数顺序随意），目标本身仍留在 text 里受检；
+// 其他命令、可插值正文与不是直接送入写文件命令的管道仍照原样审查。
+function blankLiteralHereString(scanned, chars) {
+  if (scanned.shell !== "powershell") return;
+  const source = scanned.source;
+  for (const [start, end] of scanned.quotes) {
+    if (!source.startsWith("@'", start)) continue;
+    const sink = /^\s*\|\s*(?:&\s*)?(?:[\w.-]+[\\/])?([A-Za-z][\w-]*)/.exec(source.slice(end));
+    if (!sink || !LITERAL_SINK.test(sink[1])) continue;
+    for (let i = start; i < end; i++) chars[i] = " ";
+  }
+}
+// 解释器 -c / -e 后面的参数是脚本正文，不是路径：静态筛查本就不追脚本内部（见 docs/sandbox.md），
+// 同一条指令里另有写入时，也不把正文里的 e:\n、../x 当成它的写路径。
+// PowerShell / sh 的 -c 与 cmd /c 仍照常审查；只认下列解释器自己的取码开关。
+/** @type {[RegExp, string[]][]} */
+const SCRIPT_CODE_FLAGS = [
+  [/^(?:py|python(?:\d+(?:\.\d+)*)?)$/i, ["-c"]],
+  [/^(?:node|nodejs)$/i, ["-e", "--eval", "-p", "--print"]],
+  [/^perl$/i, ["-e", "-E"]],
+  [/^ruby$/i, ["-e"]],
+  [/^php$/i, ["-r"]]
+];
+// 先用 call.name 粗筛一遍，免得为普通命令再走 shellWord
+const INTERPRETER_NAME = /^(?:py|python[\d.]*|node|nodejs|perl|ruby|php)(?:\.exe)?$/i;
+function blankInterpreterCode(scanned, calls, chars) {
+  for (const call of calls) {
+    if (call.scan || !INTERPRETER_NAME.test(call.name || "")) continue;
+    const scan = invocationWordScan(scanned, call),
+      name = shellWord(scan, call.nameStart, call.nameEnd)
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.exe$/i, ""),
+      flags = SCRIPT_CODE_FLAGS.find(([pattern]) => pattern.test(name))?.[1];
+    if (!flags) continue;
+    for (let i = 0; i < call.args.length; i++) {
+      const raw = scan.text.slice(call.args[i].start, call.args[i].end),
+        value = shellWord(scan, call.args[i].start, call.args[i].end),
+        glued = flags.find(flag => raw.startsWith(flag) && /^[="']/.test(raw.slice(flag.length)));
+      if (!flags.includes(value) && !glued) continue;
+      const code = glued ? call.args[i] : call.args[i + 1];
+      if (code) for (let j = code.start; j < code.end; j++) chars[j] = " ";
+      break;
+    }
+  }
+}
 // 同一份扫描同时给出写标记与路径文本；-o 的实际参数只拆一次，不因写动词表或参数引号而漏过。
 /** @param {ReturnType<typeof shellText>} scanned */
-function scanWrites(scanned) {
+function scanWrites(scanned, strictWin = false, depth = 0) {
   const innerPaths = [];
   // 枚举是线性的，不做原文预筛：引号拼接与转义能把 g'c'c、-''o 藏出字面匹配
   const calls = commandInvocations(scanned);
@@ -2722,6 +3295,14 @@ function scanWrites(scanned) {
       // arg.value 是原文：引号片段与转义未拼，一律解码出真实参数值再判定
       args = call.args.map(arg => ({ ...arg, value: shellWord(scan, arg.start, arg.end) })),
       params = outputArgsOf({ name: name.toLowerCase(), args });
+    if (strictWin) {
+      const targets = boundaryFileTargets(
+        name.toLowerCase(),
+        args.map(arg => arg.value),
+        scan.shell === "powershell"
+      );
+      innerPaths.push(...targets.filter(driveRelative));
+    }
     if (!params?.length) continue;
     const target = new Set();
     for (let i = 0; i < args.length; i++) {
@@ -2749,13 +3330,40 @@ function scanWrites(scanned) {
     // 内层调用的参数偏移同样只在内层成立，工具读来源的留白只做在外层坐标上
     for (const arg of args) if (!target.has(arg) && !call.scan) toolReads.push(arg);
   }
-  const writing = DIRECT_FILE_MUTATION.test(scanned.syntax) || toolWrite || innerPaths.length > 0;
-  if (!writing) return { writing, text: "" };
+  let redirect = false;
+  for (const match of scanned.syntax.matchAll(/(?<!<)>{1,2}(?=\s*[^&\x01])/g))
+    if (scanned.unquoted[match.index] === ">") {
+      redirect = true;
+      break;
+    }
+  if (!redirect) redirect = cmdQuotedRedirect(scanned, calls);
+  if (strictWin && redirect) innerPaths.push(...redirectDriveRelative(scanned));
+  let writing = DIRECT_FILE_MUTATION.test(scanned.syntax) || redirect || toolWrite || innerPaths.length > 0;
+  // 被别的壳执行的脚本串按内层 Shell 再扫一层；其中认出的写与重定向并回这一层
+  let nested = "",
+    dynamic = null;
+  if (depth < 4)
+    for (const item of innerShellScripts(scanned, calls)) {
+      if (item.dynamic) {
+        dynamic = dynamic || item.dynamic;
+        continue;
+      }
+      const innerScan = shellText(item.script, item.shell),
+        inner = scanWrites(innerScan, strictWin, depth + 1);
+      if (inner.dynamic) dynamic = dynamic || inner.dynamic;
+      if (!inner.writing) continue;
+      writing = true;
+      nested += `\n${inner.text}`;
+      innerPaths.push(...(inner.paths || []));
+    }
+  if (!writing) return { writing, text: "", dynamic };
   const chars = stripReadSources(scanned).split("");
+  blankLiteralHereString(scanned, chars);
+  blankInterpreterCode(scanned, calls, chars);
   for (const arg of toolReads) for (let i = arg.start; i < arg.end; i++) chars[i] = " ";
   // 内层紧贴式输出路径不占外层坐标：作为完整路径值返回，由调用方逐条做目录
   // 边界校验——拼回文本会被按空白截断，带空格的路径会只验到前半段
-  return { writing, text: chars.join(""), paths: innerPaths };
+  return { writing, text: chars.join("") + nested, paths: innerPaths, dynamic };
 }
 /**
  * 会改动东西的指令，它碰的路径必须都在工作目录之内。判定从严：一条指令里只要出现写、删、搬或重定向，
@@ -2767,15 +3375,16 @@ function scanWrites(scanned) {
 function screenWritePaths(writeText, workdir, win, prefix, scanned) {
   // 用户目录与系统目录：只是读的来源可以（把 ~/x.txt 拷进来），写进去不行
   if (HOME_SYSTEM_PATH.test(writeText)) return `${prefix}：不往用户目录或系统目录里写，改动一律落在工作目录之内`;
-  // .. 上溯：起点在工作目录，往上一级就出去了；深处的 cd .. 静态看不出来，一律不许，改用相对工作目录的路径
-  if (/(^|[\s"'=(\\/:])\.\.([\\/]|$|["'\s;|&)])/.test(writeText)) return `${prefix}：改动的路径不用 .. 上溯，一律相对工作目录写`;
+  // .. 上溯：起点在工作目录，往上一级就出去了；深处的 cd .. 静态看不出来，一律不许，改用相对工作目录的路径。
+  // 前导边界含 >：重定向目标紧贴在 > 后（>..\out）也得认，隔空格本来就在空白一类里
+  if (/(^|[\s"'=>(\\/:])\.\.([\\/]|$|["'\s;|&)])/.test(writeText)) return `${prefix}：改动的路径不用 .. 上溯，一律相对工作目录写`;
   // 判据按指令要跑的那个系统的规矩来（win），不按跑这份代码的宿主机：在 macOS 上验一条 Windows 指令
   // （单测、sandbox-replay --platform）时宿主的 path 不认盘符，会把工作目录之内判成越界，反过来也一样
   const P = win ? path.win32 : path.posix,
     trim = value => P.normalize(value).replace(/(?<=.)[\\/]+$/, ""),
     root = win ? trim(workdir).toLowerCase() : trim(workdir);
   for (const raw of absolutePathsIn(writeText, win, scanned)) {
-    if (win && /^[a-z]:$/i.test(raw)) return `${prefix}：不用盘符相对路径（${raw}），写完整路径`;
+    if (win && driveRelative(raw)) return `${prefix}：不用盘符相对路径（${raw}），写完整路径`;
     const candidate = win ? trim(raw).toLowerCase() : trim(raw),
       relative = P.relative(root, candidate);
     if (relative === ".." || relative.startsWith(`..${P.sep}`) || P.isAbsolute(relative))
@@ -2785,6 +3394,34 @@ function screenWritePaths(writeText, workdir, win, prefix, scanned) {
 }
 // 内层视图解出的输出路径是完整的路径值：直接对值做同一套边界检查，
 // 不走按空白切词的 absolutePathsIn——带空格的路径才不会被截成前半段
+function driveRelative(value) {
+  return /^[a-z]:(?![\\/])/i.test(value);
+}
+// 盘符相对的重定向不只在顶层语句：括号、子表达式、脚本块与 cmd 的引号执行体里也会长出重定向，
+// boundaryStatements 只收顶层语句的 redirects，这里按扫描视图里引号外的 > 位置直接取后随词。
+function redirectDriveRelative(scanned) {
+  const { syntax, unquoted, quotes } = scanned,
+    paths = [];
+  for (let i = 0; i < syntax.length; i++) {
+    if (syntax[i] !== ">" || unquoted[i] !== ">" || syntax[i - 1] === "<" || syntax[i - 1] === ">") continue;
+    let p = i + 1;
+    if (syntax[p] === ">" || syntax[p] === "|") p++;
+    if (syntax[p] === "&") continue;
+    while (p < syntax.length && /[^\S\r\n]/.test(syntax[p])) p++;
+    let q = p;
+    while (q < syntax.length && !/[\s;&|()<>{}]/.test(syntax[q])) {
+      if (quotes.has(q)) q = Math.min(quotes.get(q), syntax.length - 1) + 1;
+      else if (syntax[q] === '"' || syntax[q] === "'") break;
+      else q++;
+    }
+    if (q > p) {
+      const value = shellWord(scanned, p, q);
+      if (driveRelative(value)) paths.push(value);
+    }
+  }
+  return paths;
+}
+
 function innerPathWhy(paths, workdir, win, prefix) {
   // 与 screenWritePaths 同一套规矩：按指令要跑的那个系统的 path 实现，不按宿主
   const P = win ? path.win32 : path.posix,
@@ -2793,7 +3430,7 @@ function innerPathWhy(paths, workdir, win, prefix) {
   for (const raw of paths || []) {
     if (HOME_SYSTEM_PATH.test(raw)) return `${prefix}：不往用户目录或系统目录里写，改动一律落在工作目录之内`;
     if (/(^|[\\/:])\.\.([\\/]|$)/.test(raw)) return `${prefix}：改动的路径不用 .. 上溯，一律相对工作目录写`;
-    if (win && /^[a-z]:$/i.test(raw)) return `${prefix}：不用盘符相对路径（${raw}），写完整路径`;
+    if (win && driveRelative(raw)) return `${prefix}：不用盘符相对路径（${raw}），写完整路径`;
     if (P.isAbsolute(raw) || (win && /^[a-z]:[\\/]/i.test(raw))) {
       const candidate = win ? trim(raw).toLowerCase() : trim(raw),
         relative = P.relative(root, candidate);
@@ -3790,7 +4427,7 @@ function screenCommand(command, workdir, { platform = process.platform } = {}) {
   if (forbidden) return `沙箱拒绝：${forbidden}`;
   if (SECRET_PATH_IN_COMMAND.test(text)) return "沙箱拒绝：指令不读写 .env、密钥或凭据文件；需要普通配置时请改用不含机密的文件";
   // 目录这一道只锁「写」：查看整台机器是电脑检查的本分，锁住读等于把这件事堵死
-  const writes = scanWrites(scanned);
+  const writes = scanWrites(scanned, win);
   if (writes.writing) {
     if (GIT_INTERNAL_PATH.test(stripReadSources(scanned, false))) return "沙箱拒绝：不直接改 .git 内部；请使用相应的 git 指令";
     const why = screenWritePaths(writes.text, workdir, win, "沙箱拒绝", scanned) || innerPathWhy(writes.paths, workdir, win, "沙箱拒绝");
@@ -3798,49 +4435,68 @@ function screenCommand(command, workdir, { platform = process.platform } = {}) {
     const sysWhy = systemWriteWhy(writes, "沙箱拒绝");
     if (sysWhy) return sysWhy;
   }
+  // 交给内层壳执行的脚本里有变量（插值、数组变量、splat）：外层 PowerShell 先展开，静态看不出会写到哪
+  if (writes.dynamic) return `沙箱拒绝：${writes.dynamic}`;
   // git 把仓库指到别处：`git -C .. checkout -- f`、`cd ..; git reset --hard` 里都没有一个「改动路径」，
   // 上面的写路径规则看不出它动的是上层的工作树，于是整个漏过。这里跟着 cd 与 -C / --git-dir / --work-tree 判一遍；
   // 落到外面时只放行查看类子命令（git -C .. log 仍放行），目录内的 -C sub 照旧
   const gitWhy = gitEscapeWhy(text, workdir, win);
   if (gitWhy) return gitWhy;
-  if (
-    commandInvocations(scanned, { parseXargs: true }).some(call => {
-      const scan = call.scan ?? scanned;
-      const name = call.name.toLowerCase(),
-        body = scan.text.slice(call.nameStart, call.argEnd ?? scan.text.length);
-      if (NET_TOOLS.has(name)) return true;
-      const launched =
-        name === "start-process" || name === "saps" || (name === "start" && call.shell === "powershell")
-          ? startProcessTarget(call)
-          : undefined;
-      // 普通调用：只有套壳与 xargs 才粗扫那一段（与改前一致，嵌套 shell 由 commandInvocations 自己展开）
-      if (launched === undefined) return NET_WRAPPERS.has(name) && NET_TOOL_WORD.test(body);
-      // 启动器：认得出被启动的程序就只看它；认不出来时静态看不准，按原先的粗扫兜住
-      const target =
-        launched === null
-          ? null
-          : launched
-              .split(/[\\/]/)
-              .pop()
-              .replace(/\.exe$/i, "")
-              .toLowerCase();
-      if (target === null) return NET_TOOL_WORD.test(body);
-      if (NET_TOOLS.has(target)) return true;
-      // 启动的是壳或套壳时，真正执行的程序还在它自己的参数里
-      return (NET_WRAPPERS.has(target) || SHELL_LAUNCH.has(target)) && NET_TOOL_WORD.test(body);
-    })
-  ) {
-    const hosts = Array.from(text.matchAll(/https?:\/\/([^\s/"'`?#]+)/gi), m => {
+  const netCalls = commandInvocations(scanned, { parseXargs: true }).filter(call => {
+    const scan = call.scan ?? scanned;
+    const name = call.name.toLowerCase(),
+      body = scan.text.slice(call.nameStart, call.argEnd ?? scan.text.length);
+    if (NET_TOOLS.has(name)) return true;
+    const launched =
+      name === "start-process" || name === "saps" || (name === "start" && call.shell === "powershell")
+        ? startProcessTarget(call)
+        : undefined;
+    // 普通调用：只有套壳与 xargs 才粗扫那一段（与改前一致，嵌套 shell 由 commandInvocations 自己展开）
+    if (launched === undefined) return NET_WRAPPERS.has(name) && NET_TOOL_WORD.test(body);
+    // 启动器：认得出被启动的程序就只看它；认不出来时静态看不准，按原先的粗扫兜住
+    const target =
+      launched === null
+        ? null
+        : launched
+            .split(/[\\/]/)
+            .pop()
+            .replace(/\.exe$/i, "")
+            .toLowerCase();
+    if (target === null) return NET_TOOL_WORD.test(body);
+    if (NET_TOOLS.has(target)) return true;
+    // 启动的是壳或套壳时，真正执行的程序还在它自己的参数里
+    return (NET_WRAPPERS.has(target) || SHELL_LAUNCH.has(target)) && NET_TOOL_WORD.test(body);
+  });
+  const urlHostsIn = (slice, scan, offset) =>
+    Array.from(slice.matchAll(/https?:\/\/([^\s/"'`?#]+)/gi), m => {
       // 仅在当前方言实际断词、且符号没进引号或被转义时截断。PowerShell 的重定向不能紧贴参数。
-      const start = m.index + m[0].length - m[1].length,
+      const start = offset + m.index + m[0].length - m[1].length,
         separators = win ? ";|" : ";|&<>()";
       for (let i = 0; i < m[1].length; i++) {
         const ch = m[1][i];
-        if (separators.includes(ch) && scanned.syntax[start + i] === ch && scanned.unquoted[start + i] === ch)
+        if (separators.includes(ch) && scan.syntax[start + i] === ch && scan.unquoted[start + i] === ch)
           return hostOfAuthority(m[1].slice(0, i));
       }
       return hostOfAuthority(m[1]);
     });
+  for (const call of netCalls) {
+    const scan = call.scan ?? scanned,
+      end = call.argEnd ?? scan.text.length,
+      body = scan.text.slice(call.nameStart, end),
+      bodyHosts = urlHostsIn(body, scan, call.nameStart),
+      name = call.name.toLowerCase();
+    // 逐调用判定，防止别处的 `http://127.0.0.1` 或参数里的回环网址给另一条外联命令开脱；
+    // HTTP 工具再经 httpHosts 查裸主机名（如 `curl evil.com`）。
+    const hosts = HTTP_SEND_TOOLS.test(name)
+      ? [
+          ...bodyHosts,
+          ...httpHosts(
+            argumentsAt(scan, call.nameStart, end, call.shell)
+              .slice(1)
+              .map(word => shellWord(scan, word.start, word.end))
+          )
+        ]
+      : bodyHosts;
     if (!hosts.length || hosts.some(host => !LOCAL_HOST.test(host)))
       return "沙箱拒绝：不直接外联（只放行指向本机 127.0.0.1 / localhost 的）；装依赖走 npm / pip 等包管理器，查资料用 search_web / fetch_page";
   }
@@ -3892,12 +4548,18 @@ function screenLoose(command, { platform = process.platform } = {}) {
   return null;
 }
 /**
+ * Git 的「命令行配置」是一个整体：`GIT_CONFIG_COUNT` 说要读几条，`GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` 是那几条。
+ * 只按名字剥带 KEY 的那半边，留下的 COUNT 会指着不存在的 KEY_0，git 一上手就 `missing config key`；
+ * 认得出的、认不出的一律整组不传（宿主的 git 配置本就不该进沙箱），由 shell.js 从 0 起追加自己的几条。
+ */
+const GIT_CONFIG_ENV = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/i;
+/**
  * 给指令的环境变量：去掉名字像机密的；其余照传（PATH、SystemRoot、TEMP 这些没了程序起不来）
  * @param {NodeJS.ProcessEnv} env
  */
 function sandboxEnv(env) {
   const out = {};
-  for (const [name, value] of Object.entries(env || {})) if (!SECRET_ENV.test(name)) out[name] = value;
+  for (const [name, value] of Object.entries(env || {})) if (!SECRET_ENV.test(name) && !GIT_CONFIG_ENV.test(name)) out[name] = value;
   return out;
 }
 // 目录之内也有不该碰的：机密文件不读不写，.git 的内部不写（改 .git/config 能塞钩子与远端）
@@ -3909,9 +4571,16 @@ const SECRET_FILE =
  * @param {{ write?: boolean }} [options]
  */
 function screenPath(rel, { write = false } = {}) {
-  const text = withoutDataStream(rel).split("\\").join("/");
+  // Windows NTFS 会忽视各段末尾的点与空格（如 `.env `、`secrets.json.` 仍指向原件），一并剥掉再比
+  const text = withoutDataStream(rel)
+    .split("\\")
+    .join("/")
+    .split("/")
+    .map(part => (process.platform === "win32" && part !== "." && part !== ".." ? part.replace(/[. ]+$/, "") : part))
+    .join("/");
   if (SECRET_FILE.test(text)) return `沙箱拒绝：不读写机密文件（${text}）`;
-  if (write && /(^|\/)\.git(\/|$)/.test(text)) return `沙箱拒绝：不改 .git 内部（${text}），用 git 指令`;
+  // macOS 默认 APFS 大小写不敏感，.GIT/config 与 .git/config 指向同一处
+  if (write && /(^|\/)\.git(\/|$)/i.test(text)) return `沙箱拒绝：不改 .git 内部（${text}），用 git 指令`;
   return null;
 }
 
@@ -3931,9 +4600,32 @@ function withoutExtendedPrefix(value) {
 /** 一个绝对路径是不是落在存储根的这几样上（或就是存储根里它们之下）。是则返回原因 @param {string} full @param {string} root */
 function screenStorePath(full, root) {
   if (!root) return null;
-  const base = normalizeLower(path.resolve(withoutExtendedPrefix(root))),
-    target = normalizeLower(path.resolve(withoutExtendedPrefix(withoutDataStream(full))));
-  return STORE_SECRETS.some(name => pathIsInside(normalizeLower(path.join(base, name)), target)) ? `拒绝：${STORE_WHY}` : null;
+  const P = pathFor(root),
+    win = P === path.win32,
+    base = normalizeLower(P.resolve(withoutExtendedPrefix(root)), P),
+    target = normalizeLower(P.resolve(withoutExtendedPrefix(withoutDataStream(full, win))), P);
+  return STORE_SECRETS.some(name => insideUnder(P, normalizeLower(P.join(base, name), P), target)) ? `拒绝：${STORE_WHY}` : null;
+}
+// 整棵存储根：删掉或搬走 .yan 本身——乃至它的某一层上级——配置、对话、备份、卷宗就一起没了。
+// 与上面三样不同，这一道守的是「根本身」；根里面的正常删改（卷宗、工作目录里的东西）不动，那是日常。
+const STORE_TREE_WHY = "不删、不搬言的存储根本身（配置、对话、卷宗都在里面）；要清理请在根里的卷宗或工作目录中动手";
+/**
+ * 一个路径是不是存储根本身或它的某一层上级（相对路径按 workdir 解析）。是则返回原因
+ * @param {string} full @param {string} root @param {string} [workdir]
+ */
+function screenStoreRoot(full, root, workdir = "") {
+  if (!root) return null;
+  const P = pathFor(root),
+    base = normalizeLower(P.resolve(withoutExtendedPrefix(root)), P),
+    value = withoutDataStream(String(full || ""), P === path.win32).trim(),
+    cwd = String(workdir || "").trim();
+  if (!value || dynamicPath(value)) return null;
+  // 盘符样的 `C:foo`、`http:` 之类不是要解析的路径（与 outsideWorkWriteWhy 同一口径）
+  if (P === path.win32 && /^(?:[a-z]:(?![\\/])|[^\\/:]+(?<!^[a-z]):)/i.test(value)) return null;
+  if (!P.isAbsolute(value) && !cwd) return null;
+  const target = normalizeLower(P.resolve(withoutExtendedPrefix(cwd || "."), withoutExtendedPrefix(value)), P);
+  // insideUnder 在两者相等时也成立：目标是根本身，或根本身在目标里面（删的是一片把根包住的上级）
+  return insideUnder(P, target, base) ? `拒绝：${STORE_TREE_WHY}` : null;
 }
 /**
  * 通配写法能不能盖住这个名字（大小写不敏感）：配置*、*.json、配置?json 都能盖住配置.json。
@@ -3953,12 +4645,12 @@ function globCovers(pattern, name) {
  * @param {string} raw @param {string} rootPath @param {string} workdir
  */
 function storeSecretHit(raw, rootPath, workdir) {
-  const clean = withoutDataStream(String(raw || ""));
-  if (!clean) return false;
   // 按存储根的形状选 path 实现：这一道在 macOS 上也要认得出 Windows 写法，反过来也一样
   const P = pathFor(rootPath),
     win = P === path.win32,
-    shape = value => String(value).replace(/[\\/]/g, win ? "\\" : "/"),
+    clean = withoutDataStream(String(raw || ""), win);
+  if (!clean) return false;
+  const shape = value => String(value).replace(/[\\/]/g, win ? "\\" : "/"),
     resolved = normalizeLower(P.resolve(shape(workdir || ""), shape(clean)), P),
     dir = P.dirname(resolved),
     base = P.basename(resolved);
@@ -3985,8 +4677,18 @@ function screenStoreCommand(command, root, workdir) {
       /(^|[\\/])\.yan(?:[\\/]|["'\s]|$)/.test(text) ||
       insideUnder(P, rootPath, normalizeLower(P.resolve(workdir || ""), P));
   if (named && near) return `拒绝：${STORE_WHY}`;
-  const tokens = raw.match(/[^\s"'`;|&<>()]+/g) || [];
-  return tokens.some(token => storeSecretHit(token, rootPath, workdir)) ? `拒绝：${STORE_WHY}` : null;
+  // 额外抽出引号包裹的片段，兼容存储根路径自身带空格时的通配访问（如 "C:\Users\John Doe\.yan\*.json"）
+  const tokens = [...(raw.match(/"([^"]+)"|'([^']+)'|[^\s"'`;|&<>()]+/g) || [])].map(tok => tok.replace(/^["']|["']$/g, ""));
+  if (tokens.some(token => storeSecretHit(token, rootPath, workdir))) return `拒绝：${STORE_WHY}`;
+  // 删掉或搬走存储根本就不同了：`Remove-Item -Recurse ..`（在卷宗、工作里）、`ri -r .yan`（在上一层）、
+  // `mv .. 别处`——都不写「配置」这类名字，上面两道一个也认不出。这一道不再看名字，只看删/搬的目标落在哪
+  if (!DELETE_WORD.test(raw) && !MOVE_WORD.test(raw)) return null;
+  const scanned = shellText(raw, P === path.win32 ? "powershell" : "posix");
+  for (const call of commandInvocations(scanned, { keepHomeWords: true })) {
+    if (!DELETE_PROGRAM.test(call.name) && !MOVE_PROGRAM.test(call.name)) continue;
+    if (destructiveOperands(call).some(value => screenStoreRoot(value, root, workdir))) return `拒绝：${STORE_TREE_WHY}`;
+  }
+  return null;
 }
 
 module.exports = {
@@ -3999,5 +4701,7 @@ module.exports = {
   sandboxEnv,
   screenPath,
   screenStorePath,
-  screenStoreCommand
+  screenStoreRoot,
+  screenStoreCommand,
+  withoutExtendedPrefix
 };

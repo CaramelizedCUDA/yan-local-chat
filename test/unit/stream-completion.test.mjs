@@ -9,7 +9,7 @@ const event = (delta = {}, finish_reason = null, extra = {}) =>
 const sse = wire => new Response(wire, { headers: { "content-type": "text/event-stream" } });
 const json = data => sse(wholeReplyEvents(data));
 
-function setup(replies = []) {
+function setup(replies = [], { compactOnOverflow = false } = {}) {
   const f = load([
     "readSse",
     "streamReply",
@@ -22,7 +22,13 @@ function setup(replies = []) {
       saveStoreSoon = saveStore = renderSendButtons = renderHistory =
         setJobLabel = refreshSteps = markDirty = renderQuota = () => {};
       noteUsage = recordUsage;
-      keepInWindow = mcpForTurn = maybeAutoCompact = maybeAutoTitle = async () => {};
+      mcpForTurn = maybeAutoCompact = maybeAutoTitle = async () => {};
+      keepInWindow = async (_p, history, _signal, overrides, options) => {
+        if (!${compactOnOverflow} || !options.overflow) return false;
+        history[0] = { role: "user", content: "摘要" };
+        invalidateRequestSize(overrides, 0);
+        return true;
+      };
       reserveTokens = () => () => {};
       replyDeliverables = async () => [];
       restFor = async () => {};
@@ -303,4 +309,141 @@ test("上游事件转换：多行 JSON 可读，转换器内部异常不能静�
     })
   );
   await assert.rejects(new Response(failed).text(), /converter failure/);
+});
+
+test("上下文窗口不足时保留半句，不拿原上下文自动续写", async () => {
+  const f = setup([sse(event({ content: "半句" }, "context_length"))]);
+  const assistant = await turn(f);
+  assert.equal(assistant.status, "interrupted");
+  assert.equal(assistant.content, "半句");
+  assert.match(assistant.error, /上下文窗口上限/);
+  assert.equal(f.requests.length, 1);
+});
+
+const requireModel = createRequire(import.meta.url);
+const { anthropicToOpenAiStream } = requireModel("../../server/model/anthropic.js");
+const { responsesToOpenAiStream } = requireModel("../../server/model/chatgpt.js");
+const upstreamEvent = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+const errorEvent = error => `data: ${JSON.stringify({ error })}\n\n`;
+for (const error of [
+  { code: "invalid_api_key", type: "invalid_request_error", message: "bad auth" },
+  { type: "permission_error", message: "permission" },
+  { code: "insufficient_quota", type: "rate_limit_error", message: "quota" },
+  { type: "invalid_request_error", message: "maximum context length is 100000 tokens" },
+  { type: "unrecognized_error", message: "unknown" }
+]) {
+  test(`typed SSE error ${error.code || error.type} does not retry and keeps partial usage`, async () => {
+    const f = setup([sse(event({ content: "partial" }) + usageFrame(800, 100, 700) + errorEvent(error)), exactReply()]);
+    const assistant = await turn(f);
+    assert.equal(assistant.status, "interrupted");
+    assert.equal(assistant.content, "partial");
+    assert.equal(f.requests.length, 1);
+    assertCharges(f, assistant, [900], false);
+    assert.equal(assistant.usage.cached_tokens, 700);
+  });
+}
+for (const type of ["rate_limit_error", "overloaded_error", "api_error", "server_error", "timeout_error"]) {
+  test(`typed SSE error ${type} is eligible for resume`, async () => {
+    const f = setup([
+      sse(event({ content: "partial" }) + usageFrame(800, 100, 700) + errorEvent({ type, message: "temporary" })),
+      exactReply()
+    ]);
+    const assistant = await turn(f);
+    assert.equal(assistant.status, "complete");
+    assert.equal(f.requests.length, 2);
+    assertCharges(f, assistant, [900, 930], false);
+  });
+}
+for (const [api, stream, raw] of [
+  [
+    "anthropic",
+    anthropicToOpenAiStream,
+    upstreamEvent("content_block_delta", { delta: { type: "text_delta", text: "partial" } }) +
+      upstreamEvent("error", { error: { type: "authentication_error", message: "bad auth" } })
+  ],
+  [
+    "responses",
+    responsesToOpenAiStream,
+    upstreamEvent("response.output_text.delta", { delta: "partial" }) +
+      upstreamEvent("response.failed", { response: { error: { code: "insufficient_quota", message: "quota" } } })
+  ]
+]) {
+  test(`${api} translator retains typed terminal SSE error for runRounds`, async () => {
+    const f = setup([new Response(new Blob([raw]).stream().pipeThrough(stream("test"))), exactReply()]);
+    const assistant = await turn(f);
+    assert.equal(assistant.status, "interrupted");
+    assert.equal(assistant.content, "partial");
+    assert.equal(f.requests.length, 1);
+  });
+}
+
+for (const error of [
+  { code: "slow_down", type: "invalid_request_error", message: "slow" },
+  { code: "server_is_overloaded", type: "invalid_request_error", message: "busy" },
+  { type: "service_unavailable_error", message: "temporarily unavailable" },
+  { code: "new_specific_detail", type: "server_error", message: "temporarily unavailable" }
+]) {
+  test(`same error code in SSE is eligible for resume: ${error.code || error.type}`, async () => {
+    const f = setup([sse(event({ content: "partial" }) + usageFrame(800, 100, 700) + errorEvent(error)), exactReply()]);
+    const assistant = await turn(f);
+    assert.equal(assistant.status, "complete");
+    assert.equal(f.requests.length, 2);
+    assertCharges(f, assistant, [900, 930], false);
+  });
+}
+
+test("流中上下文不足、撮要后重发：两次已开的请求都按实数计量", async () => {
+  const f = setup(
+    [
+      sse(event({}, "context_length") + usageFrame(100, 11, 60) + done),
+      sse(event({ content: "已续上。" }, "stop") + usageFrame(20, 2, 10) + done)
+    ],
+    { compactOnOverflow: true }
+  );
+  const assistant = await turn(f);
+  assert.equal(assistant.status, "complete");
+  assert.equal(f.requests.length, 2);
+  assertCharges(f, assistant, [111, 22], false);
+  assert.deepEqual(assistant.usage, { prompt_tokens: 120, completion_tokens: 13, total_tokens: 133, cached_tokens: 70 });
+});
+
+test("流中上下文不足且撮要不成：只结算已打开的请求一次", async () => {
+  const f = setup([sse(event({}, "context_length") + usageFrame(100, 11, 60) + done)]);
+  const assistant = await turn(f);
+  assert.equal(assistant.status, "error");
+  assert.equal(f.requests.length, 1);
+  assertCharges(f, assistant, [111], false);
+});
+
+test("流中不足但未报量：以压缩前请求估算，不把失败流的思绪重复算进重发", async () => {
+  const f = setup(
+    [
+      sse(event({ reasoning_content: "错误前的思绪" }, "context_length") + done),
+      sse(event({ content: "已续上。", reasoning_content: "新的思绪" }, "stop") + done)
+    ],
+    { compactOnOverflow: true }
+  );
+  const assistant = await turn(f);
+  assert.equal(assistant.status, "complete");
+  assert.equal(f.requests.length, 2);
+  const first = f.requestSizes[0] + f.estimateTokens([{ content: "", reasoning_content: "错误前的思绪", tool_calls: [] }]);
+  const second = f.requestSizes[1] + f.estimateTokens([{ content: "已续上。", reasoning_content: "新的思绪", tool_calls: [] }]);
+  assertCharges(f, assistant, [first, second], true);
+});
+
+test("流中不足已记账，重发开流前用户按停：不虚估也不重复第一笔", async () => {
+  const f = setup(
+    [
+      sse(event({}, "context_length") + usageFrame(100, 11, 60) + done),
+      (signal, stop) => {
+        stop();
+        signal.throwIfAborted();
+      }
+    ],
+    { compactOnOverflow: true }
+  );
+  const assistant = await turn(f);
+  assert.equal(assistant.status, "stopped");
+  assert.equal(f.requests.length, 2);
+  assertCharges(f, assistant, [111], false);
 });

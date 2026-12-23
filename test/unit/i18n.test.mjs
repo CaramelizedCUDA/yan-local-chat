@@ -108,6 +108,23 @@ test("英文表：界面上用到的话都有译文（印章即单个汉字，�
   assert.deepEqual([...new Set(missing)], []);
 });
 
+test("英文表：对话引擎拼进历史的方括号注记是给模型看的话，不进表", () => {
+  // 压缩包、过大文件的注记随历史发给模型，不是界面文字；英文表里出现即说明被误包了译文
+  const root = fileURLToPath(new URL("../../src/14-chat-engine/", import.meta.url)),
+    notes = new Set();
+  for (const rel of readdirSync(root, { recursive: true })) {
+    const file = String(rel).replace(/\\/g, "/");
+    if (!file.endsWith(".js")) continue;
+    for (const key of sourceKeys(readFileSync(root + file, "utf8"))) if (key.startsWith("\n\n[")) notes.add(key);
+  }
+  assert.ok(notes.size > 0, "没扫到 14-chat-engine 的方括号注记");
+  assert.deepEqual(
+    [...notes].filter(key => EN[key]),
+    [],
+    "给模型看的话不该收进英文表"
+  );
+});
+
 test("英文界面：整句、带变量的句子、单复数、桥接的报错", () => {
   globalThis.YAN_EN = EN;
   try {
@@ -209,6 +226,138 @@ test("英文表：工具静态 display 字符串均有英文译文", () => {
       }
     }
     assert.deepEqual([...new Set(missing)], []);
+  } finally {
+    delete globalThis.YAN_EN;
+  }
+});
+
+test("英文界面：工作区打开、保存与预览的桥接原因", () => {
+  globalThis.YAN_EN = EN;
+  try {
+    const { errorDetail } = load(["errorDetail"]);
+    for (const [message, expected] of [
+      ["文件不存在：文档/原件.md", "File doesn't exist: 文档/原件.md"],
+      ["文件不存在：a.md；同名的在：别处/a.md", "File doesn't exist: a.md. Same name at: 别处/a.md"],
+      ["文件不存在：a.md；./ 下有：b.md、c.md", "File doesn't exist: a.md. In ./: b.md、c.md"],
+      ["文件不存在：a.md；./ 下有：b.md、c.md 等 12 项", "File doesn't exist: a.md. In ./: b.md、c.md (12 items total)"],
+      ["路径经过链接越出了工作目录：文档", "Path follows a link outside the workspace: 文档"],
+      ["没有这一件：E:/卷宗/a.md", "No such file: E:/卷宗/a.md"],
+      ["原件在保存途中被别处改动", "The original file was changed elsewhere during saving"],
+      ["不可预览此目录中的网页", "Web pages in this folder can't be previewed"],
+      ["须是本机目录内的一件网页", "Select a web page in a local folder"],
+      ["网页草稿内容过大或无效", "The web page draft is too large or invalid"],
+      ["网页不在可预览范围内", "The web page is outside the preview scope"],
+      ["文件超过 8 MB，不予读取", "Files larger than 8 MB can't be opened"],
+      ["二进制文件，不予读取", "Binary files can't be opened"]
+    ]) {
+      assert.equal(errorDetail(new Error(message), Infinity), expected);
+    }
+  } finally {
+    delete globalThis.YAN_EN;
+  }
+});
+
+test("英文界面：工作区新建重名、终端 cd 与工作目录校验的桥接原因", () => {
+  globalThis.YAN_EN = EN;
+  try {
+    const { errorDetail } = load(["errorDetail"]);
+    for (const [message, expected] of [
+      ["notes.md 已存在", "notes.md already exists"],
+      ["目标不是目录", "The target is not a folder"],
+      ["不可将整个磁盘作为工作目录", "A whole drive can't be the working folder"],
+      ["工作目录必须是完整的绝对路径：/tmp/work", "The working folder must be a full absolute path: /tmp/work"],
+      [
+        "工作目录必须是完整的绝对路径（须带盘符，如 D:\\项目）：C:\\work",
+        "The working folder must be a full absolute path (with a drive letter, e.g. D:\\Project): C:\\work"
+      ],
+      [
+        "工作目录已不存在，请重新发送以重建，或另起对话",
+        "The working folder no longer exists. Send the message again to recreate it, or start a new chat."
+      ]
+    ]) {
+      const out = errorDetail(new Error(message), Infinity);
+      assert.equal(out, expected);
+      assert.doesNotMatch(out, /[一-鿿]/);
+    }
+    // 文件名里的中文是数据，不当作句式再翻一遍
+    assert.equal(errorDetail(new Error("目标不是目录 已存在"), Infinity), "目标不是目录 already exists");
+  } finally {
+    delete globalThis.YAN_EN;
+  }
+});
+
+test("英文界面：更新面板的下载与安装失败也经 tr", async () => {
+  globalThis.YAN_EN = EN;
+  try {
+    const makeEl = (extra = {}) => ({
+      textContent: "",
+      innerHTML: "",
+      title: "",
+      disabled: false,
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener(type, fn) {
+        this[type] = fn;
+      },
+      querySelector: () => null,
+      append() {},
+      ...extra
+    });
+    const label = makeEl(),
+      status = makeEl(),
+      version = makeEl(),
+      nav = makeEl();
+    const button = makeEl({ querySelector: selector => (selector === "span" ? label : null) });
+    const dom = {
+      createElement: () => makeEl(),
+      querySelector: selector =>
+        ({
+          ".settings-nav": nav,
+          "#releaseFooter": null,
+          "#releaseCheck": button,
+          "#releaseStatus": status,
+          "#releaseVersion": version
+        })[selector] || null
+    };
+    const f = load([
+      "renderReleaseFooter",
+      `setup: (dom, request) => {
+        document = dom;
+        bridge = request;
+        bootstrap.store = "S1";
+        bootstrap.version = "1.4.23";
+      }`
+    ]);
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const run = async failAt => {
+      const calls = [];
+      f.setup(dom, async route => {
+        calls.push(route);
+        if (route === "/api/update/check") return { status: "available", version: "2.0.0", url: "https://example.com/a.zip" };
+        if (route === "/api/update/download") {
+          if (failAt === "download") throw Error("正在安装更新，请稍候");
+          return { version: "2.0.0" };
+        }
+        if (route === "/api/update/install") throw Error("正在安装更新，请稍候");
+        throw Error("unexpected " + route);
+      });
+      status.textContent = "";
+      f.renderReleaseFooter();
+      button.click();
+      await tick();
+      button.click();
+      await tick();
+      if (failAt === "install") {
+        button.click();
+        await tick();
+      }
+      return { status: status.textContent, calls };
+    };
+    for (const failAt of ["download", "install"]) {
+      const { status: shown } = await run(failAt);
+      assert.equal(shown, "An update is already being installed. Please wait.");
+      assert.doesNotMatch(shown, /[一-鿿]/);
+    }
   } finally {
     delete globalThis.YAN_EN;
   }

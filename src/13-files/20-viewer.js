@@ -262,7 +262,7 @@ async function openFileViewer(source, name = "", trigger = null, host = "page", 
     if (host === "stage" && source.file && draftText == null && (raw || kind !== "html"))
       viewerDiskVersion = { revision, stamp: "", liveHtml: false };
     delete stage._workDiffHtml;
-    stage.innerHTML = `<div class="file-viewer-empty">${t`未能预览：${escapeHtml(String(error.message || error).slice(0, 120))}`}<br><button type="button" class="outline-btn" data-viewer-download>${t(`下载查看`)}</button></div>`;
+    stage.innerHTML = `<div class="file-viewer-empty">${t`未能预览：${escapeHtml(errorDetail(error, 120))}`}<br><button type="button" class="outline-btn" data-viewer-download>${t(`下载查看`)}</button></div>`;
   } finally {
     if (viewerPendingLoad?.revision === revision) viewerPendingLoad = null;
     settle?.();
@@ -280,7 +280,7 @@ async function openViewerWithSystem() {
     else return;
     toast(t("已在本机程序中打开"));
   } catch (error) {
-    toast(t`打开失败：${String(error.message || error).slice(0, 80)}`);
+    toast(t`打开失败：${errorDetail(error, 80)}`);
   }
 }
 // 预览器头上的「下载」：看的是卷宗就走桥接，是附件就从浏览器里取
@@ -1060,6 +1060,34 @@ function serializeDelimitedRow(row, split) {
   if (row.length === 1 && String(row[0] ?? "") === "") return '""';
   return row.map(cell => serializeDelimitedCell(cell, split)).join(split);
 }
+// 把改过的记录拼回原文：记录之间与末尾的原文（物理空行、记录内的换行、原来的换行风格）照原样留着，只换有改动的那几条。
+// entries 按输出顺序给 { index, text }：index 是这条在原记录里的序号，新添的行用 -1。
+// 接缝只认「原记录序号相邻」的那一对：两条之间隔着被删掉的记录时，隔着的原文里就夹着那些记录，不能整段抄回来。
+function rebuildDelimited(text, spans, entries, trailingNewline = false) {
+  let out = "",
+    lastEmitted = -2, // 上一条写出去的原记录序号；-1 是上一条为新添的行，-2 是还没写过
+    lastOriginal = -1, // 最后一条写出去的原记录，末尾换行从它之后取
+    kept = false;
+  for (const entry of entries) {
+    if (entry.index >= 0 && spans[entry.index]) {
+      let glue;
+      if (lastEmitted === -2) glue = entry.index === 0 ? text.slice(0, spans[0][0]) : "";
+      else if (lastEmitted === entry.index - 1) glue = text.slice(spans[lastEmitted][1], spans[entry.index][0]);
+      else glue = "\n";
+      out += glue + entry.text;
+      lastEmitted = entry.index;
+      lastOriginal = entry.index;
+      kept = true;
+    } else {
+      out += (out ? "\n" : "") + entry.text;
+      lastEmitted = -1;
+    }
+  }
+  // 末尾只接最后一个原记录之后的换行：再往后是被删掉的那些记录，不能整段带回来
+  if (kept) out += (text.slice(spans[lastOriginal][1]).match(/^[\r\n]*/) || [""])[0];
+  else if (trailingNewline) out += "\n";
+  return out;
+}
 /** @param {boolean} [stop] 点的是 ×：摊着的若是正放的那一曲，一并停下；别的关法只收起，正放着的挂上顶栏接着放 */
 function closeFileViewer(stop = false) {
   viewerRevision++;
@@ -1230,8 +1258,9 @@ function bindViewerEvents() {
     "error",
     e => {
       if (!e.target.matches?.("audio, video")) return;
-      e.target.closest(".file-viewer-media").outerHTML =
-        `<div class="file-viewer-empty">${t(`此视频浏览器放不了，可交本机程序打开`)}<br>${VIEWER_OPEN_BUTTON}<button type="button" class="outline-btn" data-viewer-download>${t(`下载`)}</button></div>`;
+      const media = e.target.closest(".file-viewer-media");
+      if (!media) return;
+      media.outerHTML = `<div class="file-viewer-empty">${t(`此视频浏览器放不了，可交本机程序打开`)}<br>${VIEWER_OPEN_BUTTON}<button type="button" class="outline-btn" data-viewer-download>${t(`下载`)}</button></div>`;
     },
     true
   );

@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const net = require("node:net");
+const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 
 const isWindows = process.platform === "win32";
@@ -37,10 +38,11 @@ function zipEntries(buffer) {
   let at = buffer.readUInt32LE(end + 16);
   const entries = [];
   for (let i = 0; i < count; i++) {
-    if (buffer.readUInt32LE(at) !== 0x02014b50) throw Error("ZIP 的目录损坏");
+    if (at + 46 > buffer.length || buffer.readUInt32LE(at) !== 0x02014b50) throw Error("ZIP 的目录损坏");
     const nameLength = buffer.readUInt16LE(at + 28),
       extraLength = buffer.readUInt16LE(at + 30),
       commentLength = buffer.readUInt16LE(at + 32);
+    if (at + 46 + nameLength + extraLength + commentLength > buffer.length) throw Error("ZIP 的目录损坏");
     entries.push({
       name: buffer.toString("utf8", at + 46, at + 46 + nameLength),
       method: buffer.readUInt16LE(at + 10),
@@ -55,10 +57,14 @@ function zipEntries(buffer) {
 }
 function zipData(buffer, entry, max = 0) {
   const at = entry.offset;
-  if (buffer.readUInt32LE(at) !== 0x04034b50) throw Error("ZIP 的条目损坏");
-  const start = at + 30 + buffer.readUInt16LE(at + 26) + buffer.readUInt16LE(at + 28),
-    body = buffer.subarray(start, start + entry.packed);
-  if (entry.method === 0) return Buffer.from(body);
+  if (at + 30 > buffer.length || buffer.readUInt32LE(at) !== 0x04034b50) throw Error("ZIP 的条目损坏");
+  const start = at + 30 + buffer.readUInt16LE(at + 26) + buffer.readUInt16LE(at + 28);
+  if (start + entry.packed > buffer.length) throw Error("ZIP 的条目损坏");
+  const body = buffer.subarray(start, start + entry.packed);
+  if (entry.method === 0) {
+    if (max > 0 && entry.packed > max) throw Error("更新包解开后超过大小上限");
+    return Buffer.from(body);
+  }
   // 中央目录里的 size 可以撒谎（声明 1 字节、解出 8 MB）：解压时就按预算封顶，别等解出来再量
   if (entry.method === 8) return max > 0 ? zlib.inflateRawSync(body, { maxOutputLength: max }) : zlib.inflateRawSync(body);
   throw Error(`不支持的压缩方式 ${entry.method}`);
@@ -94,6 +100,8 @@ function extractZip(zipFile, target, limit = MAX_EXTRACTED) {
     const to = path.resolve(root, name);
     if (to !== root && !to.startsWith(root + path.sep)) throw Error("ZIP 里有一条指向目录外的路径");
     if (name.endsWith("/")) {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      if (!insideReal(path.dirname(to), realRoot)) throw Error("ZIP 里有一条会写到目录外的路径");
       fs.mkdirSync(to, { recursive: true });
       continue;
     }
@@ -110,10 +118,13 @@ function extractZip(zipFile, target, limit = MAX_EXTRACTED) {
       throw error;
     }
     if ((entry.mode & 0xf000) === 0xa000) {
-      const link = path.resolve(path.dirname(to), data.toString("utf8"));
-      if (link !== root && !link.startsWith(root + path.sep)) throw Error("ZIP 里有一条指到目录外的链接");
-      if (isWindows) fs.writeFileSync(to, data);
-      else {
+      // 按父目录的真实路径解析软链目标，防止先建内指软链再借它建外指软链（两跳逃逸）
+      const link = path.resolve(fs.realpathSync(path.dirname(to)), data.toString("utf8"));
+      if (link !== realRoot && !link.startsWith(realRoot + path.sep)) throw Error("ZIP 里有一条指到目录外的链接");
+      if (isWindows) {
+        if (isLinked(to)) fs.rmSync(to, { force: true });
+        fs.writeFileSync(to, data);
+      } else {
         fs.rmSync(to, { force: true });
         fs.symlinkSync(data.toString("utf8"), to);
       }
@@ -226,7 +237,7 @@ async function relaunchOld(params, log) {
     return false;
   }
   const seen = new Set(),
-    up = await waitStarted(params.port, version, 40000, seen);
+    up = await waitStarted(params.port, version, 40000, seen, Date.now());
   if (up) {
     log("旧版本已接管原端口");
     return true;
@@ -273,13 +284,34 @@ async function probeBridge(port, timeout = 1500) {
     return null;
   }
 }
-// 等版本对上的桥接站起来；见到的桥接 pid 都记进 seen。不能只看启动器的 pid：macOS 的 /usr/bin/open 立刻退出，
-// 桥接是 Terminal 经 start.command 另起的，回滚时要收的是这一个
-async function waitStarted(port, version, timeout, seen = new Set()) {
+// 这一轮启动的凭据：执行器在安装目录里留一个一次性口令，桥接开机读走即删、在 /api/bootstrap 里报回来。
+// 比启动时刻可靠——另一份言纵使同版、同一秒起，也拿不到这个口令。写不进去（目录只读等）才退回按启动时刻认
+function ours(info, token, since) {
+  if (!info || typeof info !== "object") return false;
+  if (token) return info.launchToken === token;
+  if (!since) return true;
+  const at = Number(info.startedAt);
+  // 旧版可能不报 startedAt：那时只能按版本认
+  return Number.isFinite(at) ? at >= since - 2000 : true;
+}
+// 把口令留在安装目录里（新桥接开机读走即删）。写不成返回空串，这一轮退回按启动时刻认
+function writeLaunchToken(programDir) {
+  const token = crypto.randomBytes(16).toString("hex");
+  try {
+    fs.writeFileSync(path.join(programDir, ".yan-launch.json"), JSON.stringify({ token, at: Date.now() }), { mode: 0o600 });
+    return token;
+  } catch {
+    return "";
+  }
+}
+// 等版本对上的桥接站起来；见到的桥接 pid 都记进 seen，但只记本轮启动的那一个（迟到的另一份不进要收的名单）。
+// 口令对得上、版本对不上的也算本轮启动的（那是我们自己拉起来的，回滚时要收掉），只是不算「起来了」。
+// 不能只看启动器的 pid：macOS 的 /usr/bin/open 立刻退出，桥接是 Terminal 经 start.command 另起的，回滚时要收的是这一个
+async function waitStarted(port, version, timeout, seen = new Set(), since = 0, token = "") {
   const end = Date.now() + timeout;
   for (;;) {
     const info = await probeBridge(port);
-    if (info) {
+    if (ours(info, token, since)) {
       const pid = Number(info.pid);
       if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) seen.add(pid);
       if (!version || info.version === version) return info;
@@ -324,18 +356,37 @@ function checkPackage(dir, version) {
   return true;
 }
 
+// 只有换上新版且探活成功，才把这个目录标记为可以回收。凭据放在旁边，
+// 即使递归删除已经删掉一部分（包括 package.json）也能在下次安全辨认。
+function retireBackup(backup, programDir, log) {
+  let version;
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(backup, "package.json"), "utf8")).version;
+  } catch {}
+  try {
+    fs.rmSync(backup, { recursive: true, force: true });
+  } catch (error) {
+    try {
+      if (typeof version !== "string") throw Error("读不到旧版本");
+      fs.writeFileSync(`${backup}.yan-retired`, JSON.stringify({ programDir: path.resolve(programDir), version }), { flag: "wx" });
+      log(`旧目录暂时删不掉（${error.message}），下次启动时再清理`);
+    } catch (markerError) {
+      log(`旧目录未清理（${error.message}），也未登记自动清理（${markerError.message}）`);
+    }
+  }
+}
+
 async function main() {
   const params = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   const log = createLog(params.log);
   log(`开始更新到 ${params.version}（${params.zip}）`);
-  const staging = `${params.programDir}.new-${Date.now()}`;
+  const staging = fs.mkdtempSync(path.join(path.dirname(params.programDir), ".yan-new-"));
   let backup = "",
     // 旧目录此刻是什么样子：未动过 / 已经换上新版。恢复成功与否另由 restore() 说，不拿 backup 空不空猜
     phase = "untouched",
     bridgeGone = false,
     waited = false;
   try {
-    fs.rmSync(staging, { recursive: true, force: true });
     let count;
     if (isWindows) count = extractZip(params.zip, staging);
     else {
@@ -359,9 +410,13 @@ async function main() {
       log("测试模式：不启动新版本");
       return;
     }
+    // 一次性口令先留在安装目录里，再拉起来：口令对不上的言，纵使版本与启动时刻都对，也不是这一轮启动的那一只
+    const token = writeLaunchToken(params.programDir);
+    if (!token) log("没能把启动凭据留在安装目录里，这一轮只能按版本与启动时刻认");
     const launched = launch(params.programDir),
-      seen = new Set();
-    if (!(await waitStarted(params.port, params.version, 40000, seen))) {
+      seen = new Set(),
+      launchedAt = Date.now();
+    if (!(await waitStarted(params.port, params.version, 40000, seen, launchedAt, token))) {
       // 先收回这一轮起的进程、等端口真空出来，再回滚：目录还被占着时删除与换回都会失败，
       // 旧版也会因原端口还被新版占着而起不来
       await stopLaunched(launched, log, [...seen]);
@@ -369,13 +424,11 @@ async function main() {
       throw Error("新版本没有起来");
     }
     log("新版本已起来");
-    if (backup) {
-      try {
-        fs.rmSync(backup, { recursive: true, force: true });
-      } catch (error) {
-        log(`旧目录暂时删不掉（${error.message}），留着等下次清理`);
-      }
-    }
+    // 桥接开机已经读走并删掉了；它没能删就补一刀，别把口令留在安装目录里
+    try {
+      fs.rmSync(path.join(params.programDir, ".yan-launch.json"), { force: true });
+    } catch {}
+    if (backup) retireBackup(backup, params.programDir, log);
   } catch (error) {
     log(`更新失败：${error.message}`);
     const movedBackup = /** @type {any} */ (error).backup || backup;
@@ -401,6 +454,7 @@ async function main() {
 }
 
 module.exports = {
+  retireBackup,
   extractZip,
   zipEntries,
   checkPackage,

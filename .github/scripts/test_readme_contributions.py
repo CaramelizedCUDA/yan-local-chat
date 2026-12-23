@@ -1,8 +1,14 @@
+import email.message
+import http.client
+import io
+import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import readme_contributions as feed
+import readme_github_api as github_api
 
 
 def pr(number=1):
@@ -34,7 +40,7 @@ class ContributionTests(unittest.TestCase):
         self.assertTrue(feed.credited(commit(message="Fix", login="Agent-Yan")))
         self.assertTrue(feed.credited(commit(login="unrelated-user")))
         self.assertTrue(feed.external("Master-Norna/another-project"))
-        self.assertFalse(feed.external("master-norna/YAN"))
+        self.assertFalse(feed.external("yan-systems/YAN"))
         self.assertFalse(feed.external("MASTER-NORNA/TIANLAI"))
         self.assertIsNone(feed.pr_row(pr(), "Master-Norna/tianlai"))
 
@@ -43,7 +49,7 @@ class ContributionTests(unittest.TestCase):
         standalone = commit(sha="b"*40, message="Direct commit", login="Agent-Yan")
         unrelated = commit(sha="c"*40, message="Mention Agent-Yan")
         fork = commit(sha="d"*40, fork=True)
-        own = commit(sha="e"*40, repo="Master-Norna/yan")
+        own = commit(sha="e"*40, repo="yan-systems/yan")
         maintainer_only = commit(sha="f"*40, message="Fix", login="Master-Norna")
         queries = []
 
@@ -206,6 +212,192 @@ class ContributionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 list(feed.search("commits", "author:Agent-Yan", "committer-date"))
         self.assertEqual(len(calls), feed.INCOMPLETE_ATTEMPTS)
+
+
+def http_error(code=403, body='{"message": "Forbidden"}', headers=None):
+    message = email.message.Message()
+    for name, value in (headers or {}).items():
+        message[name] = str(value)
+    return urllib.error.HTTPError("https://api.github.com/search/commits", code,
+                                  "Forbidden", message, io.BytesIO(body.encode("utf-8")))
+
+
+class ApiRetryTests(unittest.TestCase):
+    def call_api(self, *responses):
+        calls = []
+
+        def urlopen(request, timeout):
+            calls.append(request.full_url)
+            item = responses[len(calls) - 1]
+            if isinstance(item, Exception):
+                raise item
+            return io.BytesIO(item.encode("utf-8"))
+
+        with patch.dict(feed.os.environ, {"GITHUB_TOKEN": "token"}), \
+                patch.object(github_api.urllib.request, "urlopen", side_effect=urlopen), \
+                patch.object(feed.time, "sleep") as sleep, \
+                patch.object(github_api.sys, "stderr", new=io.StringIO()) as log:
+            try:
+                outcome = feed.api("search/commits", q="author:Agent-Yan")
+            except (urllib.error.URLError, http.client.HTTPException) as error:
+                outcome = error
+        return outcome, calls, sleep, log.getvalue()
+
+    def test_retries_a_rate_limited_search(self):
+        outcome, calls, sleep, log = self.call_api(
+            http_error(403, '{"message": "You have exceeded a secondary rate limit"}',
+                       {"retry-after": "3", "x-ratelimit-remaining": "42"}),
+            '{"total_count": 1, "items": [{"id": 7}]}')
+        self.assertEqual(outcome, {"total_count": 1, "items": [{"id": 7}]})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(3)
+        self.assertIn("secondary rate limit", log)
+        self.assertIn("retry-after='3'", log)
+
+    def test_malformed_error_message_cannot_mask_rate_status(self):
+        for body in ('{"message": 42}', '{"message": ["oops"]}', '[]', 'not json'):
+            outcome, calls, sleep, _ = self.call_api(http_error(429, body, {"retry-after": "3"}), '{"items": []}')
+            self.assertEqual(outcome, {"items": []})
+            self.assertEqual(len(calls), 2)
+            sleep.assert_called_once_with(3)
+
+    def test_both_rate_headers_must_be_satisfied(self):
+        for after, reset, expected in ((3, 30, 31), (50, 30, 50)):
+            with patch.object(github_api.time, "time", return_value=1000):
+                outcome, calls, sleep, _ = self.call_api(
+                    http_error(403, headers={"retry-after": str(after), "x-ratelimit-remaining": "0",
+                                             "x-ratelimit-reset": str(1000 + reset)}),
+                    '{"items": []}')
+            self.assertEqual(outcome, {"items": []})
+            self.assertEqual(len(calls), 2)
+            sleep.assert_called_once_with(expected)
+
+    def test_truncated_error_body_keeps_retry_status_and_headers(self):
+        error = http_error(429, headers={"retry-after": "3"})
+        with patch.object(error, "read", side_effect=http.client.IncompleteRead(b"partial")):
+            outcome, calls, sleep, log = self.call_api(error, '{"items": []}')
+        self.assertEqual(outcome, {"items": []})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(3)
+        self.assertIn("HTTP 429", log)
+
+    def test_unreadable_client_error_body_stays_terminal(self):
+        error = http_error(404)
+        with patch.object(error, "read", side_effect=TimeoutError("body read")):
+            outcome, calls, sleep, log = self.call_api(error)
+        self.assertIs(outcome, error)
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+        self.assertIn("HTTP 404", log)
+
+    def test_waits_for_a_short_primary_limit_reset(self):
+        reset = int(time.time()) + 5
+        outcome, calls, sleep, _ = self.call_api(
+            http_error(403, '{"message": "API rate limit exceeded"}',
+                       {"x-ratelimit-remaining": "0", "x-ratelimit-reset": reset}),
+            '{"total_count": 1, "items": []}')
+        self.assertEqual(outcome, {"total_count": 1, "items": []})
+        wait = sleep.call_args.args[0]
+        self.assertGreaterEqual(wait, 5)
+        self.assertLessEqual(wait, 7)
+
+    def test_fails_instead_of_waiting_out_a_long_limit(self):
+        reset = int(time.time()) + 3600
+        outcome, calls, sleep, log = self.call_api(
+            http_error(403, '{"message": "API rate limit exceeded"}',
+                       {"x-ratelimit-remaining": "0", "x-ratelimit-reset": reset}))
+        self.assertIsInstance(outcome, urllib.error.HTTPError)
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+        self.assertIn("API rate limit exceeded", log)
+
+    def test_waits_out_a_bare_secondary_limit(self):
+        # Abuse detection sends neither retry-after nor an exhausted budget;
+        # a one-second backoff just spends the attempts inside the same window.
+        outcome, calls, sleep, log = self.call_api(
+            http_error(403, '{"message": "You have exceeded a secondary rate limit. '
+                             'Please wait a few minutes before you try again."}'),
+            '{"total_count": 1, "items": []}')
+        self.assertEqual(outcome, {"total_count": 1, "items": []})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(github_api.SECONDARY_WAIT)
+        self.assertIn("secondary rate limit", log)
+
+    def test_waits_out_a_bare_429_secondary_limit(self):
+        # GitHub's secondary limits answer with 403 or 429; a bare 429 has
+        # neither retry-after nor a spent budget header either.
+        for body in ('{"message": "You have exceeded a secondary rate limit."}', ""):
+            outcome, calls, sleep, log = self.call_api(
+                http_error(429, body), '{"total_count": 1, "items": []}')
+            self.assertEqual(outcome, {"total_count": 1, "items": []})
+            self.assertEqual(len(calls), 2)
+            sleep.assert_called_once_with(github_api.SECONDARY_WAIT)
+
+    def test_permission_denial_and_unidentified_403_are_terminal(self):
+        for body in ('{"message": "Forbidden"}', '{"message": "Resource not accessible by integration"}', ""):
+            outcome, calls, sleep, log = self.call_api(http_error(403, body))
+            self.assertIsInstance(outcome, urllib.error.HTTPError)
+            self.assertEqual(len(calls), 1)
+            sleep.assert_not_called()
+
+    def test_documented_secondary_limit_without_keyword_in_message(self):
+        body = '{"message":"Please wait","documentation_url":"https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api"}'
+        outcome, calls, sleep, _ = self.call_api(http_error(403, body), '{"items": []}')
+        self.assertEqual(outcome, {"items": []})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(github_api.SECONDARY_WAIT)
+
+    def test_retries_upstream_errors_with_backoff(self):
+        outcome, calls, sleep, log = self.call_api(
+            http_error(502, "Bad Gateway"),
+            http_error(503, "No server is currently available"),
+            http_error(504, "Gateway Timeout"),
+            http_error(504, "Gateway Timeout"))
+        self.assertIsInstance(outcome, urllib.error.HTTPError)
+        self.assertEqual(outcome.code, 504)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+        self.assertIn("Gateway Timeout", log)
+
+    def test_reports_an_unretryable_client_error_immediately(self):
+        outcome, calls, sleep, log = self.call_api(
+            http_error(404, '{"message": "Not Found"}'))
+        self.assertIsInstance(outcome, urllib.error.HTTPError)
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+        self.assertIn("Not Found", log)
+
+    def test_retries_network_layer_failures(self):
+        # urlopen raises URLError (timeout, reset, DNS) rather than an
+        # HTTPError; those deserve the same retries as an upstream 5xx.
+        outcome, calls, sleep, log = self.call_api(
+            urllib.error.URLError("timed out"),
+            TimeoutError("timed out"),
+            '{"total_count": 1, "items": []}')
+        self.assertEqual(outcome, {"total_count": 1, "items": []})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertIn("timed out", log)
+
+    def test_network_errors_raise_after_the_last_attempt(self):
+        outcome, calls, sleep, log = self.call_api(
+            urllib.error.URLError("timed out"),
+            urllib.error.URLError("timed out"),
+            urllib.error.URLError("timed out"),
+            urllib.error.URLError("timed out"))
+        self.assertIsInstance(outcome, urllib.error.URLError)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    def test_retries_a_truncated_body(self):
+        # A response cut off mid-read raises http.client.IncompleteRead, an
+        # HTTPException rather than OSError; retry it like the other network-layer failures.
+        outcome, calls, sleep, log = self.call_api(
+            http.client.IncompleteRead(b'{"total_count": '),
+            '{"total_count": 1, "items": []}')
+        self.assertEqual(outcome, {"total_count": 1, "items": []})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+        self.assertIn("IncompleteRead", log)
 
 
 if __name__ == "__main__":
