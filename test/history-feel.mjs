@@ -44,9 +44,9 @@ check(
 await evalJs(`document.querySelector("#collapseSidebar").click(); true`);
 await sleep(500);
 check(
-  "collapsed, the mark stays on the icon column and the › hides under it",
+  "collapsed, the mark stays on the icon column and the expand button sits on its own row",
   await evalJs(
-    `(() => { const m = document.querySelector("#brandMark").getBoundingClientRect(), i = document.querySelector("#newChat .rail-icon").getBoundingClientRect(); return Math.abs(m.left + m.width / 2 - (i.left + i.width / 2)) < 1.5 && getComputedStyle(document.querySelector("#collapseSidebar")).opacity === "0"; })()`
+    `(() => { const m = document.querySelector("#brandMark").getBoundingClientRect(), o = document.querySelector("#openFleet").getBoundingClientRect(), i = document.querySelector("#newChat .rail-icon").getBoundingClientRect(), b = document.querySelector("#collapseSidebar"); return Math.abs(m.left + m.width / 2 - (i.left + i.width / 2)) < 1.5 && b.textContent === "›" && getComputedStyle(b).opacity === "1" && b.getBoundingClientRect().bottom <= m.top && o.top >= m.bottom; })()`
   )
 );
 await shot("history-feel-collapsed.png");

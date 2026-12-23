@@ -2487,6 +2487,9 @@ var YAN_EN = {
   "已发消息给": "Sent to",
   "收到消息：": "From:",
   "本方": "This side",
-  "往来消息": "Correspondence"
+  "往来消息": "Correspondence",
+  "卯 · Bot": "Muster · Bot",
+  "点卯总览": "Muster overview",
+  "名册位": "Roster seat"
 };
 if (typeof module === "object") module.exports = YAN_EN;

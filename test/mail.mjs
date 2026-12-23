@@ -37,14 +37,14 @@ check("post a letter via the bridge", (await post("m-acc-1", "MAILPING 办第一
 await waitFor(`${conv}.messages.some(m => m.mailId === "m-acc-1")`, 15000);
 await waitFor(`${conv}.messages.at(-1)?.status === "complete"`, 25000);
 const woke = await evalJs(
-  `(c => ({ roles: c.messages.map(m => m.role).join(","), last: c.messages.at(-1).content, seen: c.mailSeen || [], seal: document.querySelector("#messages .message.relay .seal")?.textContent || "" }))(${conv})`
+  `(c => ({ roles: c.messages.map(m => m.role).join(","), last: c.messages.at(-1).content, seen: c.mailSeen || [], letter: document.querySelector("#messages .message.relay .bot-letter")?.textContent || "" }))(${conv})`
 );
 check(
   "letter wrote a user message and woke an answer",
   woke.roles.endsWith("user,assistant") && woke.last.includes("指令结果") && woke.seen.includes("m-acc-1"),
   JSON.stringify(woke)
 );
-check("the letter message wears the 信 seal", woke.seal === "信", woke.seal);
+check("the letter message opens the correspondence entry", woke.letter.includes("收到消息：") && woke.letter.includes("总调度"), woke.letter);
 check("the letter file is gone after ACK", await fileGone("m-acc-1"));
 check("acked-ids.json records it", JSON.parse(readFileSync(`${HOME}/mail-queue/acked-ids.json`, "utf8")).ids.includes("m-acc-1"));
 check("reposting the same msgId is a dup", (await post("m-acc-1", "再来一遍"))?.dup === true);
