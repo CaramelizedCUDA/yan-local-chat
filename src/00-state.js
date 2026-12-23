@@ -68,6 +68,7 @@
  * @property {boolean} [keep] 收尾前对照是因守转待复核而拦的（右侧事由画朱）
  * @property {string} [label] 这一步另有名目时的标签（存中文原文），盖过工具自己的（翻技能记作「技能」）
  * @property {string} [result] 标题行右侧的一句结果
+ * @property {string} [errorDetail] 折起的失败详情，不另进工具摘要
  * @property {string} [note]
  * @property {string} [url]
  * @property {any[]} [results] 检索 / 翻记忆 / 查旧谈的命中
@@ -89,6 +90,7 @@
  * @property {string} [previous] write_file 覆盖掉的原文：早先的步骤才记（过长只留开头），现在换成 diff 的旧侧摘录
  * @property {{ path: string, added: number, removed: number, created?: boolean, lines?: number }} [change] lines：这一步之后这件的行数
  * @property {number} [at] 调用发起时正文的长度（时间线分组、思绪按轮切分都靠它）
+ * @property {number} [atSeq] 这一步落定的次序：补言递上时会改 at，同一处先后落下的两步按它排先后（见 14-chat-engine/00-history.js 的 answerParts）
  * @property {number} [rat] 调用发起时思绪的长度
  * @property {string} [scope] 帮手的步骤记它所属的帮手 id
  * @property {string} [sig] 读、写、改之后这件文件的指纹（再写再改时比对，见 seenSig）
@@ -116,7 +118,7 @@
  * @property {string[]} [answers]
  * @property {string} [conversationId] 翻旧谈
  * @property {string} [date]
- * @property {{ steps?: number, from?: number, to?: number, head?: boolean }} [fold] 撮要：并了几步、撮前撮后各几字；head 是压的这一问之前的前文（笔记在 note）
+ * @property {{ steps?: number, from?: number, to?: number, head?: boolean, until?: number, covered?: string[], exactCoverage?: boolean }} [fold] 撮要：并了几步、撮前撮后各几字；head 是压的这一问之前的前文（笔记在 note）；until 是笔记接回正文的位置，covered 是被这一次替掉的步骤 id（重装时照这个范围放，见 00-history.js 的 answerParts）
  */
 /**
  * 回来的是谁（细线、行迹里的「回报」一步照它画，见 relayLabel；导出、翻旧谈与撮要只分类别，见 relayClassText）：帮手（不带 kind）、后台指令结束（bg）、时刻到（timer）、信箱来信（mail）
@@ -211,6 +213,7 @@
  * @property {string} [baseUrl]
  * @property {string} [apiKey]
  * @property {ApiKind} [api] 接口类型；没写按地址认（anthropic.com）；chatgpt 是在浏览器里登录的 ChatGPT 订阅；siliconflow 即 OpenAI 兼容、地址填好
+ * @property {{baseUrl: string, api: string, sessionHeader: string, identifyClient: boolean}} [chatTransport] 当前端点的显式对话能力
  * @property {number} [temperature] 留空即不传，由接口定
  * @property {number} [maxTokens] 只对 Anthropic 有意义（Messages API 必填）；OpenAI 兼容接口不传，由服务端定
  * @property {string} quota 用量上限，如 "100k"；空则不限
@@ -294,13 +297,29 @@ function prompt(path, vars = {}) {
 function fillTemplate(text, vars = {}) {
   return (Array.isArray(text) ? text.join("\n") : String(text)).replace(/\{\{(\w+)\}\}/g, (_, key) => String(vars[key] ?? "")).trim();
 }
-const APP_VERSION = "1.4.18"; // 与 package.json 同步；以桥接返回的为准
+const APP_VERSION = "1.4.26"; // 与 package.json 同步；以桥接返回的为准
 const FOLLOW_THRESHOLD = 80;
 const $ = selector => document.querySelector(selector);
 const uid = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const now = () => new Date().toISOString();
 /** @type {string|null} 正在看的对话 */
 let currentId = null;
+// 一步在「落定次序」里的位置：旧存盘（12-12 之前）里没有 atSeq，那一版按数组下标排（0 起）。
+// 显式写下的照用；null、NaN 与其它非数字都算没写——Number(null) 是 0，不能让它冒充显式值。
+// 重装排序、撮要覆盖判定、分配新号都经这一处，免得几处各写一套回退
+function stepSeq(step, index) {
+  const value = Number(step?.atSeq);
+  return step?.atSeq == null || !Number.isFinite(value) ? index : value;
+}
+// 步骤落定（发起调用、递上补言）的先后：同一处正文偏移上可以先后落两步，重装这一答时按它排。
+// 按这一答里已有的最大序号往下数，不靠页内计数器——页面重开时计数器从零起，新递的补言会排到旧笔记前面去
+function nextStepAtSeq(message) {
+  // 新起一步时把下标也折算进「已有的最大序号」，不然它从 1 起数，会排到同一偏移上更早落定的旧步骤前面去
+  const steps = message?.steps || [];
+  let max = 0;
+  for (let index = 0; index < steps.length; index += 1) max = Math.max(max, stepSeq(steps[index], index));
+  return max + 1;
+}
 let view = "chat";
 let editingMessageId = null;
 // 改问时去掉的附件（id）：保存后新问不带它们，旧版本里原样留着
@@ -320,6 +339,73 @@ let pendingProfileId = "";
 let pendingQuote = null;
 // 这个页面的名号：总线认它回话（01-bridge.js），几个页面同开时租约认它是谁在作答（01-store/40-leases.js）
 const PAGE_ID = uid();
+// 这个页签的名号（TAB_ID）：同一标签页刷新、重新进入仍是它（记在 sessionStorage 里），另开的标签页各是各的。
+// 复制标签页、恢复会话会把 sessionStorage 连同名号一并带过来，两页同号会互相盖掉对方寄出后的续稿——
+// 所以名号还要在浏览器里占住：页面活着时一直攥着 Web Lock「yan-tab:<名号>」，页面一结束（刷新、关掉、崩掉）
+// 由浏览器自动放开，不靠离页事件去清什么登记。启动时（boot 里，动草稿之前）试拿：拿得到才算自己的号，
+// 拿不到（另一活页正攥着）就换一个新号。寄出后本页新打的续稿认名号作主（见 02-conversation.js）
+// 名号里带上浏览器自己的号（BROWSER_ID，记在 localStorage，同一浏览器各页签共用、跨会话不变）：
+// 「<浏览器号>~<页签号>」。Web Locks 只在自家浏览器里看得见，别家浏览器的页签还活着没有查不出；
+// 收编死页签的续稿只认带本浏览器号的那几格（见 adoptOrphanTails），别家的一律原样留着。
+const TAB_LOCK_PREFIX = "yan-tab:";
+const BROWSER_ID = (() => {
+  try {
+    const saved = localStorage.getItem("yan-browser");
+    if (saved) return saved;
+    const id = uid();
+    localStorage.setItem("yan-browser", id);
+    return id;
+  } catch {
+    return "";
+  }
+})();
+const newTabId = () => (BROWSER_ID ? `${BROWSER_ID}~${uid()}` : uid());
+let TAB_ID = (() => {
+  try {
+    const saved = sessionStorage.getItem("yan-tab");
+    if (saved) return saved;
+    const id = newTabId();
+    sessionStorage.setItem("yan-tab", id);
+    return id;
+  } catch {
+    return PAGE_ID;
+  }
+})();
+// 试拿这个名号的锁：拿到就一直攥着（回调返回一个永不落定的 Promise，页面结束由浏览器放开），回 true；
+// 被另一活页攥着回 false；没有 Web Locks 的环境不设这道防，按拿得到算
+function holdTabLock(id) {
+  return new Promise(resolve => {
+    const locks = typeof navigator === "undefined" ? null : navigator.locks;
+    if (typeof locks?.request !== "function") return resolve(true);
+    let done = false;
+    const settle = ok => {
+      if (done) return;
+      done = true;
+      resolve(ok);
+    };
+    try {
+      locks
+        .request(TAB_LOCK_PREFIX + id, { ifAvailable: true }, lock => {
+          settle(!!lock);
+          if (lock) return new Promise(() => {});
+        })
+        .catch(() => settle(true));
+    } catch {
+      settle(true);
+    }
+  });
+}
+// 定下这一页的名号：sessionStorage 里的号拿得到锁就用它（刷新、重开时原来的页已经结束，锁自动放开了）；
+// 被另一活页占着（复制标签页带来的同号）就换一个新号记进 sessionStorage 再拿
+async function claimTabId() {
+  if (await holdTabLock(TAB_ID)) return TAB_ID;
+  TAB_ID = newTabId();
+  try {
+    sessionStorage.setItem("yan-tab", TAB_ID);
+  } catch {}
+  await holdTabLock(TAB_ID);
+  return TAB_ID;
+}
 let suppressViz = false;
 let followBottom = true,
   autoScrolling = false;

@@ -145,9 +145,13 @@ function readChatDeleteMarkers(legacy) {
     }
   }
   try {
+    const keys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (!key?.startsWith(CHAT_DELETE_KEY)) continue;
+      if (key?.startsWith(CHAT_DELETE_KEY)) keys.push(key);
+    }
+    const stale = [];
+    for (const key of keys) {
       const id = key.slice(CHAT_DELETE_KEY.length);
       try {
         const marker = JSON.parse(localStorage.getItem(key));
@@ -163,9 +167,10 @@ function readChatDeleteMarkers(legacy) {
           pendingChatDeletes.set(chatId, marker.at);
           pendingChatDeleteDirs.set(chatId, chatsDir());
         } else continue;
-        if (!scoped && saveChatDeleteMarker(chatId)) localStorage.removeItem(key), i--;
+        if (!scoped && saveChatDeleteMarker(chatId)) stale.push(key);
       } catch {}
     }
+    for (const key of stale) localStorage.removeItem(key);
   } catch {}
 }
 function setChatDeleteDir(id, dir) {
@@ -482,7 +487,8 @@ function clearChatSaveState(id) {
 function forgetConversation(id, through) {
   clearChatSaveState(id);
   delete store.drafts?.[id];
-  for (const key of Object.keys(store.drafts || {})) if (key.startsWith(`${SIDE_DRAFT_PREFIX}${id}:`)) delete store.drafts[key];
+  dropTailDrafts(id);
+  for (const key of Object.keys(store.drafts || {})) if (sideDraftBelongsTo(key, id)) delete store.drafts[key];
   const dir = chatsDir();
   rememberLegacyChatDir();
   void openStateDb()
@@ -713,15 +719,24 @@ function adoptRecord(record) {
 // 启动：配置从 localStorage 来，对话从 IndexedDB 的表里来；旧版整份记录（localStorage 或表里的 main 记录）先拆开迁走。
 // 桥接接上后再与对话目录合一次（见 syncChatsWithDisk）
 async function hydrateStore() {
-  const local = readLocalStoreRecord();
+  const cache = readConfigCache(),
+    local = cache.local;
   freshBrowser = !local;
   localSeeded = !!local && !local.managed;
+  // 正文与基准分键存：记下正文旁写着的基准指纹与「有没有未确认的改动」，
+  // syncConfigWithDisk 时判它是不是本页的编辑（见 20-config.js 的 restoreConfigBase）
+  metaCacheBase = cache.base;
+  metaDirty = cache.dirty;
+  metaCacheRecorded = cache.tagged;
   // 老记录有纯 id 的，也有 [id, 删除时刻]；第一次接到目录时补记它的来源。
   rememberLegacyChatDir();
   readChatDeleteMarkers(local?.pendingDeletes || []);
   store.conversations = store.conversations.filter(c => !chatDeletePending(c.id));
   // 开页时的配置就是 localStorage 里那份：记下指纹，没改动时不去写 配置.json
-  metaHash = hashText(JSON.stringify(metaOf()));
+  metaHash = cache.hash;
+  // 一并记下开页这一份：此后配置变了（metaHash 跟着变）就说明是本页自己改的，别当成缓存里的旧正文
+  // 开页这一份正文也留着：别页在开页期间把基准推进了，它就是这份正文的出发点，三方合并拿它作基准
+  metaBootText = cache.bootText;
   let db = null;
   try {
     db = await openStateDb();

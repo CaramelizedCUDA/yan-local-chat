@@ -26,7 +26,7 @@ function recoverConversation(conversation) {
     if (restorePendingSupplements(conversation, message)) changed = true;
     if (message.status === "streaming") {
       message.status = "interrupted";
-      message.error = "页面刷新或连接中断，已写的部分都在";
+      message.error = "页面刷新或连接中断";
       message.interruptedAt = now();
       // 用时停在最后一次存盘时（作答时每秒记一回），起始时刻不再有用
       delete message.startedAt;
@@ -74,6 +74,8 @@ async function syncBootLeases() {
   if (currentId && view === "chat") renderConversation(false);
 }
 async function boot() {
+  // 先定下页签名号（续稿的格子按它认主）：sessionStorage 里的号若被另一活页攥着锁，这里就换号
+  await claimTabId();
   // 时令那一件只看日子：先画上，等桥接那一阵角上就是它，不先露出底下那两道圈
   paintSeason();
   await awaitBridge();
@@ -81,6 +83,8 @@ async function boot() {
   await hydrateStore();
   setupMarkdown();
   await syncConfigWithDisk();
+  // 关掉的页签留下的续稿（锁已放开、页签号已死去）收成旧续稿，给「取回旧续稿」入口
+  await adoptOrphanTails();
   await syncChatsWithDisk();
   // MCP 服务起得慢（起进程、握手）：先起着，头一问发出前会等它；环境备没备好也问一声，系统提示里要说
   void mcpReady();

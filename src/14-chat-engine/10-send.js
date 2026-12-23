@@ -2,23 +2,29 @@
 // 本文件是 support.js 的一段，由桥接按文件名顺序拼进同一个闭包；无需模块系统
 // 准备工作目录或重连桥接时还没有生成任务；这段等待里再次点发送、重答、改问、续写都不能再起一问。
 let sendPreparing = false;
+// 备寄状态一改，发送印与旧续稿入口一起刷新：备寄期间不许取回旧续稿——
+// 寄出时会按点发送那一刻的稿相减，这时取回的旧稿会被当成等待期间新打的字，剪掉刚发出的那段开头
+function setSendPreparing(value) {
+  sendPreparing = value;
+  renderSendButtons();
+  renderOldTail();
+}
 // 消息上的重答、改问、续写与发送共用这一道闸
 async function preparing(task) {
   if (sendPreparing) return false;
-  sendPreparing = true;
-  renderSendButtons();
+  setSendPreparing(true);
   try {
     return await task();
   } finally {
-    sendPreparing = false;
-    renderSendButtons();
+    setSendPreparing(false);
   }
 }
 // 开工前：工作目录立起来，再向桥接认领这段对话——两页同时开工，桥接按先来后到只放一页（见 claimConversation）
 /** @param {Conversation} c @param {{ fresh?: boolean, auto?: boolean }} [options] auto 是自动恢复（回报续写之类），不是用户亲手开工 */
 async function prepareTurn(c, { fresh = false, auto = false } = {}) {
-  if (!(await ensureWorkReady(c))) return false;
-  if (!(await claimTurn(c))) return false;
+  const scope = bootstrap.store;
+  if (!(await ensureWorkReady(c)) || bootstrap.store !== scope) return false;
+  if (!(await claimTurn(c)) || bootstrap.store !== scope) return false;
   // 用户自己动手开了工：之前叫停的封印解了，信箱来件照常唤醒。自动恢复不算——封印只能由用户亲手解，
   // 不然叫停过后一封进展加一笔回报就把封印抹了（见 wakeWithReports）
   const live = store.conversations.find(item => item.id === c.id) || c;
@@ -55,8 +61,7 @@ async function sendOrStop() {
   const input = currentConversation() ? $("#chatInput") : $("#welcomeInput");
   const text = input.value.trim();
   if (!text && !pendingAttachments.length && !pendingQuote) return;
-  sendPreparing = true;
-  renderSendButtons();
+  setSendPreparing(true);
   let releaseAttachments = () => {};
   try {
     const profile = activeProfile();
@@ -113,16 +118,20 @@ async function sendOrStop() {
     if (stayed) user = takeComposer(input, sendingDraftKey, snapshot);
     else {
       user = composerMessage(snapshot);
-      const rest = composerRest(normalizeDraft(store.drafts?.[sendingDraftKey]), snapshot);
-      store.drafts ||= {};
-      if (rest.text || rest.attachments.length || rest.quote) store.drafts[sendingDraftKey] = { ...rest, updatedAt: now() };
-      else delete store.drafts[sendingDraftKey];
+      // 别页在这段工夫里换过这一稿就整份留着，不按前缀相减（见 takeComposer 的同一层意思）
+      const pending = tailDraft(sendingDraftKey);
+      if (pending) putTailDraft(sendingDraftKey, composerRest(pending, snapshot));
+      else if (!draftReplaced(sendingDraftKey)) {
+        const rest = composerRest(normalizeDraft(store.drafts?.[sendingDraftKey]), snapshot);
+        store.drafts ||= {};
+        if (rest.text || rest.attachments.length || rest.quote) store.drafts[sendingDraftKey] = { ...rest, updatedAt: now() };
+        else delete store.drafts[sendingDraftKey];
+      }
     }
     return startTurn(c, user, profile);
   } finally {
     releaseAttachments();
-    sendPreparing = false;
-    renderSendButtons();
+    setSendPreparing(false);
   }
 }
 // 案上此刻的东西：话、附件、引文（换对话时 restoreDraft 会把附件、引文整个换成另一份，这里拿住的仍是这一份）
@@ -146,26 +155,39 @@ function composerRest({ text, attachments, quote = null }, snapshot) {
 }
 // 把案上的东西（话、附件、引文）收成一条用户消息，输入框与草稿随之清空。
 // snapshot：点发送那一刻拍下的；等待开工的工夫里接着写的、又置入的不在其中，留在案上
+// 寄出之后把这一稿落回存储：别页在等着开工的工夫换过的（replaced）整份留着，
+// 本页接着打的只留发出之后新添的那一截。返回的是本页案上还剩的
+/** @param {string} key @param {Draft} local @param {{content: string, attachments: any[], quote: any}} snapshot */
+function settleComposerDraft(key, local, snapshot, replaced) {
+  const rest = composerRest(local, snapshot);
+  if (replaced) return rest;
+  delete store.drafts[key];
+  // 新对话在点发送后才有 id：留下的那点草稿记到它名下
+  if (rest.text || rest.attachments.length || rest.quote)
+    store.drafts[draftKey()] = {
+      text: rest.text,
+      attachments: rest.attachments.map(file => ({ ...file })),
+      quote: rest.quote,
+      updatedAt: now()
+    };
+  return rest;
+}
 /** @returns {Message} */
-function takeComposer(input, key = draftKey(), snapshot = composerSnapshot(input)) {
+function takeComposer(input, key = draftKey(), snapshot = composerSnapshot(input), { replaced = draftReplaced(key) } = {}) {
   const user = composerMessage(snapshot),
-    rest = composerRest({ text: input.value, attachments: pendingAttachments, quote: pendingQuote }, snapshot);
+    rest = settleComposerDraft(key, { text: input.value, attachments: pendingAttachments, quote: pendingQuote }, snapshot, replaced);
+  // 别页换过的稿整份留在存储里：这一页只寄走了自己那份，按前缀相减会削掉人家的前半截，一删了之更是整个抹掉
+  dropTailDraft(key);
+  if (replaced) putTailDraft(draftKey(), rest);
   input.value = rest.text;
   input.style.height = "auto";
   pendingAttachments = rest.attachments;
   pendingQuote = rest.quote;
-  delete store.drafts[key];
-  // 新对话在点发送后才有 id：留下的那点草稿记到它名下
-  if (rest.text || pendingAttachments.length || pendingQuote)
-    store.drafts[draftKey()] = {
-      text: rest.text,
-      attachments: pendingAttachments.map(file => ({ ...file })),
-      quote: pendingQuote,
-      updatedAt: now()
-    };
   if (rest.text) grow(input);
   renderAttachments();
   renderQuote();
+  // 这一页此后对着的是眼下这一份：别拿旧字把存储里的稿盖回去
+  markDraftSynced(input);
   return user;
 }
 // 起一问：用户消息与待写的一答一起入册，随即向模型要回复
@@ -186,7 +208,7 @@ async function startTurn(c, user, profile, { follow = true, pushed = false } = {
   if (currentId === c.id) render(follow || followBottom);
   else renderHistory();
   // 头一问一发出就拟题，与作答并行：侧栏里立刻是个像样的名字，不用等一答写完；没拟成的，那一答收尾时再试
-  if (c.messages.filter(m => m.role === "user").length === 1) void maybeAutoTitle(c, profile);
+  if (isHumanQuestion(user) && c.messages.filter(isHumanQuestion).length === 1) void maybeAutoTitle(c, profile);
   await streamReply(c, assistant, profile);
 }
 // 补言：模型作答途中用户再寄来的话，是引导不是排队。先落在行迹里它到达的那一刻（一步「补言 · 待寄」）；模型正在写着，
@@ -222,9 +244,11 @@ function sendSupplement() {
     ...(user.quote ? { quote: user.quote } : {}),
     attachments: user.attachments?.length ? user.attachments : undefined,
     at: assistant.content.length,
+    atSeq: nextStepAtSeq(assistant),
     rat: String(assistant.reasoning || "").length
   };
-  (job.queue ||= []).push({ user, step });
+  // steer：这一项要在落点递上（watchSteer 停这一轮）。断线续等（restFor）时到的补言，新轮起来时按这个记号补挂
+  (job.queue ||= []).push({ user, step, steer: true });
   (assistant.steps ||= []).push(step);
   saveStoreSoon();
   refreshSteps(assistant);
@@ -251,27 +275,131 @@ function sendSupplementNow() {
 // 补言到了不是立刻停——像人插话也等对方一句说完，且不设时限：正在思考就等思考写完（正文起笔），想多久都等；
 // 正在拟工具调用就不停，等结果交回时递；正在写正文就等到句尾或段落尾、且不在代码围栏里（围栏等它闭合）。
 // 每 120ms 看一眼；流自己先到头了就不停（回合边界或收尾处理）
+// 补言的落点采用同一份流式、保守的边界判据：句末标点必须处在正文，不能落在代码、链接或尚无法判定的词中。
+// 英文句号/问号/惊叹号需要至少一字后瞻（app. 和 Done. 在流恰好停在那里时不可区分）；
+// 中文句末不靠空格断词。流先到头时仍由原来的正常收尾递补言，不为了猜句尾而截坏标记。
+const SENTENCE_END_MARKS = "。！？!?…";
+const SENTENCE_CLOSERS = `"'”’」』）)］]｝}】》〉`;
+// 保留已有的常见缩写判据；不能靠不断添加特例去判断分块边界。
+const ABBREVIATIONS = new Set(["etc", "vs", "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr"]);
+function isSentenceEndMark(text, at) {
+  const ch = text[at];
+  if (!SENTENCE_END_MARKS.includes(ch) && ch !== ".") return false;
+  if (ch !== "." && ch !== "!" && ch !== "?") return true;
+  const next = text[at + 1] || "";
+  if (!next || (!/\s/.test(next) && !SENTENCE_CLOSERS.includes(next))) return false;
+  if (ch !== ".") return true;
+  if (/[\d./\\:]/.test(text[at - 1] || "")) return false;
+  let from = at;
+  while (from > 0 && /[\w.]/.test(text[from - 1])) from--;
+  const word = text.slice(from, at).toLowerCase();
+  return !ABBREVIATIONS.has(word) && !/^(?:\p{L}\.)+\p{L}$/u.test(word) && !/^\p{L}$/u.test(word);
+}
+// 同一个扫描器给等待方与截断方使用。只认完整的自然边界；代码、Markdown 链接标签及目标内部的标点一律不是句末。
+// 围栏沿用正文 Markdown 的 fenceAfter 口径。回合内若仍有未闭合结构，先等它完整（急时仍可手动折箭头）。
+function steeringBoundary(text) {
+  let at = 0,
+    lineStart = 0,
+    inline = 0,
+    brackets = 0,
+    destination = 0,
+    fence = null;
+  for (let i = 0; i < text.length; i++) {
+    if (i === lineStart && (fence || (!inline && !brackets && !destination))) {
+      const newline = text.indexOf("\n", i),
+        end = newline < 0 ? text.length : newline,
+        next = fenceAfter(fence, text.slice(i, end));
+      if (fence || next) {
+        // 代码围栏关上的整行才是落点；流恰在反引号后分块还不足以判定。
+        if (fence && !next && newline >= 0) at = newline + 1;
+        fence = fence && !next && newline < 0 ? fence : next;
+        i = end;
+        lineStart = end + 1;
+        continue;
+      }
+    }
+    const ch = text[i];
+    if (ch === "\n") lineStart = i + 1;
+    if (ch === "`") {
+      let end = i + 1;
+      while (text[end] === "`") end++;
+      if (!destination) {
+        const run = end - i;
+        if (inline === run) inline = 0;
+        else if (!inline) inline = run;
+      }
+      i = end - 1;
+      continue;
+    }
+    if (inline) continue;
+    if (ch === "\\") {
+      if (text[i + 1] === "\n") lineStart = i + 2;
+      i++;
+      continue;
+    }
+    if (destination) {
+      if (ch === "(") destination++;
+      else if (ch === ")") destination--;
+      continue;
+    }
+    if (ch === "[") {
+      brackets++;
+      continue;
+    }
+    if (brackets) {
+      if (ch === "]") {
+        brackets--;
+        if (!brackets && text[i + 1] === "(") {
+          destination = 1;
+          i++;
+        }
+      }
+      continue;
+    }
+    // 空行是段落尾；普通换行不必然是句末（例：表格、列表、标题仍在展开）。
+    if (ch === "\n") {
+      const blank = text.slice(i).match(/^\n[ \t\r]*\n/);
+      if (blank) at = i + blank[0].length;
+      continue;
+    }
+    if (!isSentenceEndMark(text, i)) continue;
+    let end = i + 1;
+    while (end < text.length && SENTENCE_CLOSERS.includes(text[end])) end++;
+    at = end;
+    i = end - 1;
+  }
+  return { at, open: !!(fence || inline || brackets || destination) };
+}
+/** @type {WeakMap<AbortController, number>} */
+const naturalSteerCuts = new WeakMap();
 /** @param {Message} assistant */
 function watchSteer(job, assistant) {
   if (job.steerTimer) return;
+  // 只在补言到来后抵达的落点停，不回删人在点寄之前已经见过的正文。
+  const roundStart = job.roundStart || 0,
+    from = Math.max(roundStart, assistant.content.trimEnd().length);
+  let sampled = null;
   job.steerTimer = setInterval(() => {
     const stop = () => {
       clearInterval(job.steerTimer);
       job.steerTimer = 0;
     };
     if (!job.reading || !job.round) return stop();
-    if (assistant.toolCalls?.length) return; // 正在拟调用：等它拟完，结果交回时递
-    const said = assistant.content.slice(job.roundStart || 0);
-    if (!said.trim()) return; // 还在想（或还没开口）：等
-    if (inOpenFence(said) || !/[\n。！？!?]\s*$/.test(said)) return;
+    if (assistant.toolCalls?.length) return;
+    const said = assistant.content;
+    if (!said.trim() || said === sampled) return;
+    sampled = said;
+    const boundary = steeringBoundary(said);
+    if (boundary.open || !boundary.at || boundary.at < from || said.length - boundary.at >= 120) return;
+    naturalSteerCuts.set(job.round, boundary.at - roundStart);
     stop();
     job.round.abort();
   }, 120);
 }
-// 停的位置若略过了句尾，把多出的那几个字退回去，落点干净
+// 会话层与等待方共用判据。正常等待已明确选择了边界，收尾只执行它；没有边界证明的旧入口才重新判。
 function trimToBoundary(text) {
-  const match = text.match(/^([\s\S]*[\n。！？!?])[^\n。！？!?]*$/);
-  return match && text.length - match[1].length < 120 ? match[1] : text;
+  const { at } = steeringBoundary(text);
+  return at && text.length - at < 120 ? text.slice(0, at) : text;
 }
 // 回合边界：把收件口里排着的递给模型（历史里接在工具结果之后，或接在被掐断的半截话之后）——补言的那一步打勾；
 // 帮手的回报原样作一条消息递上（它那一步在帮手做完时已收尾）；主模型递给帮手的话（note）同回报一样递，那一步打勾。
@@ -305,6 +433,7 @@ async function deliverSupplements(job, history, budget, host, options = {}) {
       // 那一步挪到递上的地方：到达之后、递上之前写下的话（想着想着起笔的一句、拟调用前的一段）是模型读到它之前写的，
       // 往后重装按 at 拆开这一答，留在到达处，模型下一问看到的先后就与当时不同
       mark.at = target.content.length;
+      mark.atSeq = nextStepAtSeq(target);
       mark.rat = String(target.reasoning || "").length;
       mark.status = "done";
       mark.result = steer ? "引路" : "";
@@ -329,15 +458,19 @@ function putSupplementsBack(conversation, users, { quiet = false } = {}) {
   const quote = users.length === 1 ? users[0].quote || null : null,
     contents = users.map(u => (!quote && u.quote ? quotedText(u) : u.content)),
     key = draftKey(conversation.id),
-    draft = draftRecord(conversation.id),
-    keepQuote = quote && !draft.quote && !draft.text && !draft.attachments.length;
-  store.drafts ||= {};
-  store.drafts[key] = {
-    text: [draft.text, ...(quote && !keepQuote ? [quotedText(users[0])] : contents)].filter(Boolean).join("\n\n"),
-    attachments: [...draft.attachments, ...users.flatMap(u => u.attachments || [])],
-    quote: draft.quote || (keepQuote ? quote : null),
-    updatedAt: now()
-  };
+    tail = tailDraft(key),
+    draft = tail ?? draftRecord(conversation.id),
+    keepQuote = quote && !draft.quote && !draft.text && !draft.attachments.length,
+    merged = {
+      text: [draft.text, ...(quote && !keepQuote ? [quotedText(users[0])] : contents)].filter(Boolean).join("\n\n"),
+      attachments: [...draft.attachments, ...users.flatMap(u => u.attachments || [])],
+      quote: draft.quote || (keepQuote ? quote : null)
+    };
+  if (tail) putTailDraft(key, merged);
+  else {
+    store.drafts ||= {};
+    store.drafts[key] = { ...merged, updatedAt: now() };
+  }
   if (currentId === conversation.id && view === "chat") restoreDraft();
   if (!quiet) toast(t("这一答未写完，补言已放回案上"));
 }
@@ -420,30 +553,36 @@ function settleSupplements(conversation, assistant, job, profile) {
       conversation.updatedAt = now();
       markDirty(conversation.id);
     }
+    const scope = bootstrap.store;
     setTimeout(async () => {
       const live = () => store.conversations.find(item => item.id === conversation.id);
       if (mails.length) {
+        if (bootstrap.store !== scope) return;
         const current = live();
-        if (!current || current.userHalted || current.adoptedBy) return;
-        // 换进来的对象里消息是新实例：已入册的并问按 id 认，按引用认不出会把同一条再写一遍
-        if (!current.messages.some(m => m.id === user.id)) current.messages.push(user);
-        const readyMail = () =>
-          live() === current &&
-          current.messages.at(-1)?.id === user.id &&
-          !current.userHalted &&
-          !current.adoptedBy &&
-          !requestJob(current.id) &&
-          !runningElsewhere(current.id) &&
-          !rewindingOver(current);
-        await preparing(async () => {
-          if (!readyMail() || !(await claimTurn(current, { quiet: true })) || !readyMail()) return false;
-          void startTurn(current, user, profile, { follow: false, pushed: true });
-          return true;
-        });
+        if (current && !current.userHalted && !current.adoptedBy) {
+          // 换进来的对象里消息是新实例：已入册的并问按 id 认，按引用认不出会把同一条再写一遍
+          if (!current.messages.some(m => m.id === user.id)) current.messages.push(user);
+          const readyMail = () =>
+            bootstrap.store === scope &&
+            live() === current &&
+            current.messages.at(-1)?.id === user.id &&
+            !current.userHalted &&
+            !current.adoptedBy &&
+            !requestJob(current.id) &&
+            !runningElsewhere(current.id) &&
+            !rewindingOver(current);
+          await preparing(async () => {
+            if (!readyMail() || !(await claimTurn(current, { quiet: true })) || !readyMail()) return false;
+            void startTurn(current, user, profile, { follow: false, pushed: true });
+            return true;
+          });
+        }
+        if (bootstrap.store === scope) mail();
         return;
       }
-      // 认领前后都核对路径：删除不复活，换版、同步换对象或另一答开工也不能再往旧路径写。
+      // 认领前后都核对路径与存储根：删除不复活，换根/换版/同步换对象或另一答开工也不能再往旧路径写。
       const ready = () =>
+        bootstrap.store === scope &&
         live() === conversation &&
         conversation.messages.at(-1) === assistant &&
         !conversation.userHalted &&
@@ -456,15 +595,16 @@ function settleSupplements(conversation, assistant, job, profile) {
         void startTurn(conversation, user, profile, { follow: false });
         return true;
       });
-      if (!started) {
+      if (!started && bootstrap.store === scope) {
         const current = live();
         if (current) {
           putBack(current);
           saveStore();
         }
       }
+      // 补言先尝试认领并起轮，再寄回报，避免回报抢先占住回合把补言顶回草稿
+      if (bootstrap.store === scope) mail();
     }, 0);
-    mail();
     return true;
   }
   putBack();

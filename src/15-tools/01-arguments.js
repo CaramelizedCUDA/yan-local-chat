@@ -126,7 +126,7 @@ function coerceToolValue(value, rule) {
   if (type === "boolean") {
     if (typeof value === "boolean") return value;
     const text = String(value).trim().toLowerCase();
-    return ["true", "yes", "1", t("是")].includes(text) ? true : ["false", "no", "0", t("否"), ""].includes(text) ? false : value;
+    return ["true", "yes", "1", "是"].includes(text) ? true : ["false", "no", "0", "否", ""].includes(text) ? false : value;
   }
   if (type === "array" || type === "object") {
     let parsed = value;
@@ -154,7 +154,11 @@ function normalizeArguments(spec, raw, external = false) {
   for (const [key, aliases] of Object.entries(TOOL_ARG_ALIASES)) {
     if (!known.has(key) || args[key] !== undefined) continue;
     const alias = aliases.find(item => !known.has(item) && args[item] !== undefined);
-    if (alias) args[key] = args[alias];
+    if (alias) {
+      args[key] = args[alias];
+      // 换了名就把原来那个别名的键删掉：外部 MCP 服务会收整份 args，留着就是同一个值的两份字段，严格校验的还会拒收
+      delete args[alias];
+    }
   }
   // 必填的数组只给了一项、还把那一项的字段摊在顶层（ask_user 常见：{"question":…,"options":…}）：包成一项
   for (const key of spec.required || []) {
@@ -163,11 +167,15 @@ function normalizeArguments(spec, raw, external = false) {
     const itemKeys = Object.keys(rule.items.properties);
     if (itemKeys.some(item => args[item] !== undefined)) {
       const one = {};
-      for (const item of itemKeys) if (args[item] !== undefined) one[item] = args[item];
+      for (const item of itemKeys)
+        if (args[item] !== undefined) {
+          one[item] = args[item];
+          if (!known.has(item)) delete args[item];
+        }
       args[key] = [one];
     }
   }
-  for (const [key, rule] of Object.entries(spec.properties)) args[key] = coerceToolValue(args[key], rule);
+  for (const [key, rule] of Object.entries(spec.properties)) if (args[key] !== undefined) args[key] = coerceToolValue(args[key], rule);
   const problems = [];
   for (const key of spec.required || []) {
     if (args[key] !== undefined && args[key] !== null) continue;

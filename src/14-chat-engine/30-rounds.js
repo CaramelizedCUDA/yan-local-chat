@@ -45,6 +45,7 @@ function roundSteps(calls, target, scope) {
       arguments: call.arguments || "{}",
       status: "running",
       at: target.content.length,
+      atSeq: nextStepAtSeq(target),
       rat: String(target.reasoning || "").length,
       ...(scope ? { scope } : {})
     };
@@ -125,7 +126,15 @@ async function runRoundsBody(target, history, run) {
     const roundStart = target.content.length,
       thoughtStart = String(target.reasoning || "").length;
     if (!resumed) tally.replyStart = roundStart;
-    let roundOpen = false;
+    let roundOpen = false,
+      billedThoughtStart = thoughtStart;
+    // 流中才回上下文不足、压缩后重发仍属同一逻辑轮，但两次已开的请求都要记账。
+    const settleOpenedRequest = () => {
+      if (!roundOpen) return;
+      settleRound(roundStart, billedThoughtStart);
+      roundOpen = false;
+      billedThoughtStart = String(target.reasoning || "").length;
+    };
     // 每一轮自己一个中止器：补言只停这一轮的流，整答的 signal 留给「停止」
     const round = new AbortController(),
       stopRound = () => round.abort();
@@ -134,6 +143,9 @@ async function runRoundsBody(target, history, run) {
       inbox.round = round;
       inbox.roundStart = roundStart;
       inbox.reading = true;
+      // 断线续等（restFor）时到的补言/传话，上一轮的 finally 已把 watchSteer 的定时器清掉、盯的也是断掉的那一轮：
+      // 新轮起来时有排着的就补挂上，照样等它说到落点再停
+      if (inbox.queue?.some(item => item.steer)) watchSteer(inbox, target);
     }
     try {
       await readReply(
@@ -148,10 +160,11 @@ async function runRoundsBody(target, history, run) {
           if (retrying) status();
           retrying = false;
         },
-        run.onFrame || null
+        run.onFrame || null,
+        settleOpenedRequest
       ).finally(() => {
         // 先结算，再改历史或开下一轮；下一次 readReply 会清掉当前的 usage。
-        if (roundOpen) settleRound(roundStart, thoughtStart);
+        settleOpenedRequest();
       });
       // 每轮都要有新正文或工具调用；之前的进度说明不能让工具之后的空回复冒充收尾
       if (!target.content.slice(roundStart).trim() && !target.toolCalls?.some(call => call.name))
@@ -166,13 +179,24 @@ async function runRoundsBody(target, history, run) {
         if (said.trim()) history.push({ role: "assistant", content: said }, { role: "user", content: prompt("assistant.resume") });
         status(error.finish === "length" ? t("写到输出上限 · 接着写") : t("网络不稳 · 稍候接着写"));
         if (error.finish !== "length") await restFor(2000 * resumed, signal);
+        // 等断线重连时没有新文字可等待，折箭头仍是一份真实的立即递送意图。
+        // 旧 round 的中止器已经失效，但它的 forced 记号不能随换轮丢掉：
+        // 直接把仍待寄的补言装入下一次请求，保留已经收下的半句，不让新轮再空写一段才读它。
+        if (forcedSteerRounds.has(round) && inbox?.queue.some(item => item.user)) {
+          signal.throwIfAborted();
+          await deliverSupplements(inbox, history, run.budget, host, { steer: true, target });
+          target.content = paragraphBreak(target.content);
+        }
         status();
         continue;
       }
       if (error.name !== "AbortError" || signal.aborted || !inbox?.queue.length) throw error;
       // 补言停下的：这一轮写到落点为止，已写的话与补言一起进历史，没执行的工具调用一律作废，随即再开一轮
       const written = target.content.slice(roundStart),
-        said = forcedSteerRounds.has(round) ? written : trimToBoundary(written).replace(/\n+$/, "");
+        selected = naturalSteerCuts.get(round),
+        said = forcedSteerRounds.has(round)
+          ? written
+          : (selected === undefined ? trimToBoundary(written) : written.slice(0, selected)).replace(/\n+$/, "");
       target.content = target.content.slice(0, roundStart) + said;
       // 退回去的是这一轮的话：落在这一轮里的递给帮手的话跟着前移（补言递上时自会挪到落点）；回报的那一步在别处，不动
       for (const { note } of inbox.queue) if (typeof note?.at === "number") note.at = Math.min(note.at, target.content.length);
@@ -249,7 +273,7 @@ async function runRoundsBody(target, history, run) {
     signal.throwIfAborted();
     for (const step of steps) history.push({ role: "tool", tool_call_id: step.id, content: outcomes.get(step.id) ?? "" });
     // 它这一轮自己撮了要：此前的往来换成它写的笔记（见 60-context.js 的 foldByModel）
-    foldByModel(history, overrides, steps);
+    foldByModel(history, overrides, steps, target);
     // 一轮做完之后要让它知道的（图里新转待复核的几项）：接在这一轮末一条工具结果后
     const after = run.afterRound ? await run.afterRound() : "";
     if (after) history.at(-1).content = `${history.at(-1).content}\n\n${after}`;
@@ -381,7 +405,13 @@ function prepareReplyHistory(history, profile, overrides, blind) {
 function trimReply(target) {
   const lead = target.content.match(/^\n*/)[0].length;
   target.content = target.content.replace(/^\n+|\n+$/g, "");
-  if (lead) for (const step of target.steps || []) if (typeof step.at === "number") step.at = Math.max(0, step.at - lead);
+  // 正文偏移有两种：步骤落点 step.at 与撮要接回点 fold.until。裁掉开头几行时一起回移，
+  // 不然重装时 base 比真实边界晚 lead 个字符，笔记接回正文处会啃掉这几个字（见报告 09）
+  if (lead)
+    for (const step of target.steps || []) {
+      if (typeof step.at === "number") step.at = Math.max(0, step.at - lead);
+      if (typeof step.fold?.until === "number") step.fold.until = Math.max(0, step.fold.until - lead);
+    }
   return lead;
 }
 // 向模型要一轮回复，写进 target（正文、思绪、工具调用、用量）。桥接交回的都是事件流（整份回来的它也摆成一块，见 server/model/index.js 的 eventBody）
@@ -390,7 +420,17 @@ function trimReply(target) {
  * @param {Profile} profile
  * @param {Message|SubAgent} target 主消息或帮手（拟题 / 压缩的临时对象也按 Message 的样子造）
  */
-async function readReply(profile, history, signal, overrides, target, retried = false, onOpen = null, onFrame = null) {
+async function readReply(
+  profile,
+  history,
+  signal,
+  overrides,
+  target,
+  retried = false,
+  onOpen = null,
+  onFrame = null,
+  onOpenedRetry = null
+) {
   target.thinkingBlocks = null;
   target.usage = null;
   // 撮要预判与发送读数都按实际会送出的前文来算；重装前文或压过往来后，再清一遍去图与签名。
@@ -412,13 +452,13 @@ async function readReply(profile, history, signal, overrides, target, retried = 
       const level = nearestReasoning(profile, overrides.reasoning);
       toast(t`此模型的思考档位为 ${profileReasoningLevels(profile).map(reasoningLabel).join(" / ")}，已改用「${reasoningLabel(level)}」`);
       renderModelTriggers();
-      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame);
+      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame, onOpenedRetry);
     }
     // 接口回说放不下：压掉这一答较早的往来再发一回；已无可压的，原样报错。429 是限流（「tokens per min」也带 token 与 limit），不算
     const overflow = response.status !== 429 && contextOverflow(message);
     if (overflow) learnContextWindow(profile, message);
     if (overflow && (await keepInWindow(profile, history, signal, overrides, { overflow: true, target })))
-      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame);
+      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame, onOpenedRetry);
     // 送回的思绪不收（见 thoughtEcho）、附了工具交回的图被拒（多半是看不了图的模型）：去掉再发一回
     if (
       !retried &&
@@ -428,7 +468,7 @@ async function readReply(profile, history, signal, overrides, target, retried = 
       response.status !== 429 &&
       (dropThoughtEcho(history, profile, message, overrides) || dropToolImages(history, profile, message, overrides))
     )
-      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame);
+      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame, onOpenedRetry);
     throw Error(message);
   }
   onOpen?.();
@@ -445,19 +485,24 @@ async function readReply(profile, history, signal, overrides, target, retried = 
     };
   return readSse(response, sink, { onFrame }).then(note, async error => {
     if (error.name === "AbortError") throw error;
-    if (cutAtToolCall(error, target)) return note();
+    const contextLength = error.finish === "context_length";
+    if (!contextLength && cutAtToolCall(error, target)) return note();
     // 流里才说放不下（开口前没拦住）：与请求被拒时一样，压了再发一回
     if (
-      !error.finish &&
+      (contextLength || (!error.finish && error.streamRetry !== false)) &&
       !retried &&
       target.content.length === wrote &&
       !target.toolCalls?.length &&
-      contextOverflow(error.message) &&
-      (await keepInWindow(profile, history, signal, overrides, { overflow: true, target }))
-    )
-      return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame);
+      (contextLength || contextOverflow(error.message))
+    ) {
+      // 这一次已经开流、可能有实数，必须在压缩改变历史/递归 readReply 清空 usage 之前记账。
+      // 即使压缩没成功（或用户停止），它也只记这一次，外层 finally 不会重复结算。
+      onOpenedRetry?.();
+      if (await keepInWindow(profile, history, signal, overrides, { overflow: true, target }))
+        return readReply(profile, history, signal, overrides, target, true, onOpen, onFrame, onOpenedRetry);
+    }
     // 开了口才断的（掉线、上游掐线、静默超时、写到输出上限）：记一笔，runRounds 据此接着写而不是整答作废；被拦下的不接
-    if (!REFUSED_FINISH.test(error.finish || "")) error.midStream = true;
+    if (!contextLength && error.streamRetry !== false && !REFUSED_FINISH.test(error.finish || "")) error.midStream = true;
     throw error;
   });
 }

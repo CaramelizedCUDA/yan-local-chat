@@ -27,7 +27,14 @@ test("Windows 与 UNC：盘符与主机名不设链接，路径仍保留各自�
   work.root = "//nas/share/件";
   const unc = workCrumbsHtml();
   assert.doesNotMatch(unc, /data-work-dir="\/\/nas"/);
-  assert.match(unc, /data-work-pick title="\/\/nas\/share\/件"/);
+  // UNC 的根是 //host/share：share 那一级也是共享根，点不得（点了换根会被桥接拒）
+  assert.doesNotMatch(unc, /data-work-dir="\/\/nas\/share"/);
+  assert.match(unc, /<span>nas<\/span><span class="sep" aria-hidden="true">›<\/span><span>share<\/span>/);
+  assert.match(unc, /data-work-pick title="\/\/nas\/share\/件"[^>]*>件<\/button>/);
+  work.root = "//nas/share/件/子";
+  const deep = workCrumbsHtml();
+  assert.doesNotMatch(deep, /data-work-dir="\/\/nas\/share"/);
+  assert.match(deep, /data-work-dir="\/\/nas\/share\/件"/);
 });
 
 test("工作区跟随对话绑定，普通重画不打断走层，未绑定时跟随卷宗", () => {
@@ -93,7 +100,7 @@ test("工作区夹的数量和日期复用卷宗格式，未知数量不当作�
   assert.match(workRowHtml(rows[1]), /空/);
 });
 
-test("POSIX 根可浏览且不混同不同大小写的目录", () => {
+test("POSIX 根不可跳转，路径仍区分大小写", () => {
   const { work, workCrumbsHtml, workRows, slashed, joinFile, relInside } = load([
     "work",
     "workCrumbsHtml",
@@ -111,6 +118,10 @@ test("POSIX 根可浏览且不混同不同大小写的目录", () => {
   work.dirs = [{ path: "home", name: "home" }];
   assert.match(workCrumbsHtml(), /data-work-pick/);
   assert.equal(workRows()[0].path, "/home");
-  work.root = "/home";
-  assert.match(workCrumbsHtml(), /data-work-dir="\/"/);
+  work.root = "/home/project";
+  const html = workCrumbsHtml();
+  assert.match(html, /^<span>\/<\/span>/);
+  assert.doesNotMatch(html, /data-work-dir="\/"/);
+  assert.match(html, /data-work-dir="\/home"/);
+  assert.match(html, /data-work-pick title="\/home\/project"/);
 });

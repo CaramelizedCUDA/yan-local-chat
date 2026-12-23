@@ -32,7 +32,7 @@ class McpClient {
       await this.open(createTransport(this.config, this.toolEnv));
     } catch (error) {
       // 只写了 url、没说 type 的：可流式 HTTP 握手收到 4xx，退回旧式 SSE 再试一次
-      if (!this.config.url || this.config.type || !(error.status >= 400 && error.status < 500)) throw error;
+      if (!this.config.url || this.config.type || this.config.transport || !(error.status >= 400 && error.status < 500)) throw error;
       this.transport.close();
       await this.open(new SseTransport(this.config));
     }
@@ -158,13 +158,16 @@ class McpClient {
     if (!entry) return;
     this.pending.delete(id);
     clearTimeout(entry.timer);
+    // 这一问有结果了（成没成都一样）：这条请求自己那一路的读流收掉。服务端未必在回结果后关掉这次 POST 的流，
+    // 独立响应流可以一直挂着；不收就是一条连接留到关会话。旧式 SSE 的共用 GET 不归这一路管
+    if (typeof this.transport?.abort === "function") this.transport.abort(id);
     if (error) {
       // 这一问不再等了（超时、用户停止、连接已判死）：传输那头别再读——事件流可能还在往外吐，读完也没人要
-      if (typeof this.transport?.abort === "function") this.transport.abort(id);
       entry.reject(error);
     } else entry.resolve(result);
   }
   receive(message) {
+    if (!message || typeof message !== "object") return;
     // 回复
     if (message.id !== undefined && !message.method) {
       const error =

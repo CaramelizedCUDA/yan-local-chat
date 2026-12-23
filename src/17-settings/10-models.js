@@ -44,6 +44,12 @@ function quotaParts(value) {
   return match ? { amount: match[1], unit: match[2] || "k" } : { amount: "", unit: "k" };
 }
 /** @param {Profile} p */
+function chatTransportFieldsHtml(p) {
+  const cap = profileChatTransport(p);
+  return `<label class="profile-full">${t("会话标识请求头")}<input class="field wide" data-session-header value="${escapeHtml(cap?.sessionHeader || "")}" placeholder="x-session-id" autocomplete="off"><small>${t("仅对话；留空沿用端点默认，不填值，言自动生成会话标识")}</small></label><label class="profile-full"><span>${t("声明客户端身份")}</span><input type="checkbox" data-identify-client${cap?.identifyClient ? " checked" : ""}><small>${t("固定使用 Yan 版本标识，不冒充其他客户端")}</small></label>`;
+}
+
+/** @param {Profile} p */
 function profileCardHtml(p) {
   const invalidQuota = !!String(p.quota || "").trim() && parseTokenLimit(p.quota) === null,
     quota = quotaParts(p.quota),
@@ -63,7 +69,7 @@ function profileCardHtml(p) {
     .map(([v, label]) => `<option value="${v}"${quota.unit === v ? " selected" : ""}>${label}</option>`)
     .join("")}</select></div>`;
   // 平时收成一行：名字、模型 ID 与接口、是否默认；点开才是整张表。模型一多，一行一个翻得过来
-  return `<details class="profile-card" data-profile-card="${escapeHtml(p.id)}"${profileOpen.has(p.id) ? " open" : ""}><summary class="profile-head"><strong class="profile-name">${escapeHtml(p.name)}</strong><span class="profile-gist">${escapeHtml(profileGist(p))}</span>${p.id === store.settings.activeProfileId ? `<span class="profile-badge">${t(`默认`)}</span>` : ""}</summary><div class="profile-body"><div class="profile-grid"><label>${t(`显示名称`)}<input class="field wide" data-field="name" value="${escapeHtml(p.name)}"></label><div class="profile-cell">${t`用量上限${quotaField}`}<small>${t(`留空不限`)}</small></div><div class="profile-full profile-cell" role="group" aria-label="${t(`接口`)}">${t(`接口`)}<div class="segmented"><button data-choice-field="api" data-value="siliconflow" class="${siliconflow ? "active" : ""}">${t(`硅基流动`)}</button><button data-choice-field="api" data-value="openai" class="${profileApi(p) === "openai" ? "active" : ""}">${t(`OpenAI 兼容`)}</button><button data-choice-field="api" data-value="anthropic" class="${anthropicLike(p) ? "active" : ""}">Anthropic</button><button data-choice-field="api" data-value="chatgpt" class="${chatgpt ? "active" : ""}">${t(`ChatGPT 订阅`)}</button></div><small>${chatgpt ? t("额度记在 ChatGPT 订阅上") : anthropicLike(p) ? "Messages API" : "chat/completions"}</small></div>${chatgpt ? chatgptAccountHtml() : `<label class="profile-full">Base URL<input class="field wide" data-field="baseUrl" value="${escapeHtml(p.baseUrl || "")}" placeholder="${baseUrlPlaceholder(p)}"></label><label class="profile-full">API Key<input type="password" class="field wide" data-field="apiKey" value="${escapeHtml(p.apiKey || "")}" placeholder="sk-…" autocomplete="off"></label>`}<div class="profile-full profile-cell">${t`模型${modelField}`}</div></div><details class="profile-advanced"${advancedOpen.has(p.id) ? " open" : ""}><summary><span class="advanced-title">${t(`高级配置`)}</span><small>${p.tools === false ? t("本机工具关") : ""}</small></summary><div class="profile-grid"><div class="profile-cell" role="group" aria-label="${t(`本机联网与文档工具`)}">${t(`本机联网与文档工具`)}<div class="segmented"><button data-toggle-field="tools" data-value="true" class="${p.tools !== false ? "active" : ""}">${t(`开`)}</button><button data-toggle-field="tools" data-value="false" class="${p.tools === false ? "active" : ""}">${t(`关`)}</button></div><small>${t(`需接口支持 function calling`)}</small></div>${chatgpt ? "" : `<label><code>temperature</code><input type="number" min="0" max="2" step="0.1" class="field wide" data-field="temperature" value="${Number.isFinite(p.temperature) ? p.temperature : ""}" placeholder="${t(`接口默认`)}"><small>${t(`0–2，留空由接口定`)}</small></label>`}${anthropicLike(p) ? `<label><code>max_tokens</code><input type="number" min="16" class="field wide" data-field="maxTokens" value="${Number(p.maxTokens) || ""}" placeholder="${DEFAULT_MAX_TOKENS}"><small>${t`留空按 ${DEFAULT_MAX_TOKENS}`}</small></label>` : ""}<label>${t(`上下文窗口`)}<input type="number" min="1000" step="1000" class="field wide" data-field="contextWindow" value="${Number(p.contextWindow) || ""}" placeholder="${t(`如 128000`)}"><small>${t(`过七成半自动压缩前文`)}</small></label><label>${t(`思考档位`)}<input class="field wide" data-field="reasoningLevels" value="${escapeHtml(p.reasoningLevels || "")}" placeholder="low, medium, high"><small>${t(`逗号分隔；选定模型时自动探测`)}</small></label></div></details><div class="profile-actions"><button class="outline-btn" data-profile-action="test">${t(`测试连接`)}</button>${p.id !== store.settings.activeProfileId ? `<button class="outline-btn" data-profile-action="default">${t(`设为默认`)}</button>` : ""}<button class="danger-btn" data-profile-action="delete">${t(`删除`)}</button><span class="profile-status">${invalidQuota ? t("请填写大于 0 的数值，或留空不限") : ""}</span></div></div></details>`;
+  return `<details class="profile-card" data-profile-card="${escapeHtml(p.id)}"${profileOpen.has(p.id) ? " open" : ""}><summary class="profile-head"><strong class="profile-name">${escapeHtml(p.name)}</strong><span class="profile-gist">${escapeHtml(profileGist(p))}</span>${p.id === store.settings.activeProfileId ? `<span class="profile-badge">${t(`默认`)}</span>` : ""}</summary><div class="profile-body"><div class="profile-grid"><label>${t(`显示名称`)}<input class="field wide" data-field="name" value="${escapeHtml(p.name)}"></label><div class="profile-cell">${t`用量上限${quotaField}`}<small>${t(`留空不限`)}</small></div><div class="profile-full profile-cell" role="group" aria-label="${t(`接口`)}">${t(`接口`)}<div class="segmented"><button data-choice-field="api" data-value="siliconflow" class="${siliconflow ? "active" : ""}">${t(`硅基流动`)}</button><button data-choice-field="api" data-value="openai" class="${profileApi(p) === "openai" ? "active" : ""}">${t(`OpenAI 兼容`)}</button><button data-choice-field="api" data-value="anthropic" class="${anthropicLike(p) ? "active" : ""}">Anthropic</button><button data-choice-field="api" data-value="chatgpt" class="${chatgpt ? "active" : ""}">${t(`ChatGPT 订阅`)}</button></div><small>${chatgpt ? t("额度记在 ChatGPT 订阅上") : anthropicLike(p) ? "Messages API" : "chat/completions"}</small></div>${chatgpt ? chatgptAccountHtml() : `<label class="profile-full">Base URL<input class="field wide" data-field="baseUrl" value="${escapeHtml(p.baseUrl || "")}" placeholder="${baseUrlPlaceholder(p)}"></label><label class="profile-full">API Key<input type="password" class="field wide" data-field="apiKey" value="${escapeHtml(p.apiKey || "")}" placeholder="sk-…" autocomplete="off"></label>`}<div class="profile-full profile-cell">${t`模型${modelField}`}</div></div><details class="profile-advanced"${advancedOpen.has(p.id) ? " open" : ""}><summary><span class="advanced-title">${t(`高级配置`)}</span><small>${p.tools === false ? t("本机工具关") : ""}</small></summary><div class="profile-grid"><div class="profile-cell" role="group" aria-label="${t(`本机联网与文档工具`)}">${t(`本机联网与文档工具`)}<div class="segmented"><button data-toggle-field="tools" data-value="true" class="${p.tools !== false ? "active" : ""}">${t(`开`)}</button><button data-toggle-field="tools" data-value="false" class="${p.tools === false ? "active" : ""}">${t(`关`)}</button></div><small>${t(`需接口支持 function calling`)}</small></div>${chatgpt ? "" : `<label><code>temperature</code><input type="number" min="0" max="2" step="0.1" class="field wide" data-field="temperature" value="${Number.isFinite(p.temperature) ? p.temperature : ""}" placeholder="${t(`接口默认`)}"><small>${t(`0–2，留空由接口定`)}</small></label>`}${anthropicLike(p) ? `<label><code>max_tokens</code><input type="number" min="16" class="field wide" data-field="maxTokens" value="${Number(p.maxTokens) || ""}" placeholder="${DEFAULT_MAX_TOKENS}"><small>${t`留空按 ${DEFAULT_MAX_TOKENS}`}</small></label>` : ""}<label>${t(`上下文窗口`)}<input type="number" min="1000" step="1000" class="field wide" data-field="contextWindow" value="${Number(p.contextWindow) || ""}" placeholder="${t(`如 128000`)}"><small>${t(`过七成半自动压缩前文`)}</small></label><label>${t(`思考档位`)}<input class="field wide" data-field="reasoningLevels" value="${escapeHtml(profileReasoningText(p))}" placeholder="low, medium, high"><small>${t(`逗号分隔；选定模型时自动探测`)}</small></label>${chatgpt ? "" : chatTransportFieldsHtml(p)}</div></details><div class="profile-actions"><button class="outline-btn" data-profile-action="test">${t(`测试连接`)}</button>${p.id !== store.settings.activeProfileId ? `<button class="outline-btn" data-profile-action="default">${t(`设为默认`)}</button>` : ""}<button class="danger-btn" data-profile-action="delete">${t(`删除`)}</button><span class="profile-status">${invalidQuota ? t("请填写大于 0 的数值，或留空不限") : ""}</span></div></div></details>`;
 }
 // ChatGPT 订阅的账号：在浏览器里授权登录（OpenAI 的「Sign in with ChatGPT」），凭证只在桥接里，页面只问登没登、是谁。
 // 不用 label 包：label 里的按钮会被点标签文字连带按下
@@ -299,11 +305,46 @@ function bindModelSettings() {
     setTimeout(() => document.querySelector(`[data-profile-card="${p.id}"] [data-field="name"]`)?.focus(), 0);
   });
   document.querySelectorAll("[data-profile-card]").forEach(card => {
-    const p = profiles().find(item => item.id === card.dataset.profileCard);
-    if (!p) return;
+    // 配置随时可能被别处换进来（见 01-store/20-config.js 的 adoptConfig）：事件里按 id 现查，不攥着换配置前的那一份——
+    // 攥着的话，此后打的字静默进了脱队的对象，不存盘也不报错（与预设卡、记忆编辑器同一个写法）
+    const profile = () => profiles().find(item => item.id === card.dataset.profileCard) || null;
+    if (!profile()) return;
+    const sessionHeader = /** @type {HTMLInputElement|null} */ (card.querySelector("[data-session-header]")),
+      identifyClient = /** @type {HTMLInputElement|null} */ (card.querySelector("[data-identify-client]"));
+    const applyTransport = () => {
+      const p = profile();
+      if (!p || !sessionHeader || !identifyClient) return;
+      // 配置同步可能替换表里那份数据但旧卡片还在：旧输入不能给没看见的地址声明能力。
+      const shownUrl = card.querySelector('[data-field="baseUrl"]')?.value,
+        shownApi = card.querySelector('[data-choice-field="api"].active')?.dataset.value;
+      if (String(shownUrl || "").trim() !== String(p.baseUrl || "").trim() || shownApi !== profileApi(p)) {
+        renderSettings();
+        return;
+      }
+      const valid = configureChatTransport(p, sessionHeader.value, identifyClient.checked);
+      sessionHeader.setCustomValidity(valid ? "" : t("会话能力仅支持 HTTPS（本机回环除外）与会话头名"));
+      if (valid) sessionHeader.removeAttribute("aria-invalid");
+      else sessionHeader.setAttribute("aria-invalid", "true");
+      saveStoreSoon();
+    };
+    sessionHeader?.addEventListener("input", applyTransport);
+    identifyClient?.addEventListener("change", applyTransport);
+    const clearTransport = p => {
+      delete p.chatTransport;
+      if (sessionHeader) {
+        sessionHeader.value = "";
+        sessionHeader.setCustomValidity("");
+        sessionHeader.removeAttribute("aria-invalid");
+      }
+      if (identifyClient) identifyClient.checked = false;
+    };
+
     card.querySelectorAll("[data-field]").forEach(input =>
       input.addEventListener("input", e => {
+        const p = profile();
+        if (!p) return;
         const field = e.target.dataset.field;
+        if (field === "baseUrl" && String(p.baseUrl || "").trim() !== e.target.value.trim()) clearTransport(p);
         // 温度清空即不传（Number("") 是 0，不能照转）
         if (field === "temperature" && !e.target.value.trim()) delete p.temperature;
         else
@@ -318,10 +359,15 @@ function bindModelSettings() {
       })
     );
     // 手动输入的模型 ID：改定了（失焦或回车）探一下它认哪几档
-    card.querySelector('[data-field="model"]')?.addEventListener("change", () => void reportReasoningProbe(p, card));
+    card.querySelector('[data-field="model"]')?.addEventListener("change", () => {
+      const p = profile();
+      if (p) void reportReasoningProbe(p, card);
+    });
     const amount = card.querySelector("[data-quota-amount]"),
       unit = card.querySelector("[data-quota-unit]");
     const applyQuota = () => {
+      const p = profile();
+      if (!p) return;
       const value = amount.value.trim() ? `${amount.value.trim()}${unit.value}` : "",
         valid = !value || parseTokenLimit(value) !== null;
       if (valid) amount.removeAttribute("aria-invalid");
@@ -338,6 +384,8 @@ function bindModelSettings() {
     amount.addEventListener("input", applyQuota);
     unit.addEventListener("change", applyQuota);
     card.querySelector("[data-model-select]")?.addEventListener("change", e => {
+      const p = profile();
+      if (!p) return;
       const model = pickModel(/** @type {HTMLSelectElement} */ (e.target), card.querySelector('[data-field="model"]'));
       if (!model) return;
       p.model = model;
@@ -349,6 +397,8 @@ function bindModelSettings() {
     card.querySelectorAll("[data-toggle-field]").forEach(
       button =>
         (button.onclick = () => {
+          const p = profile();
+          if (!p) return;
           p[button.dataset.toggleField] = button.dataset.value === "true";
           saveStore();
           renderSettings();
@@ -357,10 +407,19 @@ function bindModelSettings() {
     card.querySelectorAll("[data-choice-field]").forEach(
       button =>
         (button.onclick = () => {
-          if (button.disabled) return;
+          const p = profile();
+          if (!p || button.disabled) return;
           const field = button.dataset.choiceField;
-          if (field === "api") p.baseUrl = baseUrlAfterSwitch(p, button.dataset.value);
+          const oldKey = reasoningProbeKey(p);
+          if (field === "api") {
+            if (profileApi(p) !== button.dataset.value) clearTransport(p);
+            p.baseUrl = baseUrlAfterSwitch(p, button.dataset.value);
+          }
           p[field] = button.dataset.value;
+          if (field === "api" && reasoningProbeKey(p) !== oldKey) {
+            delete p.reasoningLevels;
+            delete p.reasoningProbed;
+          }
           saveStore();
           renderSettings();
         })
@@ -368,16 +427,21 @@ function bindModelSettings() {
     // toggle 不冒泡：卡片自己的开合与里头「高级配置」的开合各听各的
     card.addEventListener("toggle", e => {
       if (e.target !== card) return;
-      if (card.open) profileOpen.add(p.id);
-      else profileOpen.delete(p.id);
+      if (card.open) profileOpen.add(card.dataset.profileCard);
+      else profileOpen.delete(card.dataset.profileCard);
     });
     card.querySelector(".profile-advanced")?.addEventListener("toggle", e => {
-      if (e.target.open) advancedOpen.add(p.id);
-      else advancedOpen.delete(p.id);
+      if (e.target.open) advancedOpen.add(card.dataset.profileCard);
+      else advancedOpen.delete(card.dataset.profileCard);
     });
-    card
-      .querySelectorAll("[data-profile-action]")
-      .forEach(button => (button.onclick = () => handleProfileAction(p, button.dataset.profileAction, card)));
+    card.querySelectorAll("[data-profile-action]").forEach(
+      button =>
+        (button.onclick = () => {
+          const p = profile();
+          // 照旧把这一次动作的 promise 交回调用方
+          return p ? handleProfileAction(p, button.dataset.profileAction, card) : undefined;
+        })
+    );
   });
   if (document.querySelector("[data-chatgpt-account]")) void refreshChatgptAccount();
 }

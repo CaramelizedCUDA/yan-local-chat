@@ -9,7 +9,9 @@ const { WORK_SKIP, SCRATCH_DIR, INTENT_PATH, INTENT_LEGACY_PATH, describeFsError
 const writeTextAtomic = require("./atomic.js");
 
 module.exports = function createIntent(work) {
-  const { failed, resolveWorkdir, targetOf, lockFile, lockWrite } = work;
+  const { failed, resolveWorkdir, targetOf, lockFile } = work;
+  // 名册写护栏同文件写一路：只读档不许写，写型档随整目录串行；独立调用（上游单测）没给 lockWrite 时退回文件锁
+  const lockWrite = work.lockWrite || ((workdir, body, file, signal) => lockFile(file, signal));
   // ---- 图：一件工程要成立的结论图，存在目录的 .yan/图.json（INTENT_PATH），跨对话沿用（页面怎么折、怎么判见 src/19-intent/）。
   // 桥接是唯一的写者：几段对话、几个页面同时改，写时带上读到的版本，对不上就把此刻的那份交回、由页面重算再写，不会互相覆盖。
   // 旧名 .yan/意.json（2026-11-23 之前）读时兼容：新名还没有就读它，写下第一笔时迁到新名、旧文件删去
@@ -35,13 +37,12 @@ module.exports = function createIntent(work) {
       legacy = await targetOf(workdir, { ...body, path: INTENT_LEGACY_PATH }, { write });
     if (!write) {
       const current = await readIntent(file);
-      return current.data === null ? readIntent(legacy, INTENT_LEGACY_PATH) : current;
+      return !current.version ? readIntent(legacy, INTENT_LEGACY_PATH) : current;
     }
-    // 名册写护栏同文件写一路：只读档不许写，写型档随整目录串行（lockWrite 内对普通对谈退为文件锁）
     const release = await lockWrite(workdir, body, file, signal);
     try {
       const current = await readIntent(file),
-        from = current.data === null ? { ...(await readIntent(legacy, INTENT_LEGACY_PATH)), legacy: true } : current;
+        from = !current.version ? { ...(await readIntent(legacy, INTENT_LEGACY_PATH)), legacy: true } : current;
       if (from.version !== String(body.base || "")) return { conflict: true, data: from.data, version: from.version };
       const text = `${JSON.stringify(body.data, null, 2)}\n`;
       await fs.promises.mkdir(path.dirname(file), { recursive: true });

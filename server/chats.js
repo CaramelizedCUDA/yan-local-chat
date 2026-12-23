@@ -4,7 +4,7 @@
 // 「关于滚动条·3f9a2c1b0e.json」；标题改了文件跟着改名，删对话就删文件。配置不在这里，在存储根的 配置.json
 // 收了尾的一答，思绪与帮手的经过可另存在 行迹/<短码>/ 里，以 cold.key 引用；对话文件仍保存正文等其余字段（见 src/01-store/35-cold.js）
 "use strict";
-const { sendJson, jsonRoute, errorText, writeAtomic, parseJsonText, readJsonFile } = require("./http.js");
+const { sendJson, jsonRoute, errorText, writeAtomic, parseJsonText, readJsonFile, uniqueStamp } = require("./http.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -32,8 +32,26 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
       throw error;
     }
     const deleted = data?.deleted;
-    if (!deleted || typeof deleted !== "object" || Array.isArray(deleted)) throw Error("删除记录读不出来");
+    if (!deleted || typeof deleted !== "object" || Array.isArray(deleted))
+      throw Object.assign(Error("删除记录读不出来"), { corrupt: true });
     return deleted;
+  }
+  // 读目录时单独容错：语法或形状坏的删除记录另存为 .bad、让开原件，按空记录继续读对话。
+  // 删除类接口、保存与行迹仍走严格的 readTombstones——坏着就照旧抛错（fail-closed）。
+  function loadTombstones(home) {
+    try {
+      return readTombstones(home);
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && !error.corrupt) throw error;
+      const file = path.join(home, TOMBSTONE_FILE);
+      try {
+        fs.renameSync(file, `${file}.${uniqueStamp()}.bad`);
+      } catch (backup) {
+        debugWarn("删除记录读不出，另存 .bad 也没成", backup);
+      }
+      debugWarn("删除记录读不出，已另存为 .bad 并按空记录继续读目录", error);
+      return {};
+    }
   }
   function writeTombstones(home, deleted) {
     const cutoff = Date.now() - TOMBSTONE_DAYS * 86400000,
@@ -182,7 +200,7 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
           const suffix = suffixOf(name);
           if (wanted.has(suffix)) counts.set(suffix, (counts.get(suffix) || 0) + 1);
         }
-      const deleted = readTombstones(home);
+      const deleted = loadTombstones(home);
       let skipped = 0;
       for (const name of names) {
         if (wanted) {
@@ -252,7 +270,7 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
         name = fileNameFor(id, conversation.title);
       // 页面带着它上次与目录对齐时的时间戳（base）来写：目录里那份比它新，说明别处写过、这边手上的是旧的，
       // 整份写下去就把别处写的盖掉了。不写，把那份交回去，由页面并起来再写。不带 base 的（导入、测试）照写
-      if (body.base !== undefined && savedAtOf(home, id) > (Number(body.base) || 0)) {
+      if (body.base !== undefined && savedAtOf(home, id, Number(body.base) || 0) > (Number(body.base) || 0)) {
         const current = filesFor(home, id)
           .map(name => {
             try {
@@ -295,7 +313,7 @@ module.exports = function createChats({ chatsHome, route = jsonRoute, onDelete =
       // 补删按原删除时刻（at）裁定：磁盘版本若更晚就原样保留，不动文件、行迹、墓碑，也不触发检查点清理。
       // 与 handleSave 一样，只把晚于删除的保存认作新版本。
       const at = Math.min(Number(body.at) || Date.now(), Date.now());
-      if (savedAtOf(home, id) > at) return { removed: 0, kept: true };
+      if (savedAtOf(home, id, at) > at) return { removed: 0, kept: true };
       // 先提交删除记录，才破坏正文与行迹。记录写失败时原件必须原样留着。
       const tombstones = readTombstones(home);
       writeTombstones(home, { ...tombstones, [id]: Math.max(at, Number(tombstones[id]) || 0) });

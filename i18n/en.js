@@ -41,6 +41,11 @@ var YAN_EN = {
   载入: "Load",
   "原文件已被修改，未覆盖；草稿还在，关掉这一页签时选「放弃」再打开即载入新版":
     "The original file has changed and was not overwritten. Your draft is kept; close this tab, choose Discard, and open it again to load the new version",
+  "原文件已不在了，未写入；草稿还在这一页签上": "The original file is gone and nothing was written; your draft is still in this tab",
+  原文件已不在了: "The original file is gone",
+  "磁盘上找不到这一份，草稿没有写出去。可以先把草稿复制走。":
+    "This file is no longer on disk and your draft was not written. You can copy the draft first.",
+  留着草稿: "Keep the draft",
   保存失败: "Failed to save",
   未保存: "Unsaved",
   "保存失败：{0}": "Failed to save: {0}",
@@ -57,12 +62,6 @@ var YAN_EN = {
   "未记录此操作的文本差异。": "No text diff was recorded for this operation.",
   调整目录栏宽度: "Resize explorer",
   选择文件以查看: "Select a file to view",
-  "\n\n[压缩包：{0}；本机原件路径：{1}。用 run_command 将原件复制到工作目录，再解压到独立的临时子目录并读取；不要修改原件。]":
-    "\n\n[Archive: {0}; local original path: {1}. Use run_command to copy it into the working directory, then extract it into a separate temporary subdirectory and read the contents. Keep the original unchanged.]",
-  "\n\n[压缩包 {0} 的本机原件暂不可用：{1}]": "\n\n[The local original of archive {0} is currently unavailable: {1}]",
-  "\n\n[文件：{0}，{1}，过大未随消息附上；本机原件路径：{2}。需要时用工具读取，不要修改原件。]":
-    "\n\n[File: {0}, {1}, too large to attach; local original path: {2}. Read it with tools when needed. Keep the original unchanged.]",
-  "\n\n[文件 {0} 的本机原件暂不可用：{1}]": "\n\n[The local original of file {0} is currently unavailable: {1}]",
   情形: "Condition",
   "带自定义认证请求头的请求不能跨来源跳转，请直接请求目标地址":
     "Requests with custom authentication headers cannot redirect to another origin. Request the destination directly",
@@ -73,7 +72,7 @@ var YAN_EN = {
   "沙箱拒绝：不往 Windows、Program Files、/usr、/System 这类系统目录里写":
     "Sandbox blocked: writing to system folders such as Windows, Program Files, /usr or /System is not allowed",
   // ---- 桥接与存储 ----
-  "本机桥接已更新，请关闭桥接窗口后重新运行 start.cmd": "The local bridge was updated. Close the bridge window and run start.cmd again",
+  "本机桥接已更新，请关闭桥接窗口后重新启动本机桥接": "The local bridge was updated. Close the bridge window and restart it",
   "页面脚本已更新，请刷新页面": "Page scripts have updated. Please reload the page",
   "请求失败（{0}）": "Request failed ({0})",
   访客: "Guest",
@@ -344,6 +343,8 @@ var YAN_EN = {
   编辑消息: "Edit message",
   请求失败: "Request failed",
   "连接中断，": "Connection lost. ",
+  "后文已有其他消息，不能在此直接续写。": "Later messages exist, so this answer cannot be continued in place.",
+  "可由此续写。": "You can continue from here.",
   "已写的部分都在，可由此续写。": "What was written is kept; you can continue from here.",
   复制已写的部分: "Copy what was written",
   续写: "Continue",
@@ -376,6 +377,12 @@ var YAN_EN = {
   "{0} · 改 {1} 个文件": "{0} · {1} {1|file changed|files changed}",
   "展开全部 · {0} 行": "Show all · {0} {0|line|lines}",
   "只看前 {0} 行": "Show first {0} {0|line|lines}",
+  "读图失败，未执行": "Could not read the graph; not run",
+  "未能读取工作目录的图：{0}": "Could not read the working folder's graph: {0}",
+  需要绝对路径: "Absolute path required",
+  未找到替换文本: "Replacement text not found",
+  无法连接本机桥接: "Local bridge unreachable",
+  "已运行，退出码非零": "Ran with a nonzero exit code",
   工具执行失败: "Tool failed",
   查阅中: "Looking up",
   作画中: "Drawing",
@@ -574,8 +581,8 @@ var YAN_EN = {
   "操作结果未知，请先核实": "Operation outcome unknown; verify before retrying",
 
   // ---- 记忆 ----
-  "每一问带上最新的整份记忆，模型自行决定记入、更新与忘记。记忆一类一份，要记便把那一类整份改过，行迹里写作「记入」。":
-    "Every question includes the latest full memory. The main model decides what to remember, update, or forget. Memory is kept as one text per category; the model rewrites that category, shown as “Remember” under Steps.",
+  "每一问带上最新的记忆，模型自行决定记入、更新与忘记。记忆一类一份，带进对话时短条带全文，长条只带标题与开头，要看全文用 `recall` 按类翻阅；要记便把那一类整份改过，行迹里写作「记入」。":
+    "Each question carries the latest memory, and the main model decides what to remember, update or forget. Memory is kept as one text per category; in chats, short entries come in full while long ones show only the title and opening, with `recall` to read the whole entry by category. To record something, the model rewrites that category in full, shown as “Remember” under Steps.",
   "设置 → 记忆左列各类，右边是选中那一类的全文，点「修改」编辑，改空即删去这一类；分类名亦可改，改作已有之名即并为一类。关掉「带进对话」，便不带也不记，记忆仍在。":
     "Settings → Memory lists categories on the left and the selected text on the right. Choose Modify to edit; empty text deletes the category. Renaming a category to an existing name merges them. Turning off Include in chats stops including and recording memory while keeping it saved.",
   "查旧对话、读旧对话两件常给，与记忆开不开无关。": "Searching and reading past chats are always available, whether memory is on or off.",
@@ -671,6 +678,10 @@ var YAN_EN = {
     "Scripts and intermediate files the model left in Files will be deleted. Final outputs are not affected.",
   草稿已清理: "Scratch files cleaned up",
   "清理失败：{0}": "Cleanup failed: {0}",
+  "有对话或后台指令正在运行，暂不能清理全部草稿": "A chat or background command is still running. Try again when it finishes.",
+  草稿目录不能是链接: "The scratch folder can't be a link",
+  复制冲突备份: "Copy conflict backup",
+  无效的草稿编号: "Invalid scratch folder ID",
   "{0} 超过 {1}，未收入": "{0} is larger than {1} and was not added",
   "{0} 收入失败：{1}": "Failed to add {0}: {1}",
   "已收入 {0} 件": "{0} {0|file|files} added",
@@ -690,6 +701,10 @@ var YAN_EN = {
   "单个附件不超过 {0}": "Each attachment must be at most {0}",
   卷宗里已没有这件: "This file is no longer in Files",
   取回失败: "Failed to load",
+  取回旧续稿: "Restore earlier draft",
+  复制其他续稿: "Copy other draft",
+  "复制其他页签的续稿，保留来源": "Copy another tab’s draft without removing its source",
+  "续稿状态已变，请重新选择": "The draft has changed. Choose again.",
   "已置于原对话的案上：{0}": "Attached to the original chat: {0}",
   "已置于原对话的案上：{0} 件": "{0} {0|item|items} attached to the original chat",
   "置入失败：{0}": "Attach failed: {0}",
@@ -750,14 +765,15 @@ var YAN_EN = {
   高: "High",
   极高: "Extra high",
   最高: "Max",
+  "模型达到上下文窗口上限，答复尚未写完": "The model hit its context window limit; the reply is incomplete",
   "模型达到输出长度上限，答复尚未写完": "The model hit its output limit; the reply is incomplete",
   "接口拦下了这一轮（finish_reason: {0}）": "The API blocked this turn (finish_reason: {0})",
   "接口异常收尾（finish_reason: {0}），答复尚未写完": "The API ended abnormally (finish_reason: {0}); the reply is incomplete",
   "接口静默超过五分钟，连接已中断": "The API was silent for over five minutes; connection closed",
   "接口未发送结束标志，连接已中断": "The API didn't send an end marker; connection closed",
   接口在作答途中返回了错误: "The API returned an error mid-reply",
-  "本机桥接已停止或无法访问。请重新运行 start.cmd 或 VS Code 任务「言：启动模型桥接」，并保持终端窗口开启。":
-    'The local bridge stopped or can\'t be reached. Run start.cmd (or the VS Code task "言：启动模型桥接") again and keep its terminal window open.',
+  "本机桥接已停止或无法访问。请重新启动本机桥接（运行 start.cmd，macOS 用 start.command），或运行 VS Code 任务「言：启动模型桥接」，并保持终端窗口开启。":
+    'The local bridge stopped or can\'t be reached. Restart the local bridge (run start.cmd, or start.command on macOS), or run the VS Code task "言：启动模型桥接", and keep its terminal window open.',
 
   // ---- 设置 · 各栏导语（英文不用古句，写一句这一栏做什么） ----
   "凡事豫则立，不豫则废。": "Profile, storage and data.",
@@ -881,9 +897,11 @@ var YAN_EN = {
   答复与标题用的字: "Font for replies and titles",
   沿用该处原有数据: "Using the data already there",
   旧处原样保留: "The old location is left as is",
-  "存储已迁至 {0}；{1}{2}": "Storage moved to {0}; {1}{2}",
+  "存储已迁至 {0}；{1}{2}{3}": "Storage moved to {0}; {1}{2}{3}",
   "；{0} 个文件正被占用未拷（如 {1}），可从旧处补拷":
     "; {0} {0|file was|files were} in use and not copied (e.g. {1}); copy them over from the old location",
+  "；{0} 个链接未随迁（如 {1}）：它们仍留在旧处，需要时请在新位置按原样重建":
+    "; {0} {0|link was|links were} not moved (e.g. {1}): {0|it is|they are} still in the old location; recreate {0|it|them} in the new one if needed",
   "清空全部对话？": "Clear all chats?",
   "{0} 段对话将被移除，无法撤销；模型配置、个性化与卷宗将保留。":
     "{0} {0|chat|chats} will be removed. This can't be undone; models, personalization and Files are kept.",
@@ -923,6 +941,13 @@ var YAN_EN = {
   "如 128000": "e.g. 128000",
   过七成半自动压缩前文: "Earlier messages are compacted past 75%",
   思考档位: "Thinking levels",
+  会话标识请求头: "Chat session header",
+  "仅对话；留空沿用端点默认，不填值，言自动生成会话标识": "Chat only. Blank uses endpoint defaults. Yan generates the session value.",
+  声明客户端身份: "Identify this client",
+  "固定使用 Yan 版本标识，不冒充其他客户端": "Use the actual Yan version; never impersonate another client.",
+  "会话能力仅支持 HTTPS（本机回环除外）与会话头名": "Use HTTPS (except loopback) and a session header name.",
+  会话能力只接受合法会话头名及客户端标识开关: "Chat capabilities accept only a valid session header name and client identification switch.",
+  会话能力只能发往当前配置端点: "Chat capabilities can only be sent to the configured endpoint.",
   "逗号分隔；选定模型时自动探测": "Comma separated; detected when a model is picked",
   测试连接: "Test connection",
   设为默认: "Set as default",
@@ -1315,6 +1340,8 @@ var YAN_EN = {
   "文件名（如 notes.md、.gitignore）": "File name (e.g. notes.md, .gitignore)",
   重命名: "Rename",
   "重命名…": "Rename…",
+  "路径正在改名，请稍候": "This path is being renamed. Please wait.",
+  "路径有未结清的编辑或改名，请先处理": "Finish the pending edit or rename of this path first.",
   "重命名失败：{0}": "Rename failed: {0}",
   "创建失败：{0}": "Create failed: {0}",
   名称不能包含斜杠或空字符: "Name can't contain slashes or null characters",
@@ -1351,6 +1378,8 @@ var YAN_EN = {
   "表格过大，已切换源码编辑": "Table too large; switched to source editor",
   "内容较多，已切换源码编辑": "Document too large; switched to source editor",
   "未能对齐原文，已切换源码编辑": "Could not align with the source; switched to source editor",
+  "笔记本里有 JS 不能精确表示的数字，已切换源码编辑":
+    "The notebook has numbers JavaScript cannot represent exactly; switched to source editor",
   "继续写作…": "Continue writing…",
   代码: "Code",
   点击: "Click",
@@ -1405,7 +1434,7 @@ var YAN_EN = {
 
   // ---- index.html 里写死的字 ----
   等候本机桥接: "Waiting for the local bridge",
-  "运行 start.cmd，言会在": "Run start.cmd and Yan opens at",
+  "运行 start.cmd（macOS 用 start.command），言会在": "Run start.cmd (start.command on macOS) and Yan opens at",
   打开: "Open",
   翻页: "New chat",
   对话历史: "History",
@@ -1432,6 +1461,7 @@ var YAN_EN = {
   "已下载 v{0}，可安装": "v{0} downloaded; ready to install",
   安装并重启: "Install and restart",
   安装中: "Installing",
+  "正在安装更新，请稍候": "An update is already being installed. Please wait.",
   "正在退出并安装，稍后重新打开": "Quitting to install; reopen shortly",
   下载更新失败: "Download failed",
   安装失败: "Install failed",
@@ -1653,6 +1683,7 @@ var YAN_EN = {
   "Enter 下一题": "Enter for next",
   "图 → {0}": "Intent → {0}",
   未改: "Not changed",
+  图未改: "Graph not changed",
   "已立 {0} / {1} · {2}": "Settled {0} / {1} · {2}",
   ' data-intent-open role="button" tabindex="0" title="打开图"': ' data-intent-open role="button" tabindex="0" title="Open intent"',
   记入: "Remember",
@@ -1924,6 +1955,8 @@ var YAN_EN = {
   "网页打不开（{0}）": "Can't open the page ({0})",
   没能取回网页内容: "Could not fetch the page content",
   请求内容过大: "Request too large",
+  "对话请求内容过大（上限 32 MB），请减少附件或压缩前文后重试":
+    "Chat request too large (32 MB limit). Reduce attachments or compact the conversation before retrying.",
   "请求 JSON 无效": "Invalid request JSON",
   文件不存在: "File doesn't exist",
   "可执行的文件不在此打开，请到资源管理器里自行处理": "Executables aren't opened from here; handle it in File Explorer",
@@ -1959,6 +1992,7 @@ var YAN_EN = {
   "ChatGPT 的登录或存储位置已变化，请重试": "The ChatGPT sign-in or storage location changed. Please try again",
   "目标存储目录非空且没有配置，请选空目录": "The target storage directory is not empty and has no configuration. Choose an empty directory",
   "存储位置已变化，请刷新页面后重试": "The storage location changed. Refresh the page and try again",
+  "存储位置已变化，请重新检查更新": "The storage location changed. Check for updates again",
   "配置尚未写入存储目录，稍后再换位置": "Settings have not been saved to storage yet. Try moving the storage later",
   "用量尚未记下，请稍后再换存储位置": "Usage has not been saved yet. Try moving the storage later",
   授权未完成: "Authorization not completed",
@@ -1998,9 +2032,41 @@ var YAN_EN = {
   "卷宗路径已被文件占用：{0}": "The Files path is taken by a file: {0}",
   请给出文件路径: "Provide a file path",
   "卷宗里没有这一层：{0}": "No such folder in Files: {0}",
+  "文件不存在：{0}；同名的在：{1}": "File doesn't exist: {0}. Same name at: {1}",
+  "文件不存在：{0}；{1}/ 下有：{2} 等 {3} 项": "File doesn't exist: {0}. In {1}/: {2} ({3} items total)",
+  "文件不存在：{0}；{1}/ 下有：{2}": "File doesn't exist: {0}. In {1}/: {2}",
+  "文件不存在：{0}": "File doesn't exist: {0}",
+  原件在保存途中被别处改动: "The original file was changed elsewhere during saving",
+  不可预览此目录中的网页: "Web pages in this folder can't be previewed",
+  "路径越出了工作目录：{0}": "Path is outside the workspace: {0}",
+  "没有这一件：{0}": "No such file: {0}",
+  "路径经过链接越出了工作目录：{0}": "Path follows a link outside the workspace: {0}",
+  须是本机目录内的一件网页: "Select a web page in a local folder",
+  网页草稿内容过大或无效: "The web page draft is too large or invalid",
+  网页不在可预览范围内: "The web page is outside the preview scope",
+  "文件超过 8 MB，不予读取": "Files larger than 8 MB can't be opened",
+  "二进制文件，不予读取": "Binary files can't be opened",
+  "{0} 已存在": "{0} already exists",
+  目标不是目录: "The target is not a folder",
+  不可将整个磁盘作为工作目录: "A whole drive can't be the working folder",
+  "工作目录必须是完整的绝对路径：{0}": "The working folder must be a full absolute path: {0}",
+  "工作目录必须是完整的绝对路径（须带盘符，如 D:\\项目）：{0}":
+    "The working folder must be a full absolute path (with a drive letter, e.g. D:\\Project): {0}",
+  "工作目录已不存在，请重新发送以重建，或另起对话":
+    "The working folder no longer exists. Send the message again to recreate it, or start a new chat.",
   "单个文件不超过 {0} MB": "Each file must be at most {0} MB",
   不能动卷宗根本身: "The Files root itself can't be changed",
   "卷宗里没有这一项：{0}": "No such item in Files: {0}",
+  "「{0}」此刻不是文件夹，与确认时不同": '"{0}" is no longer a folder. Review it and try again.',
+  "「{0}」此刻不是文件，与确认时不同": '"{0}" is no longer a file. Review it and try again.',
+  文档压缩结构不支持编辑: "This document's archive structure can't be edited",
+  "文档超过编辑上限（8 MB）": "This document exceeds the 8 MB editing limit",
+  "文档内部 XML 超过编辑上限": "The document's internal XML exceeds the editing limit",
+  此文件不能无损编辑: "This file can't be edited without changing its format",
+  "文件超过编辑上限（20 万字）": "This file exceeds the 200,000-character editing limit",
+  "此文件含特殊控制字符或混合换行，不能无损编辑":
+    "This file has control characters or mixed line endings and can't be edited without changing them",
+  只支持普通文件: "Only regular files are supported",
   名字无效: "Invalid name",
   夹不能挪进它自己里头: "A folder can't be moved into itself",
   "这一层已有「{0}」": '"{0}" already exists here',
@@ -2052,18 +2118,18 @@ var YAN_EN = {
   识顶栏: "The top bar",
   "右上一笔墨是用量：未设上限记所耗，设了便是余墨，随用随减，近前方浮出数目。其左一笔半染的圆相，点之明暗互换。接了游目，自页顶垂下一幅立轴；正放着曲子，垂下一缕墨线坠一小圆相，是听音。作答途中网络不稳而重试、上下文将满而整理时，输入框上方的工作条会说一声。":
     "The ink stroke at the top right is usage: with no limit it counts what's been spent; with a limit it shows tokens left, shrinking as you go, and hovering shows the number. The half-shaded circle to its left switches light and dark. With the browser on, a hanging scroll drops from the top of the page; while music plays, an ink thread with a small circle hangs down: that's Listen. When the network is shaky and a request is retried, or the context is nearly full and gets tidied, the status bar above the input box says so.",
-  "页面提示桥接未接通，多是桥接已退出（start.cmd 的窗口关了，或言.exe 起的桥接出错退了）。重新打开，下一回寄出时页面自会接上。":
-    "If the page says the bridge isn't connected, the bridge has most likely exited (the start.cmd window was closed, or the bridge started by 言.exe hit an error). Start it again and the page reconnects on the next send.",
+  "页面提示桥接未接通，多是桥接已退出（关掉了桥接窗口，或言.exe 起的桥接出错退了）。重新打开，下一回寄出时页面自会接上。":
+    "If the page says the bridge isn't connected, the bridge has most likely exited (its window was closed, or the bridge started by 言.exe hit an error). Start it again and the page reconnects on the next send.",
   "右下角「上下文」在作答中显示本答这一轮请求送出多少 token（接口每回一轮报的用量；一答之内撮要之后先按折叠后的估算更新，下一轮再校正），空闲时估下一问约送出多少，点之可撮要前文：此前的问答由模型撮要成一份（目标、事实、决定、改过的文件、待办），此后每一问只带这份撮要与其后的消息，页面上的记录仍在，只是折起。模型设置里填了上下文窗口，过七成半便自动撮要；没填则等接口回说放不下时再撮，想早些撮、省些墨，填小一点即可。":
     "“Context” at the bottom right shows how many tokens this answer's current request sends while a reply is streaming (as reported by the API each round; after the model folds earlier rounds it updates at once from the folded estimate, then corrects itself on the next round), and otherwise estimates how many the next message will send. Click it to summarize what came before. The model condenses the earlier exchange into one summary (goals, facts, decisions, changed files, to-dos), and from then on each message carries only that summary and what follows. The record on the page stays, just folded. If the model's context window is set, this happens automatically past 75%; if not, it waits until the API says the context won't fit. To summarize earlier and spend fewer tokens, set a smaller window.",
-  "首问之后模型自动拟题，略耗额度；手改过的标题不再覆盖。设置 → 通用可关。":
-    "After the first question the model writes a title, which costs a little quota; a title you've edited by hand is never overwritten. Turn this off in Settings → General.",
+  "首问之后模型自动拟题，略耗额度；手改过的标题不再覆盖。设置 → 专司可关。":
+    "After the first question the model writes a title, which costs a little quota; a title you've edited by hand is never overwritten. Turn this off in Settings → Roles.",
   "接口、余墨与思考": "APIs, token limits and thinking",
   "一个模型一张卡，接口、用量上限、思考档位与高级配置各自记着；输入框旁的模型菜单随时可换。":
     "Each model gets its own card that remembers its API, usage limit, thinking level and advanced settings; switch models any time from the menu beside the input box.",
-  三种接口: "Three API types",
-  "**OpenAI 兼容**：多数服务与中转站，走 chat/completions。**Anthropic**：走 Messages API。**ChatGPT 订阅**：点「登录」，在浏览器里以 ChatGPT 账号授权，不填 Key，用量记在订阅上，可在 ChatGPT 的设置中查看、设限。":
-    "**OpenAI-compatible**: most services and relays, via chat/completions. **Anthropic**: via the Messages API. **ChatGPT subscription**: click “Sign in” and authorize with your ChatGPT account in the browser. No key needed; usage counts against the subscription and can be viewed and capped in ChatGPT's settings.",
+  四种接口: "Four API types",
+  "**硅基流动**：地址已填好，填上自己的 API Key 即可。**OpenAI 兼容**：多数服务与中转站，走 chat/completions。**Anthropic**：走 Messages API。**ChatGPT 订阅**：点「登录」，在浏览器里以 ChatGPT 账号授权，不填 Key，用量记在订阅上，可在 ChatGPT 的设置中查看、设限。":
+    "**SiliconFlow**: the base URL is prefilled; just add your own API key. **OpenAI-compatible**: most services and relays, via chat/completions. **Anthropic**: via the Messages API. **ChatGPT subscription**: click “Sign in” and authorize with your ChatGPT account in the browser. No key needed; usage counts against the subscription and can be viewed and capped in ChatGPT's settings.",
   "「用量上限」留空即不限，顶栏只记所耗；设了便是余墨，随用随减，耗尽即止。调高上限或换一个模型，便可在原处续写。":
     "Leave “Usage limit” empty for no limit, and the top bar only counts what's spent. Set it and it becomes tokens left, shrinking as you go and stopping when it runs out. Raise the limit or switch models to continue where you left off.",
   "点顶栏那一笔墨，模型一栏顶上是一年的用量：一日一点，墨越浓、点越大，那天用得越多；今天圈一道朱，指上一点见当日主答、帮手、旁注、审查、生图各多少。拟题与整理前文算在主答里，生图记张数。点下面一类只看那一类，再点回到总量。":
@@ -2093,8 +2159,8 @@ var YAN_EN = {
   "指令在你的机器上、以你的权限执行，逐条可见。何时须经你首肯，由三档权限而定；沙箱在桥接一侧守护系统。":
     "Commands run on your machine with your permissions, and each one is visible. Which ones need your approval depends on the permission level; the sandbox guards the system from the bridge side.",
   三档权限: "Three permission levels",
-  "**问而后行**：明确只读的指令径行，其余逐条请示。**审而后行**：由桥接代审，寻常改动放行，只拦伤及系统、难以恢复者。**径行**：不再审查。输入框旁随时可换。":
-    "**Ask first**: recognized read-only commands run without asking; other commands require individual approval. **Auto-review**: the bridge reviews them, letting routine changes through and stopping only what would harm the system or be hard to undo. **Full auto**: no review. Switch any time beside the input box.",
+  "**问而后行**：明确只读的指令径行，其余逐条请示。**审而后行**：由桥接代审，寻常改动放行，只拦伤及系统、难以恢复者；设置 → 专司里开了审查，规则标疑的一步交另配的审查模型照你的原话再判，准了照做，驳了把理由交回主模型换路，不弹请示。**径行**：不再审查。输入框旁随时可换。":
+    "**Ask first**: recognized read-only commands run without asking; other commands require individual approval. **Auto-review**: the bridge reviews them, letting routine changes through and stopping only what would harm the system or be hard to undo; with review on under Settings → Roles, steps the rules flag go to a separate review model, judged against your own words: approved, they run; rejected, the reason goes back to the main model to try another way, with no prompt. **Full auto**: no review. Switch any time beside the input box.",
   "问而后行下从严：改动不出工作目录，机密文件不碰，动系统或直接外联的指令拦下，转请你定夺；机密的环境变量也不交给指令。审而后行与径行只守系统本身。总开关在设置 → 工具。":
     "Ask first is strict: changes stay inside the working folder, secret files are off limits, and commands that touch the system or connect out directly are stopped and passed to you; secret environment variables aren't given to commands either. Auto-review and Full auto only protect the system itself. The master switch is in Settings → Tools.",
   "指令规则是静态筛查。macOS 的问而后行在沙箱开启、系统支持时另限写盘；MCP 服务不受这层指令沙箱约束。":
@@ -2103,6 +2169,21 @@ var YAN_EN = {
     "**Anywhere** lets file tools use absolute paths outside their folder. **Folder only** limits them to the working folder or Files. With the sandbox on, Ask first always uses Folder only; otherwise the saved selection applies. This setting does not limit commands.",
   "作答时寄出键化为「止」：停下生成，桥接收束前台指令的进程树。已经挂上的后台指令与定时候照常。":
     "While the model answers, the send button becomes Stop. It stops generation and the bridge cleans up foreground command process trees. Already queued background commands and timers continue.",
+  "主答之外，各司一事的几位": "The few besides the main reply, each with a job",
+  "拟题、审查、生图这几件事，可各配一位专司；各自一份接口与 Key，不借模型栏里的那几份。":
+    "Titles, review and images can each have their own role, with its own API and key rather than borrowing the ones under Models.",
+  三张卡: "Three cards",
+  "设置 → 专司：拟题、审查、生图各一张卡；收起时一行只写职名与模型名（未配的不写），最右一粒朱点是开或已配、空圈是关或未配。点开先是开关，开了才铺开接口、地址、Key 与模型。":
+    "Settings → Roles: one card each for Titles, Review and Images. Collapsed, a card shows just the role name and model (none if unset), with a mark at the far right: a dot means on or configured, an empty ring means off or unset. Open it and the first row is the on/off switch; only when on do the API, base URL, key and model open up.",
+  "随这段对话的模型，只有开关。开着时，首问发出后模型自动拟题，略耗额度；手改过的标题不再覆盖。":
+    "Uses this conversation's own model; it has only a switch. When on, the model writes a title after the first question, costing a little quota; a title you've edited by hand is never overwritten.",
+  "审而后行里，规则标疑的一步交它照你的原话再判：只看你说过的话、图里的目标与守、将要做的那一步，不看工具输出与主模型的话。两步判：先给准或疑，疑了再写理由。准了照做；驳了把理由交回主模型叫它换路，不弹请示；一答里连驳三回或共二十回，停这一答。可另填接口、地址、Key 与模型，也可走 ChatGPT 订阅的登录账号。未开审查时照规则；审查不可用时，已送审的标疑一步不执行（只因越界的照原规则）。":
+    "Under Auto-review, steps the rules flag are judged by this role against your own words: it sees only what you've said, the goals and keeps in the intent, and the step about to happen — not tool output or the main model's words. It answers in two steps: first a plain pass or doubt, and on doubt a reason. Approved, the step runs; rejected, the reason goes back to the main model to try another way, with no prompt; three rejections in a row or twenty in all stop that reply. It can use its own API, base URL, key and model, or the signed-in ChatGPT account. With review off, the rules apply; when review is unavailable, a flagged step already sent to it doesn't run (a step flagged only for leaving the folder falls back to the original rules).",
+  "专司各自记一份接口与 Key，不与模型栏共用：同一份发，会挤掉主答的提示缓存，也给本机模型多添一路并发。":
+    "Each role keeps its own API and key, apart from Models: sending with the same profile would crowd out the main reply's prompt cache and add another concurrent stream to a local model.",
+  "接口可选硅基流动或 OpenAI 兼容（/images/generations），填好地址、Key 并选定模型。配好了，主模型才拿得到生图工具：画好的图存进卷宗（行里是工作目录），挂在那一步上，正文引它的文件名就地画出。":
+    "Pick SiliconFlow or an OpenAI-compatible API (/images/generations), fill in the base URL and key, and pick a model. Only then does the main model get the image tool: finished images go into Files (the working folder for an agent), attached to that step, and a filename cited in the reply draws the image in place.",
+  "只生图，不改图，也不作视频。": "Draws images only — no editing, image-to-image or video.",
   卷宗附件: "Files and attachments",
   "附件的来路，成品的归处": "Where attachments come from, where outputs go",
   "附件随一问送出；卷宗是跨对话的书架，常用文件收存于此。":
@@ -2158,13 +2239,16 @@ var YAN_EN = {
   "一项拆开还有许多步，便是模块，细项归在它里面，至多两层。里面都立住了，模块才算立住。卡片上的图只画一层，模块带「里面已立几项 ›」，点开钻入。手上的一步不挂在任何一项之下、孤悬于全局的，模型写不进去，须归入它所服务的模块。":
     "An item that breaks down into many steps is a module, with its details inside, at most two levels deep. A module is settled only when everything inside it is. The card's graph shows one level at a time; a module shows how many items inside are settled, with a › to drill in. The model can't add a loose step that hangs under nothing at the top level; it has to go into the module it serves.",
   凭据与待复核: "Evidence and rechecks",
-  "一项标成立时，记下它所凭的：文件、目录（`dir:`），或一条指令的输出（`cmd:`，如部署状态、依赖版本）。此后凭据变了——无论这一答改的、别的对话改的，还是你亲手改的——它便转为待复核，往上牵连的几项一并显出。同一项一答之内来回被打回三次，模型会收到一句「相持」。":
-    "When an item is marked settled, what backs it is recorded: files, folders (`dir:`), or a command's output (`cmd:`, such as a deployment status or dependency version). If that evidence later changes, whether by this reply, another conversation or your own hand, the item turns to needs recheck, and the items above it that depend on it show it too. If the same item is knocked back three times within one reply, the model is told it's at a stalemate.",
+  "一项标成立时，记下它所凭的：文件、目录（`dir:`）、探针（`cmd:`，一条指令的输出，如部署状态、依赖版本），或测试（`test:`，一条指令过没过，只看退出码）。此后凭据变了——无论这一答改的、别的对话改的，还是你亲手改的——它便转为待复核，往上牵连的几项一并显出。同一项一答之内来回被打回三次，模型会收到一句「相持」。":
+    "When an item is marked settled, what backs it is recorded: files, folders (`dir:`), probes (`cmd:`, a command's output such as a deployment status or dependency version), or tests (`test:`, whether a command passes, judged only by its exit code). If that evidence later changes, whether by this reply, another conversation or your own hand, the item turns to needs recheck, and the items above it that depend on it show it too. If the same item is knocked back three times within one reply, the model is told it's at a stalemate.",
   "问而后行里，指令凭据只自动跑明确只读的；其余不跑，也不据它判。":
     "Under Ask first, only clearly read-only command evidence runs automatically; the rest isn't run and isn't used to judge.",
   "假定、弃与根": "Assumptions, drops and roots",
   "做不到、或借外部结论的一项可标「假定」，写明出处，算作已立，卡片上记着借了几条。走过不通的路标「弃」，留作记号，免得再走一遍；方案改了、写错了的，模型整项撤去，只留一笔痕。根立起时记下你那一问的原话，即「原问」；要改根的说法，直接告诉模型；改了留痕，你那句话也随原问一起附着。":
     "An item that can't be done, or that borrows an outside conclusion, can be marked assumed, with its source written down; it counts as settled, and the card notes how many are borrowed. A path that proved a dead end is marked dropped and kept as a marker so it isn't tried again; an item from a changed plan or written by mistake is removed outright, leaving only a trace in the history. When a root is set, your question is recorded word for word as the original question. To reword a root, just tell the model; the change is logged and your words are kept alongside the original question.",
+  "守（钩子）": "Keeps (hooks)",
+  "按任务设、一直要守的条件（「改完收尾前测试要过」「对外接口不改」），可在图里标作「守」：不上图、不计进度，立时记下你那一问的原话。限某类动作的，在守上写 `on`——一条正则，比将要做的一步：指令原文、文件路径、网址或工具名。挂了 `test:` 的先跑这条测试，不过就不做；没挂的即禁令，对上就不做；标了 `ask` 的还要请你批，不论档位。只限结果的，凭据挂 `test:`：哪一答动过手，收尾前重跑，不过就拦一次，让模型接着改。拦下的记「守拦下 · 名字」；要撤，让模型撤了它。":
+    "Conditions that must hold for the whole task (“tests pass before you finish”, “the public API doesn't change”) can be marked as keeps in the intent: off the graph, not counted in progress, recording your words from the question that set them. For a limit on a kind of action, write `on` on the keep — a regex matched against the step about to happen: the command text, file path, URL or tool name. With `test:`, that test runs first and a failure stops the step; without one it is a ban that stops matching steps; marked `ask`, it also asks you first, whatever the permission level. For a limit on the result, attach `test:` as evidence: in any reply that touched anything, the test reruns before finishing and a failure holds the reply once so the model keeps working. Blocked steps show “守拦下 · name”; to lift a keep, tell the model to remove it.",
   收尾前对照: "Checking before finishing",
   "这一答动过图，模型说完要收尾时会被拦一次：摆出此刻的图、这一答里转待复核过的几项、改了而无凭据罩着的文件，请它对照原问自判能否收尾。只拦一次，拦完即放。":
     "If a reply touched the intent, the model is held once when it tries to finish: it's shown the current intent, the items that turned to needs recheck during this reply, and changed files no evidence covers, and asked to judge against the original question whether it can finish. It's held only once, then let go.",
@@ -2182,13 +2266,13 @@ var YAN_EN = {
   "开发服务器、长时间的构建与训练，执事挂到后台（编号 bg1、bg2…），先看几秒输出便可收尾；目录不因此锁住，别的指令照常执行。":
     "Dev servers, long builds and training runs: the agent puts them in the background (numbered bg1, bg2…), watches a few seconds of output, then can finish. The folder isn't locked, and other commands run as usual.",
   约个时刻: "Setting a time",
-  "「明早九点看 PR 有没有回复」「每天清早理一遍 issue」：执事用 set_timer 约下时刻（编号 t1、t2…），到点叫醒自己；时刻记在桥接，不占进程，重启 start.cmd 后照旧，错过的补叫并注明迟了多久。":
-    "“Check for PR replies at 9 tomorrow morning”, “Go through the issues every morning”: the agent sets a time with set_timer (numbered t1, t2…) and is woken when it arrives. Times are kept by the bridge without a process of their own, survive restarting start.cmd, and missed ones fire late with a note of how late.",
+  "「明早九点看 PR 有没有回复」「每天清早理一遍 issue」：执事用 set_timer 约下时刻（编号 t1、t2…），到点叫醒自己；时刻记在桥接，不占进程，重启桥接后照旧，错过的补叫并注明迟了多久。":
+    "“Check for PR replies at 9 tomorrow morning”, “Go through the issues every morning”: the agent sets a time with set_timer (numbered t1, t2…) and is woken when it arrives. Times are kept by the bridge without a process of their own, survive a bridge restart, and missed ones fire late with a note of how late.",
   事毕叫醒: "Woken when done",
   "指令结束、时刻到了，即报给这段对话：只剩等它，便另起一答，细线上写「后台「起服务」已结束」「候「看 PR 回复」到点」——引号里是执事起它时那句白话；执事尚在忙别的，则于回合之间递上，行迹里落一小步「回报」。书眉的漏列着所有在等的：后台写已跑多久，定时写几时到。":
     "When a command ends or a time arrives, the conversation is told. If it was only waiting for that, a new reply starts with a thin line such as “Background “start server” finished” or “Timer “check PR replies” is due”, quoting the plain words the agent used when it started it. If the agent is busy with something else, it's handed over between rounds as a small “reported” step under Steps. The hourglass in the header lists everything waiting: background jobs show how long they've run, timers when they're due.",
-  "页面关着时到的，待页面再开便报到。桥接退出（关掉 start.cmd、关机）后台指令随之结束，执事会被叫醒、自行定夺要不要重开；按「止」只停生成，后台照跑、约好的时刻照旧；要撤，跟执事说一声。":
-    "Anything that arrives while the page is closed is reported when it opens again. When the bridge exits (start.cmd closed, the machine shut down), background commands end with it; the agent is woken and decides whether to restart them. Stop only halts generation: background jobs keep running and timers stay set. To cancel them, tell the agent.",
+  "页面关着时到的，待页面再开便报到。桥接退出（关掉桥接窗口、关机）后台指令随之结束，执事会被叫醒、自行定夺要不要重开；按「止」只停生成，后台照跑、约好的时刻照旧；要撤，跟执事说一声。":
+    "Anything that arrives while the page is closed is reported when it opens again. When the bridge exits (its window closed, the machine shut down), background commands end with it; the agent is woken and decides whether to restart them. Stop only halts generation: background jobs keep running and timers stay set. To cancel them, tell the agent.",
   为专事定一套做法: "A setup for a particular job",
   "将提示词、工具、MCP 服务、模型与权限合为一套，选用即全部换上。":
     "Bundle a prompt, tools, MCP servers, a model and a permission level into one preset; picking it switches all of them at once.",
@@ -2196,8 +2280,8 @@ var YAN_EN = {
   "设置 → 预设 → 新添：命名，再写一段提示词——所任何职、所司何事、答以何种风格。提示词列于系统提示之首。":
     "Settings → Presets → New: give it a name, then write a prompt: the role it plays, what it handles, the style it answers in. The prompt goes at the top of the system prompt.",
   择工具: "Choosing tools",
-  "工具按组勾选：联网、计算、指令与文件、翻文档、请示、记忆与旧谈、差遣；已接入 MCP 的，再择定所用服务。全数勾选即为「全给」，日后新添者亦随之给出。":
-    "Tools are ticked by group: web, compute, commands and files, documents, asking you, memory and past chats, subagents; with MCP connected, also pick which servers to use. Ticking everything means all tools, including ones added later.",
+  "工具按组勾选：联网、计算、生图、指令与文件、翻文档、请示、记忆与旧谈、差遣；已接入 MCP 的，再择定所用服务。全数勾选即为「全给」，日后新添者亦随之给出。":
+    "Tools are ticked by group: web, compute, images, commands and files, documents, asking you, memory and past chats, subagents; with MCP connected, also pick which servers to use. Ticking everything means all tools, including ones added later.",
   "工具愈少，每一问所负的定义愈轻；只作对谈的预设，工具可一概不选。":
     "The fewer the tools, the lighter the definitions each message carries; a preset just for chatting can have no tools at all.",
   "输入框旁的模型菜单中多出「预设」一栏，指上即浮出，点选即换上，模型按钮上标其名。预设若带模型或权限，一并换上。不选即为本色。":
@@ -2287,8 +2371,8 @@ var YAN_EN = {
   "默认为 `~/.yan/`：`对话/` 一段一个文件，`卷宗/` 收成品与存入的文件，`附件/` 存附件原件，`配置.json` 记设置、模型（含 API Key）、记忆与草稿。数个浏览器共用这一份。":
     "By default `~/.yan/`: `对话/` holds one file per conversation, `卷宗/` holds outputs and files you saved, `附件/` holds original attachments, and `配置.json` holds settings, models (including API Keys), memory and drafts. Several browsers share this one copy.",
   桥接: "Bridge",
-  "start.cmd 起的是本机桥接，只监听 127.0.0.1：转发模型请求，代行指令与文件，守着后台指令。联网检索与读取网页时，拒绝访问本机与内网地址。":
-    "start.cmd starts the local bridge, which listens only on 127.0.0.1: it forwards model requests, runs commands and file operations, and looks after background commands. Web search and page reading refuse local and private network addresses.",
+  "本机桥接只监听 127.0.0.1：转发模型请求，代行指令与文件，守着后台指令。联网检索与读取网页时，拒绝访问本机与内网地址。":
+    "The local bridge listens only on 127.0.0.1: it forwards model requests, runs commands and file operations, and looks after background commands. Web search and page reading refuse local and private network addresses.",
   迁移: "Moving",
   "设置 → 通用 → 存储位置，填一目录，整份拷至其下，旧处原样保留；那里已有言的数据则直接用它。":
     "Settings → General → Storage location: enter a folder and everything is copied there, leaving the old location as it was; if the folder already has Yan data, that data is used.",
@@ -2320,7 +2404,7 @@ var YAN_EN = {
   "以下开源库随项目本地分发，不加载任何在线资源；许可全文见 vendor 目录。":
     "These open-source libraries ship with the project and nothing is loaded online; full licenses are in the vendor folder.",
   开源库: "Open-source libraries",
-  "只需 Node.js 22 或更高版本，无需安装依赖。": "Needs only Node.js 22 or later; no dependencies to install.",
+  "只需 Node.js 22.2 或更高版本，无需安装依赖。": "Needs only Node.js 22.2 or later; no dependencies to install.",
   // ---- 欢迎页（问候另写在 src/06-mode-welcome/10-welcome.js；推荐语里留给人填的写在方括号里） ----
   "以目录为案，言起而事行": "Work in a folder: plan, edit, run",
   "这一问将归入「{0}」": 'This message goes into "{0}"',
@@ -2390,6 +2474,19 @@ var YAN_EN = {
   "正在写回名册…": "Saving roster…",
   "名册已写回": "Roster saved",
   "正在写回记事…": "Saving notes…",
-  "记事已写回": "Notes saved"
+  "记事已写回": "Notes saved",
+  "给{0}发消息": "Message {0}",
+  "回到 Agent 对话": "Back to Agent chat",
+  "Agent 对话": "Agent chat",
+  "等待你批准": "Waiting for your approval",
+  "正在执行": "Running",
+  "统筹差事": "Coordinating tasks",
+  "「{0}」的历史对话": "Past conversations with {0}",
+  "未知发件人": "Unknown sender",
+  "查看双方往来": "View correspondence",
+  "已发消息给": "Sent to",
+  "收到消息：": "From:",
+  "本方": "This side",
+  "往来消息": "Correspondence"
 };
 if (typeof module === "object") module.exports = YAN_EN;

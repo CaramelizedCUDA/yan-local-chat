@@ -9,12 +9,13 @@ import re
 import textwrap
 import time
 import urllib.parse
-import urllib.request
+
+from readme_github_api import request_json
 
 AGENT_ACCOUNT = "Agent-Yan"
 # The project, its agent profile and Tianlai are not showcased upstream work.
 # The maintainer is not an attribution identity; other authors remain eligible.
-EXCLUDED_REPOS = ("Master-Norna/yan", "Agent-Yan/Agent-Yan", "Master-Norna/tianlai")
+EXCLUDED_REPOS = ("yan-systems/yan", "Agent-Yan/Agent-Yan", "Master-Norna/tianlai")
 INTERNAL_REPOS = {repo.lower() for repo in EXCLUDED_REPOS}
 DEST = pathlib.Path("assets/readme")
 SVG_HEAD = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 850 326\" role=\"img\" aria-label=\"Upstream contributions\"><style>.card{fill:#fcfbf9;stroke:#e4ded4}.project{fill:#49433d;font:600 13px Arial,sans-serif}.num{fill:#978576;font:11px Arial,sans-serif}.prtitle{fill:#48443e;font:12px Arial,sans-serif}.owner{fill:#978576;font:10px Arial,sans-serif}.fade{stop-color:#fff}.still{display:none}@media(prefers-color-scheme:dark){.card{fill:#1c2025;stroke:#383d45}.project{fill:#e5e0d9}.num,.owner{fill:#bba191}.prtitle{fill:#c7c8c9}.fade{stop-color:#0d1117}}@media(prefers-reduced-motion:reduce){.moving{display:none}.still{display:inline}}</style><defs><clipPath id=\"window\"><rect width=\"850\" height=\"326\"/></clipPath><linearGradient id=\"left\"><stop class=\"fade\" offset=\"0\" stop-opacity=\"1\"/><stop class=\"fade\" offset=\"1\" stop-opacity=\"0\"/></linearGradient><linearGradient id=\"right\"><stop class=\"fade\" offset=\"0\" stop-opacity=\"0\"/><stop class=\"fade\" offset=\"1\" stop-opacity=\"1\"/></linearGradient>"
@@ -30,17 +31,15 @@ EXCLUDE_PROJECT = "".join(f" -repo:{repo}" for repo in EXCLUDED_REPOS)
 CLA = re.compile(r"^(sign the cla|cla signature)", re.I)
 
 
+ATTEMPTS = 4
+
+
 def api(path, **params):
+    """One GET, with the shared GitHub retry policy."""
     url = "https://api.github.com/" + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    request = urllib.request.Request(url, headers={
-        "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    })
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    return request_json(url, os.environ["GITHUB_TOKEN"], attempts=ATTEMPTS)
 
 
 INCOMPLETE_ATTEMPTS = 3

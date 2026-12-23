@@ -53,6 +53,9 @@ const work = {
   /** @type {string} */
   renaming: "",
   renameSaving: false,
+  // 每一趟「新建 / 改名」各领一个号：回执回来只清自己那一趟的标记。
+  // 不认号的话，先前那一趟迟到的回执会把后来这一趟刚立起的标记抹掉（见 workDropInlineTicket）
+  inlineTicket: 0,
   searchDir: "",
   /** 画着的是哪一副样子（""/list/empty）：壳子只在换样子时重画 */
   rev: 0
@@ -61,6 +64,9 @@ const work = {
 // 编辑稿留在本页内存，切换页签、浏览器、对话不会抹去未保存的字。
 /** @type {Map<string, {scope:{workdir:string,path:string,roam:boolean}, base:string, text:string, sig:string, saving:boolean, sent?:string, office?:{parts:Record<string,string>, extension:string, original:string, preview:Awaited<ReturnType<typeof officeInlinePreview>>, position?:ReturnType<typeof workCapturePosition>}}>} */
 const workDrafts = new Map();
+// 改名在回执到达之前保有源、目的路径及原稿对象的归属。未存的稿会跨根保留，故不把这份归属随视图清空。
+const workMoves = new Set();
+const workOpened = new WeakMap();
 /** @type {Map<string, ReturnType<typeof workCapturePosition>>} */
 const workPositions = new Map();
 /** @type {Set<string>} */
@@ -287,7 +293,9 @@ function workRenderTextEditor(tab, draft, trigger = null, note = "") {
 }
 function workRenderTableEditor(tab, draft, trigger = null) {
   const split = fileExtension(tab.path) === "tsv" ? "\t" : ",",
-    parsed = scanDelimited(draft.text, split),
+    // 记录跨度取自打开时的原文：之后正文改短改长，再拿旧跨度切新正文就全错位了
+    source = draft.text,
+    parsed = scanDelimited(source, split),
     rawRows = parsed.rows.length ? parsed.rows : [[""]],
     cols = Math.max(1, ...rawRows.map(row => row.length));
   if (rawRows.length > 800 || cols > 50 || rawRows.length * cols > 10000) {
@@ -295,6 +303,7 @@ function workRenderTableEditor(tab, draft, trigger = null) {
   }
   const rows = rawRows.map(row => Array.from({ length: cols }, (_, i) => row[i] ?? "")),
     originals = parsed.rows.map((row, r) => ({
+      index: r,
       raw: parsed.spans[r] ? draft.text.slice(parsed.spans[r][0], parsed.spans[r][1]) : "",
       // 原行本来有几列：画面把每行补齐到等宽，但补齐只是显示的事，写回时不能凭空长出尾部的空列
       width: row.length,
@@ -308,18 +317,21 @@ function workRenderTableEditor(tab, draft, trigger = null) {
       draft.text = "";
       return workPaintTabs();
     }
-    const lines = rows.map((row, r) => {
+    const entries = rows.map((row, r) => {
       const orig = originals[r];
       // 新添的行照当前表格宽度写满；本来就在文件里的行，末尾新补出来的空格不算数据，丢掉。
       // 但至少留到原行本来有的列：原行末列是空的（如 "a,b,"）也得保住，那一列在原文里是有的
-      if (!orig) return serializeDelimitedRow(row, split);
+      if (!orig) return { index: -1, text: serializeDelimitedRow(row, split) };
       let end = row.length;
       while (end > orig.width && row[end - 1] === "") end--;
       const cells = end === row.length ? row : row.slice(0, end);
-      if (orig.key === JSON.stringify(cells)) return orig.raw;
-      return serializeDelimitedRow(cells, split);
+      return {
+        index: orig.index,
+        text: orig.key === JSON.stringify(cells) ? orig.raw : serializeDelimitedRow(cells, split)
+      };
     });
-    draft.text = lines.join("\n") + (parsed.trailingNewline ? "\n" : "");
+    // 逐条接回原文而不是 join("\n")：记录之间的物理空行、记录内的换行与原换行风格都留着
+    draft.text = rebuildDelimited(source, parsed.spans, entries, parsed.trailingNewline);
     workPaintTabs();
   };
   const render = (focusAt = null) => {
@@ -384,7 +396,12 @@ function workRenderTableEditor(tab, draft, trigger = null) {
       if (action === "add-col") {
         colCount += 1;
         for (const row of rows) row.push("");
-        originals.length = 0;
+        // 列变了，每行都要重新序列化；但仍按原记录定位，记录之间的空行不吃掉
+        originals.forEach((orig, r) => {
+          if (!orig) return;
+          orig.width = rows[r].length;
+          orig.key = null;
+        });
         syncText(true);
         return render({ r: Math.min(activeRow, rows.length - 1), c: colCount - 1 });
       }
@@ -399,7 +416,11 @@ function workRenderTableEditor(tab, draft, trigger = null) {
         const at = Math.min(activeCol, colCount - 1);
         colCount -= 1;
         for (const row of rows) row.splice(at, 1);
-        originals.length = 0;
+        originals.forEach((orig, r) => {
+          if (!orig) return;
+          orig.width = rows[r].length;
+          orig.key = null;
+        });
         syncText(true);
         return render({ r: Math.min(activeRow, rows.length - 1), c: Math.min(at, colCount - 1) });
       }
@@ -430,6 +451,85 @@ function workRenderMarkdownBlockHtml(tok, raw, hasLinks) {
   } catch {
     return renderMarkdown(raw);
   }
+}
+// 一格原文的竖线是不是转义出来的（前面连着奇数个反斜杠）
+function tableRowEscaped(line, at) {
+  let count = 0;
+  for (let i = at - 1; i >= 0 && line[i] === "\\"; i--) count++;
+  return count % 2 === 1;
+}
+// GFM 表格行里每一格在原文中的区间：掐掉首尾的竖线与两侧空白。
+// 写回时只换改到的那一格——渲染只显示表头那么多列，原文里多出来的格不能被顺手丢掉。
+function tableRowCells(line) {
+  const cells = [];
+  const span = (from, to) => {
+    let start = from,
+      end = to;
+    while (start < end && (line[start] === " " || line[start] === "\t")) start++;
+    while (end > start && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+    return { start, end, text: line.slice(start, end) };
+  };
+  let from = 0;
+  while (from < line.length && (line[from] === " " || line[from] === "\t")) from++;
+  if (line[from] === "|") from++;
+  let to = line.length;
+  while (to > from && (line[to - 1] === " " || line[to - 1] === "\t")) to--;
+  if (to > from && line[to - 1] === "|" && !tableRowEscaped(line, to - 1)) to--;
+  let start = from;
+  for (let i = from; i < to; i++) {
+    if (line[i] !== "|" || tableRowEscaped(line, i)) continue;
+    cells.push(span(start, i));
+    start = i + 1;
+  }
+  cells.push(span(start, to));
+  return cells;
+}
+// 一格文字写回原文：竖线一律转义；前面已经连着反斜杠的照数补齐成偶数，不然读回来会被当成转义、吃掉这一格；
+// 末尾落单的反斜杠同样成对写，免得它把这一格后面的竖线一起吃掉
+function tableCellText(value) {
+  const text = String(value ?? "");
+  let out = "";
+  for (const ch of text) {
+    if (ch !== "|") {
+      out += ch;
+      continue;
+    }
+    let back = 0;
+    while (out.endsWith("\\")) {
+      out = out.slice(0, -1);
+      back++;
+    }
+    out += "\\".repeat(back + (back % 2)) + "\\|";
+  }
+  let tail = 0;
+  while (out.endsWith("\\")) {
+    out = out.slice(0, -1);
+    tail++;
+  }
+  return out + "\\".repeat(tail + (tail % 2)) || " ";
+}
+// 把一格的新文字放回这一行：原有的格只换这一格，别格原样；原文没有这一格（渲染时补齐出来的空格子）就在行尾补齐，
+// 中间缺几格补几格——只补一格会把这一格挤到前面几列去
+function replaceTableCell(line, cells, c, value) {
+  const text = tableCellText(value);
+  const cell = cells[c];
+  if (cell) {
+    const next = line.slice(0, cell.start) + text + line.slice(cell.end);
+    return { line: next, cells: tableRowCells(next) };
+  }
+  const body = line.replace(/\s*$/, ""),
+    tail = body.endsWith("|") && !tableRowEscaped(body, body.length - 1),
+    pads = " |".repeat(Math.max(0, c - cells.length)),
+    next = tail ? `${body}${pads} ${text} |` : `${body}${pads} | ${text}`;
+  return { line: next, cells: tableRowCells(next) };
+}
+// 改 Markdown 表格里的一格，返回整块的新原文：只替换那一格（含需要时补出的一格），别的行、别格一字不动。
+// 对不上原文（那一行不在块里）返回 null，调用处不写回。
+function editMarkdownTableCell(text, r, c, value) {
+  const lines = text.split("\n"),
+    at = r === 0 ? 0 : r + 1;
+  if (lines[at] === undefined) return null;
+  return lines.map((line, i) => (i === at ? replaceTableCell(line, tableRowCells(line), c, value).line : line)).join("\n");
 }
 function workRenderMarkdownEditor(tab, draft, trigger = null) {
   if (!window.marked) return workRenderTextEditor(tab, draft, trigger);
@@ -478,12 +578,6 @@ function workRenderMarkdownEditor(tab, draft, trigger = null) {
     const table = block.querySelector("table");
     if (!table || tok.type !== "table") return;
     const matrix = [tok.header.map(c => c.text), ...tok.rows.map(r => r.map(c => c.text))],
-      lines = draft.text.slice(Number(block.dataset.mdStart), Number(block.dataset.mdEnd)).split("\n"),
-      sepLine =
-        lines[1] ||
-        `| ${Array(matrix[0]?.length || 1)
-          .fill("---")
-          .join(" | ")} |`,
       rows = [...table.querySelectorAll("tr")];
     rows.forEach((tr, r) => {
       [...tr.children].forEach((cellEl, c) => {
@@ -519,11 +613,12 @@ function workRenderMarkdownEditor(tab, draft, trigger = null) {
         cell.addEventListener("input", () => {
           const val = cell.textContent.replace(/[\u0000-\u001f]/g, " ");
           if (val !== cell.textContent) cell.textContent = val;
+          const s = Number(block.dataset.mdStart),
+            e = Number(block.dataset.mdEnd),
+            // 只换这一格：整表从显示矩阵重建会把表头之外多出来的格、别格的行内格式一并抹掉
+            nextRaw = editMarkdownTableCell(draft.text.slice(s, e), r, c, val);
+          if (nextRaw == null) return;
           matrix[r][c] = val;
-          const formatRow = row => `| ${row.map(v => String(v || "").replace(/(?<!\\)\|/g, "\\|") || " ").join(" | ")} |`,
-            nextRaw = [formatRow(matrix[0]), sepLine, ...matrix.slice(1).map(formatRow)].join("\n"),
-            s = Number(block.dataset.mdStart),
-            e = Number(block.dataset.mdEnd);
           draft.text = draft.text.slice(0, s) + nextRaw + draft.text.slice(e);
           shiftAfter(block, nextRaw.length - (e - s));
           workPaintTabs();
@@ -629,6 +724,36 @@ function workRenderMarkdownEditor(tab, draft, trigger = null) {
   }
   workRestorePosition(workPositions.get(tab.path));
 }
+// 一段 JSON 里的数字能不能原样转成 JS 数：大整数、长小数一转就变，整份 parse 再 stringify 会把没动过的值也改写。
+// 只扫字符串之外的数字；写成 1.0、1e3 这类转不回原样的也算「不能」
+function jsonNumbersExact(text) {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      for (i += 1; i < text.length; i++) {
+        if (text[i] === "\\") i += 1;
+        else if (text[i] === '"') break;
+      }
+      continue;
+    }
+    if (ch !== "-" && !(ch >= "0" && ch <= "9")) continue;
+    let end = i + 1;
+    while (end < text.length && /[0-9eE+.\-]/.test(text[end])) end++;
+    const raw = text.slice(i, end);
+    if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) continue;
+    i = end - 1;
+    if (/^-?\d+$/.test(raw)) {
+      // -0 一转就成了 0：JSON 里存不住它的符号，整份 parse 再 stringify 会悄悄改写
+      if (raw === "-0") return false;
+      try {
+        if (BigInt(raw) !== BigInt(Number(raw))) return false;
+      } catch {
+        return false;
+      }
+    } else if (String(Number(raw)) !== raw) return false;
+  }
+  return true;
+}
 function workRenderNotebookEditor(tab, draft, trigger = null) {
   let book;
   try {
@@ -639,6 +764,9 @@ function workRenderNotebookEditor(tab, draft, trigger = null) {
   if (!book || typeof book !== "object" || !Array.isArray(book.cells) || book.cells.length > 200) {
     return workRenderTextEditor(tab, draft, trigger);
   }
+  // 整份 parse 再 stringify 会把没动过的数字重新写一遍：大整数一转就少一截。保不了真就只给源码编辑
+  if (!jsonNumbersExact(draft.text))
+    return workRenderTextEditor(tab, draft, trigger, t("笔记本里有 JS 不能精确表示的数字，已切换源码编辑"));
   const indentMatch = /\n([ \t]+)"cells"/.exec(draft.text),
     indent = indentMatch ? indentMatch[1] : 1,
     trailing = /\n$/.test(draft.text) ? "\n" : "";
@@ -787,6 +915,7 @@ async function workToggleEditor(path = "") {
   // 借看的回包可能迟到：只对点它时的那一份进编辑，期间切到了别处就作罢
   if (path && workPathKey(tab.path) !== workPathKey(path)) return;
   const draft = workDrafts.get(tab.path);
+  if (!draft && workMovePending(tab.path)) return toast(t("路径正在改名，请稍候"));
   if (draft) {
     if (draft.saving) return;
     if (!(await workLeaveDraft(tab))) return;
@@ -796,12 +925,25 @@ async function workToggleEditor(path = "") {
     await workActivate(work.active);
     return;
   }
-  const scope = { workdir: work.root, path: tab.path, roam: false };
+  const scope = { workdir: work.root, path: tab.path, roam: false },
+    rootRev = work.rootRev,
+    revision = viewerRevision;
+  // 改名会原地改页签的 path，同一张签不等于同一份读取请求。借看别件也不一定换签。
+  // 只为当时的路径、根与预览装编辑稿，否则旧 scope 会让新名字下的稿一直保存失败。
+  const stillOpening = () =>
+    work.open &&
+    work.rootRev === rootRev &&
+    work.root === scope.workdir &&
+    viewerRevision === revision &&
+    work.tabs[work.active] === tab &&
+    tab.path === scope.path &&
+    !workMovePending(scope.path) &&
+    !workDrafts.has(scope.path);
   try {
     const extension = fileExtension(tab.path),
       office = ["docx", "xlsx", "odt", "ods"].includes(extension);
     const data = await bridge("/api/work/read", { ...scope, editor: office ? "office" : true }, AbortSignal.timeout(8000));
-    if (!work.open || work.tabs[work.active] !== tab || workDrafts.has(tab.path)) return;
+    if (!stillOpening()) return;
     if (typeof data.sig !== "string" || !data.sig) throw Error(t("取回失败"));
     workRememberPosition();
     if (office) {
@@ -809,7 +951,7 @@ async function workToggleEditor(path = "") {
         text = JSON.stringify(fields.map(field => field.value)),
         reader = await viewerReader({ file: tab.path }),
         preview = await officeInlinePreview(reader, tab.path.split("/").pop(), data.parts, extension, fields);
-      if (!work.open || work.tabs[work.active] !== tab || workDrafts.has(tab.path) || viewerHost !== "stage") return;
+      if (!stillOpening() || viewerHost !== "stage") return;
       const position = workPositions.get(tab.path) || workCapturePosition();
       workDrafts.set(tab.path, {
         scope,
@@ -828,7 +970,7 @@ async function workToggleEditor(path = "") {
     workActivate(work.active);
     $("#fileViewerStage .work-file-editor")?.focus({ preventScroll: true });
   } catch (error) {
-    toast(t`打开失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+    if (stillOpening()) toast(t`打开失败：${errorDetail(error, 120)}`);
   }
 }
 // 有未存的稿要离开（退出编辑、叉掉页签）：问「存还是弃」——点别处即留下接着改。
@@ -852,8 +994,25 @@ async function workLeaveDraft(tab) {
 }
 // 冲突（原件在编辑期间被改过）：保存照旧不放宽覆盖，但得给出口，不然稿在手里、新版看不见、也拿不走。
 // 两条路：并排对照磁盘上的新版，或把草稿复制走。两个都不是覆盖，原文件一个字节不动。
-/** @param {any} tab @param {any} draft */
-async function workStaleExit(tab, draft) {
+/** @param {any} tab @param {any} draft @param {{ missing?: boolean }} [data] */
+async function workStaleExit(tab, draft, data = {}) {
+  // 原件已经被外面删掉：这不是「被改过」。写回去会凭空造出一个人已经删掉的文件，对照两版也无从取回，
+  // 所以照实说，只留走得通的那条既有出路——把草稿复制走（办公文档的草稿是一组字段值，只能留在页签上）
+  if (data.missing) {
+    if (draft.office) {
+      toast(t("原文件已不在了，未写入；草稿还在这一页签上"));
+      return;
+    }
+    const keep = await askConfirm({
+      title: t("原文件已不在了"),
+      body: t("磁盘上找不到这一份，草稿没有写出去。可以先把草稿复制走。"),
+      ok: t("复制草稿"),
+      cancel: t("留着草稿"),
+      danger: false
+    });
+    if (keep === true) await copyAndSay(draft.text, { ok: t("草稿已复制"), fail: t("复制失败，草稿还在") });
+    return;
+  }
   if (draft.office) {
     // 办公文档的草稿是一组字段值，没法摊成两边对照的红绿；指一条能走到新版的路
     toast(t("原文件已被修改，未覆盖；草稿还在，关掉这一页签时选「放弃」再打开即载入新版"));
@@ -883,7 +1042,7 @@ async function workStaleExit(tab, draft) {
     disk = await bridge("/api/work/read", { ...draft.scope, editor: true }, AbortSignal.timeout(8000));
   } catch (error) {
     if (!stayed()) return;
-    toast(t`读取磁盘版本失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+    toast(t`读取磁盘版本失败：${errorDetail(error, 120)}`);
     return;
   }
   if (!stayed()) return;
@@ -937,6 +1096,7 @@ async function workStaleAction(action) {
 async function workSaveEditor(tab) {
   const draft = tab && workDrafts.get(tab.path);
   if (!draft || draft.saving || !workDirty(tab.path)) return;
+  if (workMovePending(tab.path)) return toast(t("路径正在改名，请稍候"));
   const text = draft.text,
     // 这一趟照开始时的路径与指纹发：中途改了名，回执对应的是旧路，不能拿它去改新名下的基准
     scope = { ...draft.scope },
@@ -959,7 +1119,8 @@ async function workSaveEditor(tab) {
     if (data.stale) {
       // 覆盖保护不动，但不能只报一句就把人关在死局里：稿在手里，既看不到磁盘上的新版，也带不走。
       // 给两条出路——对照两版，或把草稿复制走；点别处仍是接着改，稿不动。
-      await workStaleExit(tab, draft);
+      // 原件已经被外面删掉时说法与出路都不同（见 workStaleExit）
+      await workStaleExit(tab, draft, data);
       return;
     }
     if (typeof data.sig !== "string" || !data.sig) throw Error(t("保存失败"));
@@ -971,7 +1132,7 @@ async function workSaveEditor(tab) {
     workPaintTabs();
     if (work.open) void workRefresh();
   } catch (error) {
-    toast(t`保存失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+    toast(t`保存失败：${errorDetail(error, 120)}`);
   } finally {
     draft.saving = false;
     delete draft.sent;
@@ -1087,7 +1248,7 @@ async function workPick() {
     workPaint();
     await workRefresh();
   } catch (error) {
-    toast(t`打开失败：${String(/** @type {any} */ (error).message || error).slice(0, 80)}`);
+    toast(t`打开失败：${errorDetail(error, 80)}`);
   }
 }
 /** 点路径里的一级或子目录，都走这一条 */
@@ -1115,7 +1276,7 @@ function workResetWorkspace() {
   workTextFiles.clear();
   work.creating = null;
   work.renaming = "";
-  work.renameSaving = false;
+  workDropInlineTicket();
   work.searchDir = "";
   for (const [path, draft] of workDrafts) if (!workDirty(path) && !draft.saving) workDrafts.delete(path);
   work.tabs = [];
@@ -1160,7 +1321,7 @@ async function workLoadBranch(path, animate = false) {
     request.entries = [];
     request.dirs = [];
     request.truncated = false;
-    request.error = String(error.message || error).slice(0, 160);
+    request.error = errorDetail(error, 160);
   }
   if (animate && !previous?.ready && work.open && work.mode === "list" && work.expanded.has(path)) workPaintBranch(path);
   else workPaint();
@@ -1225,7 +1386,7 @@ async function workSearch(query) {
     work.searchStatus = limited ? t("搜索范围有限") : work.searchRows.length ? "" : t("没有匹配内容");
   } catch (error) {
     if (rev !== work.rev) return;
-    work.searchStatus = t`目录不可用：${String(error.message || error).slice(0, 160)}`;
+    work.searchStatus = t`目录不可用：${errorDetail(error, 160)}`;
   } finally {
     if (work.searchController === controller) work.searchController = null;
   }
@@ -1408,7 +1569,7 @@ async function workRefresh(manual = false) {
     work.dirs = [];
     work.full = false;
     work.truncated = false;
-    work.error = String(/** @type {any} */ (error).message || error).slice(0, 160);
+    work.error = errorDetail(error, 160);
   }
   workPaint();
   workPaintOpenDiff();
@@ -1550,7 +1711,7 @@ function workCrumbsHtml() {
       const sep = i ? `<span class="sep" aria-hidden="true">›</span>` : "";
       if (i === crumbs.length - 1)
         return `${sep}<button type="button" class="here" data-work-pick title="${escapeHtml(crumb.at)}" aria-label="${t("选择文件夹…")}">${escapeHtml(crumb.name)}</button>`;
-      if (/^[a-z]:$/i.test(crumb.at) || (crumb.at.startsWith("//") && workParts(crumb.at).length < 2))
+      if (crumb.at === "/" || /^[a-z]:$/i.test(crumb.at) || (crumb.at.startsWith("//") && workParts(crumb.at).length <= 2))
         return `${sep}<span>${escapeHtml(crumb.name)}</span>`;
       if (!crumb.at) return `${sep}<span class="sep" aria-hidden="true">…</span>`;
       return `${sep}<button type="button" data-work-dir="${escapeHtml(crumb.at)}" title="${escapeHtml(crumb.at)}">${escapeHtml(crumb.name)}</button>`;
@@ -1702,6 +1863,17 @@ function workViewingTarget() {
     same = !!file && !!own && workPathKey(file) === workPathKey(own);
   return { tab, file, own, same, revision: viewerRevision, borrowed: file && !same ? file : "" };
 }
+// 工具条上的「览 / 源」两枚：只在真能切的时候挂。
+// 表格与 .ipynb 的源码视图只有进了编辑才有（那时是整份纯文本的编辑框）；没进编辑时表格预览按原件开头一段
+// 解析（最多 400 行、200 万字符），交不出全份原文——挂着它只会把同一张表再画一遍，按下却什么也不变。
+function workRawToggleHtml(active, editing) {
+  if (!active || active.diff) return "";
+  const kind = fileKind(active.path).view,
+    ext = fileExtension(active.path);
+  if (kind !== "markdown" && kind !== "html" && !(editing && (kind === "table" || ext === "ipynb"))) return "";
+  const viewLabel = kind === "table" ? t("表格") : t("预览");
+  return `<button type="button" data-work-raw="false" aria-pressed="${!active.raw}" title="${viewLabel}" aria-label="${viewLabel}">${brushIcon("preview")}</button><button type="button" data-work-raw="true" aria-pressed="${active.raw}" title="${t("源码")}" aria-label="${t("源码")}">${brushIcon("code")}</button>`;
+}
 function workPaintTabs() {
   const tabs = $("#workTabs"),
     mode = $("#workDocMode");
@@ -1739,20 +1911,16 @@ function workPaintTabs() {
   );
   const active = work.tabs[work.active],
     borrowed = workViewingTarget().borrowed,
-    kind = active && fileKind(active.path).view,
-    ext = active && fileExtension(active.path),
     editing = active && !active.diff && workDrafts.has(active.path);
-  let views = "";
   // 借看的是另一份：不给原页签的「览 / 源」（那会切到别处的源码），只留它自己能做的
-  if (!borrowed && active && !active.diff && (kind === "markdown" || kind === "html" || kind === "table" || (editing && ext === "ipynb"))) {
-    const viewLabel = kind === "table" ? t("表格") : t("预览");
-    views = `<button type="button" data-work-raw="false" aria-pressed="${!active.raw}" title="${viewLabel}" aria-label="${viewLabel}">${brushIcon("preview")}</button><button type="button" data-work-raw="true" aria-pressed="${active.raw}" title="${t("源码")}" aria-label="${t("源码")}">${brushIcon("code")}</button>`;
-  }
+  let views = borrowed ? "" : workRawToggleHtml(active, editing);
   if (!borrowed && active?.diff && work.changeEntries.get(active.path)?.kind === "file")
     views = `<button type="button" data-work-current title="${t("查看当前文件")}" aria-label="${t("查看当前文件")}">${brushIcon("preview")}</button>`;
   let edit = "";
   if (borrowed) {
-    if (workCanEdit({ path: borrowed, diff: false }))
+    // 借看的这一份可能在工作根之外（预览取件不限根）。编辑走 /api/work/read 的 roam:false，根外必然报
+    // 「路径越出了工作目录」：给了入口就是一条必死的路，还留下一张只能看不能改的页签。根外的只当只读借看
+    if (workCanEdit({ path: borrowed, diff: false }) && relInside(work.root, borrowed))
       edit = `<button type="button" data-work-edit-borrowed title="${t("编辑")}" aria-label="${t("编辑")}">${brushIcon("edit")}</button>`;
   } else if (workCanEdit(active)) {
     // 存不存看页签上那粒朱点，工具条只留进 / 出编辑这一枚
@@ -1779,6 +1947,9 @@ function workRestoreFocus(key) {
     : document.querySelector(`#workStrips .work-row[data-work-dir="${CSS.escape(key.dir)}"]`);
   row?.focus({ preventScroll: true });
 }
+// 目录排序可能挪动正在编辑的那行：同步列表引起的失焦不是用户提交。
+/** @type {HTMLInputElement|null} */
+let workInlineRepaint = null;
 function workPaint() {
   const box = $("#stageWork");
   if (!box) return;
@@ -1820,7 +1991,19 @@ function workPaint() {
       : [{ key: "empty", sig: empty, html: () => `<small class="work-tree-note">${escapeHtml(empty)}</small>` }]),
     ...(notice ? [{ key: "notice", sig: notice, html: () => `<small class="work-tree-note">${escapeHtml(notice)}</small>` }] : [])
   ];
-  syncList($("#workStrips"), parts);
+  const inline = /** @type {HTMLInputElement|null} */ ($("#workStrips .work-rename:focus")),
+    inlineTicket = work.inlineTicket,
+    selection = inline && { start: inline.selectionStart, end: inline.selectionEnd, direction: inline.selectionDirection };
+  workInlineRepaint = inline;
+  try {
+    syncList($("#workStrips"), parts);
+  } finally {
+    workInlineRepaint = null;
+  }
+  if (inline?.isConnected && inlineTicket === work.inlineTicket && document.activeElement !== inline) {
+    inline.focus({ preventScroll: true });
+    if (selection) inline.setSelectionRange(selection.start, selection.end, selection.direction || undefined);
+  }
   // 选中态就地更新：首次点击不能替换目录行，否则浏览器可能丢掉紧随的双击。
   const active = work.tabs[work.active];
   for (const row of document.querySelectorAll("#workStrips [data-work-file]")) {
@@ -1853,12 +2036,15 @@ function workActivate(index, trigger = null) {
     showInFileViewer(t`${tab.path} · 这一答的改动`, html, trigger, t("览"), "stage");
     $("#fileViewerStage")._workDiffHtml = html;
   } else if (workDrafts.has(tab.path)) workRenderEditor(tab, trigger);
-  else
+  else {
+    // 刷新可能让同一张签读到另一份同名文件；重读也要换代。
+    workOpened.set(tab, {});
     return openFileViewer({ file: tab.path }, "", trigger, "stage", tab.raw).then(() => {
       if (work.open && work.tabs[work.active] === tab && workViewingTarget().same) {
         workRestorePosition(workPositions.get(tab.path));
       }
     });
+  }
 }
 // 单击只占一张临时页签；双击固定后，才为下一次查看留出新的临时页签。
 function workOpenPath(path, trigger = null, pin = false, diff = work.mode === "changes") {
@@ -1952,13 +2138,20 @@ function workTargetCreateDir() {
   if (row?.dataset.workFile) return parentDir(row.dataset.workFile) || work.root;
   return work.root;
 }
+// 作废手上这一趟「新建 / 改名」：在飞那一次的回执从此不再管标记，标记归零。
+// 只把标记清掉了、号却不作废的话，先前那一趟迟到的回执回来仍以为自己是当前这一趟，
+// 会把后来这一趟刚立起的标记也清掉——输入框失焦或再按一次回车就重复发一遍。
+function workDropInlineTicket() {
+  work.inlineTicket++;
+  work.renameSaving = false;
+}
 function workStartCreate(dir, kind) {
   if (work.mode !== "list" || !work.root) return;
   const targetDir = dir || workTargetCreateDir();
   if (!targetDir) return;
   work.collapsed = false;
   work.renaming = "";
-  work.renameSaving = false;
+  workDropInlineTicket();
   work.creating = { dir: targetDir, kind };
   if (targetDir !== work.root && !work.expanded.has(targetDir)) {
     work.expanded.add(targetDir);
@@ -1971,7 +2164,7 @@ function workStartCreate(dir, kind) {
 function workStartRename(path) {
   if (work.mode !== "list" || !work.root || !path || path === work.root) return;
   work.creating = null;
-  work.renameSaving = false;
+  workDropInlineTicket();
   work.renaming = path;
   workPaint();
   const el = document.querySelector(`#workStrips .work-row[data-work-file="${CSS.escape(path)}"]`);
@@ -1982,7 +2175,7 @@ function workCancelInline(restoreFocusPath = "") {
   const back = restoreFocusPath || work.renaming;
   work.creating = null;
   work.renaming = "";
-  work.renameSaving = false;
+  workDropInlineTicket();
   workPaint();
   if (back) {
     const row =
@@ -2001,54 +2194,122 @@ function workMovedPath(root, path, fallback, name) {
   if (!rel) return joinFile(fallback, name);
   return /^(?:[a-z]:|\/)/i.test(rel) ? rel : joinFile(root, rel);
 }
-function workRebasePath(oldPath, newPath, isDir) {
-  const oldKey = workPathKey(oldPath),
-    depth = workParts(oldKey).length;
-  const swap = path => {
-    const key = workPathKey(path);
-    if (key === oldKey) return newPath;
-    if (!isDir || !key.startsWith(oldKey + "/")) return path;
-    // 别按比较键的字符长度切原路径：别名的写法可能长短不同，后缀取同样的层数、保留大小写。
-    return joinFile(newPath, workParts(workCleanDir(path)).slice(depth).join("/"));
+function workMoveSwap(path, from, to, isDir) {
+  const oldKey = workPathKey(from),
+    key = workPathKey(path);
+  if (key === oldKey) return to;
+  if (!isDir || !key.startsWith(oldKey + "/")) return path;
+  return joinFile(to, workParts(workCleanDir(path)).slice(workParts(oldKey).length).join("/"));
+}
+function workMoveMatches(path, target, isDir) {
+  return workPathMatchesPrefix(workPathKey(path), workPathKey(target), isDir);
+}
+function workMovePending(path, isDir = false) {
+  return [...workMoves].some(move => {
+    if (move.rootRev !== work.rootRev && ![...move.drafts].some(([key, draft]) => workDrafts.get(key) === draft)) return false;
+    return [move.from, move.to].some(target => workMoveMatches(path, target, move.isDir) || (isDir && workMoveMatches(target, path, true)));
+  });
+}
+function workCaptureMove(from, to, isDir) {
+  const matches = path => workMoveMatches(path, from, isDir),
+    drafts = new Map([...workDrafts].filter(([path]) => matches(path)));
+  if (workMovePending(from, isDir) || workMovePending(to, isDir)) return null;
+  // 目的处已有留存稿，或源稿正在保存，都不能贸然改名覆盖。
+  if ([...workDrafts].some(([path, draft]) => draft.saving && (matches(path) || workMoveMatches(path, to, isDir)))) return null;
+  if ([...workDrafts].some(([path, draft]) => workMoveMatches(path, to, isDir) && drafts.get(path) !== draft)) return null;
+  const receipt = {
+    from,
+    to,
+    isDir,
+    rootRev: work.rootRev,
+    drafts,
+    tabs: new Map(work.tabs.filter(tab => matches(tab.path)).map(tab => [tab, { path: tab.path, opened: workOpened.get(tab) }])),
+    positions: new Map([...workPositions].filter(([path]) => matches(path))),
+    textFiles: new Set([...workTextFiles].filter(matches)),
+    expanded: new Set([...work.expanded].filter(matches)),
+    branches: new Map([...work.branches].filter(([path]) => matches(path))),
+    terminalDir: work.terminalDir,
+    viewer: viewerSource,
+    revision: viewerRevision
   };
-  for (const tab of work.tabs) tab.path = swap(tab.path);
-  for (const [key, draft] of [...workDrafts.entries()]) {
+  workMoves.add(receipt);
+  return receipt;
+}
+function workRebasePath(receipt, newPath) {
+  const { from, isDir, rootRev } = receipt,
+    swap = path => workMoveSwap(path, from, newPath, isDir),
+    movedDrafts = new Set();
+  // 换根只让旧回执不能改眼前视图；磁盘上的改名仍属于原来那份未存的稿。
+  for (const [key, draft] of receipt.drafts) {
+    if (workDrafts.get(key) !== draft) continue;
     const next = swap(key);
     if (next !== key) {
+      if (workDrafts.has(next) && workDrafts.get(next) !== draft) continue;
       workDrafts.delete(key);
       workDrafts.set(next, draft);
     }
-    // 稿跟着文件走：保存请求按 scope.path 发出，这里不改，改名之后仍往旧路径写，桥接回 stale，稿一直存不进去
     if (draft.scope) draft.scope.path = swap(draft.scope.path);
+    movedDrafts.add(draft);
   }
-  for (const [key, position] of [...workPositions.entries()]) {
-    const next = swap(key);
-    if (next !== key) {
-      workPositions.delete(key);
-      workPositions.set(next, position);
+  if (work.rootRev !== rootRev) return;
+  // 同一张签重读过、没有原稿归属时，不拿旧路径回执冒充新文件。
+  const renewed = new Set();
+  for (const [tab, before] of receipt.tabs) {
+    if (!work.tabs.includes(tab) || tab.path !== before.path) continue;
+    const previousDraft = receipt.drafts.get(before.path);
+    if (previousDraft ? !movedDrafts.has(previousDraft) : workOpened.get(tab) !== before.opened || workDrafts.has(before.path)) {
+      renewed.add(workPathKey(before.path));
+      continue;
     }
+    const next = swap(tab.path);
+    const duplicate = work.tabs.find(other => other !== tab && other.diff === tab.diff && workPathKey(other.path) === workPathKey(next));
+    if (duplicate) {
+      duplicate.pinned ||= tab.pinned;
+      const active = work.tabs[work.active];
+      work.tabs.splice(work.tabs.indexOf(tab), 1);
+      work.active = work.tabs.indexOf(active === tab ? duplicate : active);
+    } else tab.path = next;
   }
-  // 嗅探为文本的记号按路径记：不跟着改名走，新名字下就既没有编辑入口，也显示不出保存按钮
-  for (const path of [...workTextFiles]) {
-    const next = swap(path);
-    if (next !== path) {
-      workTextFiles.delete(path);
-      workTextFiles.add(next);
+  const migrate = (current, captured) => {
+    for (const [key, value] of captured) {
+      if (current.get(key) !== value || renewed.has(workPathKey(key))) continue;
+      const next = swap(key);
+      if (next !== key && !current.has(next)) {
+        current.delete(key);
+        current.set(next, value);
+      }
     }
+  };
+  migrate(workPositions, receipt.positions);
+  migrate(work.branches, receipt.branches);
+  for (const [current, captured] of [
+    [workTextFiles, receipt.textFiles],
+    [work.expanded, receipt.expanded]
+  ]) {
+    for (const path of captured)
+      if (current.has(path) && !workDrafts.has(path) && !renewed.has(workPathKey(path))) {
+        const next = swap(path);
+        if (next !== path) {
+          current.delete(path);
+          current.add(next);
+        }
+      }
   }
-  work.expanded = new Set([...work.expanded].map(swap));
-  const nextBranches = new Map();
-  for (const [key, branch] of work.branches) nextBranches.set(swap(key), branch);
-  work.branches = nextBranches;
-  if (work.terminalDir) work.terminalDir = swap(work.terminalDir);
-  // 正看着的那一份就是它：预览器的来源跟着改名，否则工具条会把它当成「借看的另一份」
-  if (viewerSource?.file) {
+  if (work.terminalDir === receipt.terminalDir && work.terminalDir) work.terminalDir = swap(work.terminalDir);
+  if (viewerSource === receipt.viewer && viewerRevision === receipt.revision && viewerSource?.file) {
     const file = swap(viewerSource.file);
     if (file !== viewerSource.file) viewerSource = { ...viewerSource, file };
   }
 }
+// 桥接回来时，手上这一次新建还能不能接着做：根代次、根与那一次新建本身都还是原来的
+function workCreationStillCurrent(creating, scope, rootRev) {
+  return work.creating === creating && work.root === scope && work.rootRev === rootRev;
+}
 async function workCommitInline() {
   if (work.renameSaving || (!work.creating && !work.renaming)) return;
+  // 这一趟自己的号：回执回来只认它，别把后来那一趟的标记一起清了
+  const ticket = ++work.inlineTicket,
+    ownsInline = () => work.inlineTicket === ticket;
   const input = /** @type {HTMLInputElement|null} */ ($("#workStrips .work-rename")),
     rawName = input ? input.value.trim() : "";
   if (!rawName) return workCancelInline();
@@ -2065,104 +2326,140 @@ async function workCommitInline() {
     const isDir = !!document.querySelector(`#workStrips .work-row.renaming[data-work-dir]`);
     work.renameSaving = true;
     const scope = work.root,
-      rootRev = work.rootRev;
+      rootRev = work.rootRev,
+      receipt = workCaptureMove(renaming, joinFile(parentDir(renaming) || scope, rawName), isDir);
+    if (!receipt) {
+      work.renameSaving = false;
+      toast(t("路径有未结清的编辑或改名，请先处理"));
+      return;
+    }
     try {
       const res = await bridge(
         "/api/archive/move",
         { root: scope, path: renaming, name: rawName, workspace: true },
         AbortSignal.timeout(8000)
       );
-      // 换过根（哪怕又回到同一路径）后，旧回执不能清新输入或重键新页签与稿。
-      if (work.rootRev !== rootRev) return;
+      // 先结清原来那份稿的路径；换过根后，旧回执不能重键新页签或清新输入。
       const nextPath = workMovedPath(scope, res.path, parentDir(renaming) || scope, rawName);
-      work.renaming = "";
-      workRebasePath(renaming, nextPath, isDir);
-      await workRefresh();
+      workRebasePath(receipt, nextPath);
       if (work.rootRev !== rootRev) return;
+      // 同根的旧操作仍要同步已经落盘的改名；输入与焦点只由当前那一趟收尾。
+      if (ownsInline()) work.renaming = "";
+      await workRefresh();
+      if (work.rootRev !== rootRev || !ownsInline()) return;
       const active = work.tabs[work.active];
       if (active && workPathMatchesPrefix(active.path, nextPath, isDir)) workActivate(work.active);
       else workPaintTabs();
     } catch (error) {
-      if (work.rootRev !== rootRev) return;
-      toast(t`重命名失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+      if (work.rootRev !== rootRev || !ownsInline()) return;
+      toast(t`重命名失败：${errorDetail(error, 120)}`);
       workFocusRename(!isDir);
     } finally {
-      if (work.rootRev === rootRev) work.renameSaving = false;
+      workMoves.delete(receipt);
+      if (ownsInline()) work.renameSaving = false;
     }
     return;
   }
   if (!creating) return;
+  if (workMovePending(joinFile(creating.dir, rawName), creating.kind === "dir")) return toast(t("路径正在改名，请稍候"));
+  // 建件要跨一趟桥接往返：回来时根可能已经换了（在 A 新建、没等回话就切到 B）。
+  // 根代次、根与手上这次新建三者都对上，才接着做；清理也只清本次这一次
+  const scope = work.root,
+    rootRev = work.rootRev;
   work.renameSaving = true;
   try {
     if (creating.kind === "dir") {
-      const dirRel = relInside(work.root, creating.dir);
+      const dirRel = relInside(scope, creating.dir);
       await bridge(
         "/api/archive/mkdir",
-        { root: work.root, ...(dirRel ? { dir: dirRel } : {}), name: rawName, workspace: true, exact: true },
+        { root: scope, ...(dirRel ? { dir: dirRel } : {}), name: rawName, workspace: true, exact: true },
         AbortSignal.timeout(8000)
       );
+      if (!workCreationStillCurrent(creating, scope, rootRev)) return;
       const nextDir = joinFile(creating.dir, rawName);
       work.creating = null;
       work.expanded.add(nextDir);
       await workRefresh();
+      if (work.rootRev !== rootRev || !ownsInline()) return;
       const row = document.querySelector(`#workStrips .work-row[data-work-dir="${CSS.escape(nextDir)}"]`);
       row?.focus({ preventScroll: true });
     } else {
       const nextFile = joinFile(creating.dir, rawName),
-        rel = relInside(work.root, nextFile) || rawName;
-      await bridge("/api/work/write", { workdir: work.root, path: rel, content: "", create: true }, AbortSignal.timeout(8000));
+        rel = relInside(scope, nextFile) || rawName;
+      await bridge("/api/work/write", { workdir: scope, path: rel, content: "", create: true }, AbortSignal.timeout(8000));
+      if (!workCreationStillCurrent(creating, scope, rootRev)) return;
       work.creating = null;
       await workRefresh();
+      if (work.rootRev !== rootRev || !ownsInline()) return;
       workOpenPath(nextFile, null, true, false);
     }
   } catch (error) {
-    toast(t`创建失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+    if (work.rootRev !== rootRev || !ownsInline()) return;
+    toast(t`创建失败：${errorDetail(error, 120)}`);
     workFocusRename(false);
   } finally {
-    work.renameSaving = false;
+    if (ownsInline()) work.renameSaving = false;
   }
+}
+// 删掉若干页签之后：留下的是哪些、当前那张还在不在、新下标是哪一张。
+// 按对象数「它前面还留着几张」，不拿旧下标与逐渐变短的新数组比——那样前面删掉第二张时会漏减一次
+function workTabsAfterRemoval(tabs, active, removed) {
+  const kept = [];
+  let before = 0;
+  for (let i = 0; i < tabs.length; i++) {
+    if (removed(tabs[i])) continue;
+    if (i < active) before++;
+    kept.push(tabs[i]);
+  }
+  const current = tabs[active];
+  return {
+    tabs: kept,
+    removed: !!current && removed(current),
+    // 当前那张被删了就落到接替它的那一张（后面没有就退到最后一张）；本来就没有当前签的仍没有
+    index: !kept.length || active < 0 ? -1 : Math.min(before, kept.length - 1)
+  };
 }
 async function workDeletePath(targetPath, isDir) {
   if (!work.root || !targetPath || targetPath === work.root) return;
-  const name = targetPath.split("/").pop() || targetPath,
-    dirtyAffected = [...workDrafts.keys()].some(path => workPathMatchesPrefix(path, targetPath, isDir) && workDirty(path)),
+  const scope = work.root,
+    rootRev = work.rootRev,
+    matches = path => workPathMatchesPrefix(path, targetPath, isDir),
+    name = targetPath.split("/").pop() || targetPath,
+    dirtyAffected = [...workDrafts.keys()].some(path => matches(path) && workDirty(path)),
     baseBody = isDir ? t("将一并删除其中的全部文件，且无法恢复。") : t("删除后将从磁盘移除，无法恢复。"),
     ok = await askConfirm({
       title: isDir ? t`删除文件夹「${name}」？` : t`删除文件「${name}」？`,
       body: dirtyAffected ? baseBody + "\n" + t("包含尚未保存的修改。") : baseBody,
       ok: t("删除")
     });
-  if (!ok) return;
+  if (!ok || work.rootRev !== rootRev || work.root !== scope) return;
+  // 删除回执只清这一次确认时已有的对象。同名文件可能已被另一个程序重建，
+  // 人也可能在回执抵达前重新打开并打了字。不能按路径把后来产生的稿一并删掉。
+  const drafts = [...workDrafts.entries()]
+      .filter(([path]) => matches(path))
+      .map(([path, draft]) => ({ path, draft, text: draft.text, sig: draft.sig })),
+    tabs = new Set(work.tabs.filter(tab => matches(tab.path)));
   try {
-    await bridge("/api/archive/remove", { root: work.root, path: targetPath }, AbortSignal.timeout(8000));
-    for (const key of [...workDrafts.keys()]) if (workPathMatchesPrefix(key, targetPath, isDir)) workDrafts.delete(key);
+    await bridge("/api/archive/remove", { root: scope, path: targetPath, kind: isDir ? "dir" : "file" }, AbortSignal.timeout(8000));
+    // 工作根换过了（即使换回来）：旧回执不该撤新工作区里重新打开的稿、页签或树。
+    if (work.rootRev !== rootRev || work.root !== scope) return;
+    for (const { path, draft, text, sig } of drafts) {
+      if (workDrafts.get(path) === draft && draft.text === text && draft.sig === sig) workDrafts.delete(path);
+    }
     if (isDir) {
       for (const path of [...work.expanded]) if (workPathMatchesPrefix(path, targetPath, true)) work.expanded.delete(path);
       for (const path of [...work.branches.keys()]) if (workPathMatchesPrefix(path, targetPath, true)) work.branches.delete(path);
       if (work.terminalDir && workPathMatchesPrefix(work.terminalDir, targetPath, true)) work.terminalDir = "";
     }
-    const activeTab = work.tabs[work.active],
-      activeRemoved = activeTab && workPathMatchesPrefix(activeTab.path, targetPath, isDir);
-    let nextActive = work.active;
-    const kept = [];
-    for (let i = 0; i < work.tabs.length; i++) {
-      if (workPathMatchesPrefix(work.tabs[i].path, targetPath, isDir)) {
-        if (i < nextActive) nextActive--;
-      } else kept.push(work.tabs[i]);
-    }
-    work.tabs = kept;
-    if (!work.tabs.length) {
-      work.active = -1;
-      workCloseViewer();
-    } else if (activeRemoved) {
-      work.active = Math.min(Math.max(0, nextActive), work.tabs.length - 1);
-    } else {
-      work.active = nextActive;
-    }
+    const gone = workTabsAfterRemoval(work.tabs, work.active, tab => tabs.has(tab) && matches(tab.path) && !workDrafts.has(tab.path)),
+      activeRemoved = gone.removed;
+    work.tabs = gone.tabs;
+    work.active = gone.index;
+    if (!work.tabs.length) workCloseViewer();
     await workRefresh();
     if (activeRemoved && work.active >= 0) workActivate(work.active);
   } catch (error) {
-    toast(t`删除失败：${String(/** @type {any} */ (error).message || error).slice(0, 120)}`);
+    toast(t`删除失败：${errorDetail(error, 120)}`);
   }
 }
 async function workRevealPath(path) {
@@ -2170,7 +2467,7 @@ async function workRevealPath(path) {
   try {
     await bridge("/api/archive/open", { file: path, reveal: true }, AbortSignal.timeout(8000));
   } catch (error) {
-    toast(t`打开失败：${String(/** @type {any} */ (error).message || error).slice(0, 80)}`);
+    toast(t`打开失败：${errorDetail(error, 80)}`);
   }
 }
 async function workOpenNative(path) {
@@ -2178,7 +2475,7 @@ async function workOpenNative(path) {
   try {
     await bridge("/api/archive/open", { file: path }, AbortSignal.timeout(8000));
   } catch (error) {
-    toast(t`打开失败：${String(/** @type {any} */ (error).message || error).slice(0, 80)}`);
+    toast(t`打开失败：${errorDetail(error, 80)}`);
   }
 }
 function workOpenTerminalAt(dir) {
@@ -2426,7 +2723,7 @@ async function workRunCommand(command) {
   } catch (error) {
     if (work.command !== state) return;
     if (state.job) void bridge("/api/work/check", { ...state.job, stop: true }, AbortSignal.timeout(8000)).catch(() => {});
-    workTerminalAppend((state.stopping ? t("停止请求已发出，结果未知") : String(error.message || error)) + "\n");
+    workTerminalAppend((state.stopping ? t("停止请求已发出，结果未知") : errorDetail(error, 200)) + "\n");
   } finally {
     if (work.command === state) {
       work.command = null;
@@ -2559,7 +2856,7 @@ function bindWork() {
   box.addEventListener("contextmenu", workContextMenu);
   box.addEventListener("focusout", event => {
     const input = /** @type {HTMLElement} */ (event.target);
-    if (!input.classList.contains("work-rename") || work.renameSaving) return;
+    if (!input.classList.contains("work-rename") || input === workInlineRepaint || work.renameSaving) return;
     if (!work.creating && !work.renaming) return;
     void workCommitInline();
   });
